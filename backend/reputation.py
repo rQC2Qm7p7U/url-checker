@@ -186,6 +186,154 @@ _URLSCAN_CACHE: OrderedDict[str, tuple[float, bool]] = OrderedDict()
 _URLSCAN_CACHE_LOCK = threading.Lock()
 _URLSCAN_TTL_SECONDS = 6 * 3600
 
+# Лимиты бесплатного URLScan.io Search API: 120 запросов/мин, 1000/час, 1000/день (сброс 00:00 UTC)
+URLSCAN_FREE_PER_MINUTE_LIMIT = 120
+URLSCAN_FREE_HOURLY_LIMIT = 1000
+URLSCAN_FREE_DAILY_LIMIT = 1000
+URLSCAN_MINUTE_WINDOW_SECONDS = 60.0
+
+
+class UrlScanQuotaLimiter:
+    """
+    Потокобезопасный ограничитель пассивных Search-запросов к URLScan.io с сохранением состояния на диск.
+    Соблюдает квоты бесплатного тарифа для Search Requests:
+    - 120 запросов / минуту (скользящее окно 60 сек)
+    - 1000 запросов / час (UTC)
+    - 1000 запросов / день (сброс в 00:00 UTC)
+    При получении HTTP 429 дополнительно активирует паузу (cooldown).
+    """
+
+    def __init__(
+        self,
+        file_path: Optional[Path] = None,
+        per_minute_limit: int = URLSCAN_FREE_PER_MINUTE_LIMIT,
+        hourly_limit: int = URLSCAN_FREE_HOURLY_LIMIT,
+        daily_limit: int = URLSCAN_FREE_DAILY_LIMIT,
+        minute_window_seconds: float = URLSCAN_MINUTE_WINDOW_SECONDS,
+    ) -> None:
+        self._lock = threading.Lock()
+        self.file_path = file_path or (DATA_DIR / "urlscan_quota.json")
+        self.per_minute_limit = per_minute_limit
+        self.hourly_limit = hourly_limit
+        self.daily_limit = daily_limit
+        self.minute_window_seconds = minute_window_seconds
+
+        self._minute_timestamps: list[float] = []
+        self._hour_key: str = ""
+        self._hour_count: int = 0
+        self._day_key: str = ""
+        self._day_count: int = 0
+        self._cooldown_until: float = 0.0
+        self._load()
+
+    @staticmethod
+    def _utc_keys(ts: float) -> tuple[str, str]:
+        dt = datetime.datetime.fromtimestamp(ts, tz=datetime.timezone.utc)
+        return dt.strftime("%Y-%m-%dT%H"), dt.strftime("%Y-%m-%d")
+
+    def _load(self) -> None:
+        if not self.file_path.is_file():
+            return
+        try:
+            raw = json.loads(self.file_path.read_text(encoding="utf-8"))
+            if not isinstance(raw, dict):
+                return
+            ts_list = raw.get("minute_timestamps", [])
+            if isinstance(ts_list, list):
+                self._minute_timestamps = [float(x) for x in ts_list if isinstance(x, (int, float))]
+            self._hour_key = str(raw.get("hour_key", ""))
+            self._hour_count = max(0, int(raw.get("hour_count", 0) or 0))
+            self._day_key = str(raw.get("day_key", ""))
+            self._day_count = max(0, int(raw.get("day_count", 0) or 0))
+            self._cooldown_until = float(raw.get("cooldown_until", 0.0) or 0.0)
+        except Exception:
+            pass
+
+    def _save_atomic_locked(self) -> None:
+        try:
+            ensure_private_data_dir(self.file_path.parent)
+            payload = {
+                "minute_timestamps": self._minute_timestamps,
+                "hour_key": self._hour_key,
+                "hour_count": self._hour_count,
+                "day_key": self._day_key,
+                "day_count": self._day_count,
+                "cooldown_until": self._cooldown_until,
+            }
+            tmp_path = self.file_path.parent / f".urlscan_quota.{secrets.token_hex(6)}.tmp"
+            fd = os.open(str(tmp_path), os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
+            try:
+                with os.fdopen(fd, "w", encoding="utf-8") as fp:
+                    fp.write(json.dumps(payload, ensure_ascii=False, indent=2) + "\n")
+                    fp.flush()
+                    os.fsync(fp.fileno())
+                os.replace(str(tmp_path), str(self.file_path))
+            except Exception:
+                try:
+                    tmp_path.unlink(missing_ok=True)
+                except OSError:
+                    pass
+                raise
+        except OSError:
+            pass
+
+    def _prune_and_rollover_locked(self, now: float) -> None:
+        cutoff = now - self.minute_window_seconds
+        self._minute_timestamps = [t for t in self._minute_timestamps if t > cutoff and t <= now + 5.0]
+        cur_hour, cur_day = self._utc_keys(now)
+        if self._hour_key != cur_hour:
+            self._hour_key = cur_hour
+            self._hour_count = 0
+        if self._day_key != cur_day:
+            self._day_key = cur_day
+            self._day_count = 0
+
+    def try_acquire(self, now: Optional[float] = None) -> tuple[bool, str]:
+        ts = time.time() if now is None else float(now)
+        with self._lock:
+            self._prune_and_rollover_locked(ts)
+            if ts < self._cooldown_until:
+                wait_sec = max(1, int(self._cooldown_until - ts) + 1)
+                return False, f"cooldown_{wait_sec}s"
+            if self._day_count >= self.daily_limit:
+                return False, "daily_limit"
+            if self._hour_count >= self.hourly_limit:
+                return False, "hourly_limit"
+            if len(self._minute_timestamps) >= self.per_minute_limit:
+                return False, "minute_limit"
+
+            self._minute_timestamps.append(ts)
+            self._hour_count += 1
+            self._day_count += 1
+            self._save_atomic_locked()
+            return True, ""
+
+    def note_rate_limited(self, retry_after_seconds: float = 60.0, now: Optional[float] = None) -> None:
+        ts = time.time() if now is None else float(now)
+        with self._lock:
+            self._prune_and_rollover_locked(ts)
+            self._cooldown_until = max(self._cooldown_until, ts + max(5.0, float(retry_after_seconds)))
+            self._save_atomic_locked()
+
+    def status(self, now: Optional[float] = None) -> dict[str, object]:
+        ts = time.time() if now is None else float(now)
+        with self._lock:
+            self._prune_and_rollover_locked(ts)
+            return {
+                "minute_used": len(self._minute_timestamps),
+                "minute_limit": self.per_minute_limit,
+                "hour_used": self._hour_count,
+                "hour_limit": self.hourly_limit,
+                "day_used": self._day_count,
+                "day_limit": self.daily_limit,
+                "hour_key": self._hour_key,
+                "day_key": self._day_key,
+                "cooldown_remaining_sec": max(0, int(self._cooldown_until - ts)) if ts < self._cooldown_until else 0,
+            }
+
+
+urlscan_quota = UrlScanQuotaLimiter()
+
 _PRIVATE_HOST_SUFFIXES = (
     ".localhost",
     ".local",
@@ -448,10 +596,19 @@ def verify_virustotal_key(api_key: str, timeout: float = 4.0) -> tuple[bool, str
         return False, f"Ошибка подключения к VirusTotal: {safe_msg[:180]}"
 
 
-def _sync_check_urlscan_domain(reg_domain: str, api_key: str = "", timeout: float = 2.5) -> bool:
+def _urlscan_cache_put(reg_domain: str, ts: float, is_malicious: bool) -> None:
+    with _URLSCAN_CACHE_LOCK:
+        _URLSCAN_CACHE[reg_domain] = (ts, is_malicious)
+        _URLSCAN_CACHE.move_to_end(reg_domain)
+        while len(_URLSCAN_CACHE) > _RDAP_MAX_ENTRIES:
+            _URLSCAN_CACHE.popitem(last=False)
+
+
+def _sync_check_urlscan_domain(reg_domain: str, api_key: str = "", timeout: float = 2.5) -> Optional[bool]:
     """
     Пассивный поиск уже завершённых сканов домена в URLScan.io (строго GET /search/, без POST /scan!).
-    Возвращает True, если недавние сканы пометили домен как вредоносный.
+    Соблюдает квоты Search API (120/мин, 1000/час, 1000/день) и кэширует только успешные ответы HTTP 200.
+    Возвращает True/False или None при пропуске по квоте/сетевой ошибке/HTTP-ошибке.
     """
     now = time.time()
     with _URLSCAN_CACHE_LOCK:
@@ -459,6 +616,10 @@ def _sync_check_urlscan_domain(reg_domain: str, api_key: str = "", timeout: floa
         if cached and (now - cached[0]) < _URLSCAN_TTL_SECONDS:
             _URLSCAN_CACHE.move_to_end(reg_domain)
             return cached[1]
+
+    allowed, _reason = urlscan_quota.try_acquire(now=now)
+    if not allowed:
+        return None
 
     query = urllib.parse.quote(f"domain:{reg_domain}")
     endpoint = f"https://urlscan.io/api/v1/search/?q={query}&size=5"
@@ -470,10 +631,10 @@ def _sync_check_urlscan_domain(reg_domain: str, api_key: str = "", timeout: floa
         headers["API-Key"] = api_key
 
     req = urllib.request.Request(endpoint, headers=headers, method="GET")
-    is_malicious = False
     try:
         with _SAFE_URL_OPENER.open(req, timeout=timeout) as resp:
             if resp.status == 200:
+                is_malicious = False
                 data = json.loads(resp.read(256 * 1024).decode("utf-8", errors="ignore"))
                 for item in data.get("results", [])[:5]:
                     if not isinstance(item, dict):
@@ -486,15 +647,79 @@ def _sync_check_urlscan_domain(reg_domain: str, api_key: str = "", timeout: floa
                         if verdict_overall.get("malicious") is True or int(verdict_overall.get("score", 0) or 0) >= 80:
                             is_malicious = True
                             break
+                _urlscan_cache_put(reg_domain, now, is_malicious)
+                return is_malicious
+    except urllib.error.HTTPError as http_err:
+        if http_err.code == 429:
+            urlscan_quota.note_rate_limited(_parse_retry_after_seconds(http_err, default=60.0), now=now)
+        return None
     except Exception:
-        pass
+        return None
 
-    with _URLSCAN_CACHE_LOCK:
-        _URLSCAN_CACHE[reg_domain] = (now, is_malicious)
-        _URLSCAN_CACHE.move_to_end(reg_domain)
-        while len(_URLSCAN_CACHE) > _RDAP_MAX_ENTRIES:
-            _URLSCAN_CACHE.popitem(last=False)
-    return is_malicious
+    return None
+
+
+def verify_urlscan_key(api_key: str, timeout: float = 4.0) -> tuple[bool, str]:
+    """
+    Проверяет работоспособность API-ключа URLScan.io одним пассивным GET-запросом
+    /api/v1/search/?q=domain:example.com&size=1 с соблюдением локальных лимитов Search API.
+    """
+    clean_key = (api_key or "").strip()
+    if not clean_key:
+        return False, "Ключ URLScan.io не задан."
+
+    allowed, reason = urlscan_quota.try_acquire()
+    if not allowed:
+        st = urlscan_quota.status()
+        return False, (
+            f"Локальный лимит URLScan.io временно исчерпан ({reason}): "
+            f"{st['minute_used']}/{st['minute_limit']} мин · "
+            f"{st['hour_used']}/{st['hour_limit']} час · "
+            f"{st['day_used']}/{st['day_limit']} день. Попробуйте чуть позже."
+        )
+
+    endpoint = "https://urlscan.io/api/v1/search/?q=domain:example.com&size=1"
+    req = urllib.request.Request(
+        endpoint,
+        headers={
+            "API-Key": clean_key,
+            "Accept": "application/json",
+            "User-Agent": f"URLChecker-URLScan/{APP_VERSION}",
+        },
+        method="GET",
+    )
+    try:
+        with _SAFE_URL_OPENER.open(req, timeout=timeout) as resp:
+            data = json.loads(resp.read(256 * 1024).decode("utf-8", errors="ignore"))
+            total = int(data.get("total", 0) or 0)
+            st = urlscan_quota.status()
+            return True, (
+                f"Ключ URLScan.io работает! Пассивный поиск (example.com): найдено {total} записей. "
+                f"Квота Search: {st['minute_used']}/{st['minute_limit']} мин · "
+                f"{st['hour_used']}/{st['hour_limit']} час · "
+                f"{st['day_used']}/{st['day_limit']} день."
+            )
+    except urllib.error.HTTPError as http_err:
+        if http_err.code == 429:
+            retry_sec = _parse_retry_after_seconds(http_err, default=60.0)
+            urlscan_quota.note_rate_limited(retry_sec)
+            return False, f"URLScan.io вернул HTTP 429 (превышен лимит запросов). Включена пауза {int(retry_sec)} сек."
+        body_hint = ""
+        try:
+            err_json = json.loads(http_err.read(16 * 1024).decode("utf-8", errors="ignore"))
+            body_hint = str(err_json.get("message") or err_json.get("description") or "")
+        except Exception:
+            pass
+        safe_msg = (body_hint or str(http_err)).replace(clean_key, "***")
+        if http_err.code == 403 and "too new" in safe_msg.lower():
+            return False, (
+                "URLScan.io вернул HTTP 403: аккаунт ещё на антиспам-карантине (обычно 1–7 дней). "
+                "Пассивный поиск без ключа продолжает работать."
+            )
+        return False, f"URLScan.io API вернул HTTP {http_err.code}: {safe_msg[:180]}"
+    except Exception as exc:
+        safe_msg = str(exc).replace(clean_key, "***")
+        return False, f"Ошибка подключения к URLScan.io: {safe_msg[:180]}"
 
 
 def _sync_check_google_safe_browsing(

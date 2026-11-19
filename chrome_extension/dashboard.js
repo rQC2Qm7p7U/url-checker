@@ -740,7 +740,7 @@
     {
       id: "urlscan_api_key",
       title: "URLScan.io API Key",
-      desc: "Повышает лимиты пассивного поиска по доменам (без ключа базовый поиск уже работает).",
+      desc: "Повышает лимиты пассивного поиска по доменам (120/мин, 1000/час, 1000/день, кэш 6 ч). Без ключа базовый поиск уже работает; у новых аккаунтов URLScan действует антиспам-карантин 1–7 дней перед выпуском ключа.",
       placeholder: "Вставьте URLScan API Key...",
     },
     {
@@ -797,6 +797,12 @@
         quotaEl.className = "setting-desc";
         const cdNote = q.cooldown_remaining_sec > 0 ? ` · пауза ${q.cooldown_remaining_sec}с` : "";
         quotaEl.textContent = `Квота: ${q.minute_used}/${q.minute_limit} мин · ${q.day_used}/${q.day_limit} день · ${q.month_used}/${q.month_limit} мес${cdNote}`;
+      } else if (item.id === "urlscan_api_key" && st.quota && typeof st.quota === "object") {
+        const q = st.quota;
+        quotaEl = document.createElement("div");
+        quotaEl.className = "setting-desc";
+        const cdNote = q.cooldown_remaining_sec > 0 ? ` · пауза ${q.cooldown_remaining_sec}с` : "";
+        quotaEl.textContent = `Квота Search: ${q.minute_used}/${q.minute_limit} мин · ${q.hour_used}/${q.hour_limit} час · ${q.day_used}/${q.day_limit} день${cdNote}`;
       }
 
       const form = document.createElement("form");
@@ -815,7 +821,12 @@
 
       form.append(input, saveBtn);
 
-      if ((item.id === "google_safe_browsing_key" || item.id === "virustotal_api_key") && st.configured) {
+      if (
+        (item.id === "google_safe_browsing_key" ||
+          item.id === "virustotal_api_key" ||
+          item.id === "urlscan_api_key") &&
+        st.configured
+      ) {
         const testBtn = document.createElement("button");
         testBtn.type = "button";
         testBtn.className = "btn btn-secondary btn-sm";
@@ -826,7 +837,7 @@
           try {
             const res = await callNative("test_api_key", { key_id: item.id });
             showSettingsToast(res.valid ? `✓ ${res.message}` : `⚠️ ${res.message}`);
-            if (item.id === "virustotal_api_key") {
+            if (item.id === "virustotal_api_key" || item.id === "urlscan_api_key") {
               await renderApiKeys();
             }
           } catch (err) {

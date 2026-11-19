@@ -1921,6 +1921,175 @@ class TestUrlCheckerEngine(unittest.TestCase):
                 self.assertEqual(st_res["data"]["virustotal_api_key"]["quota"]["day_limit"], 500)
                 self.assertEqual(st_res["data"]["virustotal_api_key"]["quota"]["month_limit"], 15500)
 
+    # =========================================================================
+    # 25. Тесты лимитера URLScan.io (120/мин, 1000/час, 1000/день), 429/403 и verify_urlscan_key
+    # =========================================================================
+    def test_urlscan_quota_limiter_and_verify(self) -> None:
+        import io
+        import json
+        import stat
+        import urllib.error
+        from backend import reputation
+        from backend.native_host import handle_native_request
+        from backend.reputation import UrlScanQuotaLimiter
+
+        with tempfile.TemporaryDirectory() as tmpdir:
+            qfile = Path(tmpdir) / "urlscan_quota.json"
+            # 1) Минутный (3/мин), часовой (4/час) и суточный (5/день) лимиты + сохранение на диск
+            limiter = UrlScanQuotaLimiter(
+                file_path=qfile,
+                per_minute_limit=3,
+                hourly_limit=4,
+                daily_limit=5,
+                minute_window_seconds=60.0,
+            )
+            t0 = 1795003200.0  # 00:00:00 UTC ровного часа
+            for i in range(3):
+                ok, reason = limiter.try_acquire(now=t0 + i)
+                self.assertTrue(ok, f"Request {i+1} should succeed")
+                self.assertEqual(reason, "")
+            self.assertEqual(stat.S_IMODE(qfile.stat().st_mode), 0o600)
+
+            # 4-й запрос в ту же минуту блокируется по minute_limit
+            ok4, reason4 = limiter.try_acquire(now=t0 + 10)
+            self.assertFalse(ok4)
+            self.assertEqual(reason4, "minute_limit")
+
+            # Перезагрузка с диска сохраняет счётчики
+            reloaded = UrlScanQuotaLimiter(
+                file_path=qfile,
+                per_minute_limit=3,
+                hourly_limit=4,
+                daily_limit=5,
+                minute_window_seconds=60.0,
+            )
+            ok4_r, reason4_r = reloaded.try_acquire(now=t0 + 20)
+            self.assertFalse(ok4_r)
+            self.assertEqual(reason4_r, "minute_limit")
+
+            # Через 65 сек минутное окно очищается -> 4-й запрос за час проходит
+            ok_after_min, _ = reloaded.try_acquire(now=t0 + 65)
+            self.assertTrue(ok_after_min)
+            # 5-й запрос за тот же час упирается в hourly_limit
+            ok_hour_cap, reason_hour = reloaded.try_acquire(now=t0 + 130)
+            self.assertFalse(ok_hour_cap)
+            self.assertEqual(reason_hour, "hourly_limit")
+
+            # В следующем UTC-часе часовой счётчик сбрасывается -> 5-й запрос за день проходит
+            ok_next_hour, _ = reloaded.try_acquire(now=t0 + 3600)
+            self.assertTrue(ok_next_hour)
+            # 6-й запрос за тот же день упирается в daily_limit
+            ok_day_cap, reason_day = reloaded.try_acquire(now=t0 + 3605)
+            self.assertFalse(ok_day_cap)
+            self.assertEqual(reason_day, "daily_limit")
+
+            # На следующий UTC-день суточный лимит сбрасывается
+            ok_next_day, _ = reloaded.try_acquire(now=t0 + 86400)
+            self.assertTrue(ok_next_day)
+
+            # Cooldown после HTTP 429
+            reloaded.note_rate_limited(60.0, now=t0 + 86400)
+            ok_cd, reason_cd = reloaded.try_acquire(now=t0 + 86410)
+            self.assertFalse(ok_cd)
+            self.assertTrue(reason_cd.startswith("cooldown_"))
+
+            # 2) Проверка _sync_check_urlscan_domain: кэш HTTP 200 не тратит квоту, 429/403/ошибки НЕ кэшируются
+            test_limiter = UrlScanQuotaLimiter(file_path=Path(tmpdir) / "us_q2.json")
+
+            class _FakeResp:
+                def __init__(self, payload: dict, status: int = 200):
+                    self.status = status
+                    self._body = json.dumps(payload).encode("utf-8")
+
+                def read(self, _n: int = -1) -> bytes:
+                    return self._body
+
+                def __enter__(self):
+                    return self
+
+                def __exit__(self, *args):
+                    return False
+
+            reputation._URLSCAN_CACHE.clear()
+            malicious_payload = {
+                "total": 1,
+                "results": [
+                    {
+                        "page": {"domain": "phish-urlscan.example"},
+                        "verdicts": {"overall": {"malicious": True, "score": 100}},
+                    }
+                ],
+            }
+            with patch.object(reputation, "urlscan_quota", test_limiter), patch.object(
+                reputation._SAFE_URL_OPENER, "open", return_value=_FakeResp(malicious_payload)
+            ) as mock_open:
+                r1 = reputation._sync_check_urlscan_domain("phish-urlscan.example", "us-secret-key")
+                r2 = reputation._sync_check_urlscan_domain("phish-urlscan.example", "us-secret-key")
+                self.assertTrue(r1)
+                self.assertTrue(r2)
+                self.assertEqual(mock_open.call_count, 1)
+                self.assertEqual(test_limiter.status()["day_used"], 1)
+
+            # При HTTP 429 результат None, включается cooldown, а домен НЕ кэшируется
+            err_429 = urllib.error.HTTPError(
+                "https://urlscan.io/api/v1/search/?q=domain%3Arate-limited-us.example&size=5",
+                429,
+                "Too Many Requests",
+                hdrs={},
+                fp=io.BytesIO(b'{"message":"Rate limit exceeded"}'),
+            )
+            with patch.object(reputation, "urlscan_quota", test_limiter), patch.object(
+                reputation._SAFE_URL_OPENER, "open", side_effect=err_429
+            ):
+                r429 = reputation._sync_check_urlscan_domain("rate-limited-us.example", "")
+                self.assertIsNone(r429)
+                self.assertNotIn("rate-limited-us.example", reputation._URLSCAN_CACHE)
+                self.assertGreater(test_limiter.status()["cooldown_remaining_sec"], 0)
+
+            # При HTTP 403 результат None и домен НЕ кэшируется
+            test_limiter_403 = UrlScanQuotaLimiter(file_path=Path(tmpdir) / "us_q403.json")
+            err_403 = urllib.error.HTTPError(
+                "https://urlscan.io/api/v1/search/?q=domain%3Anew-acc.example&size=5",
+                403,
+                "Forbidden",
+                hdrs={},
+                fp=io.BytesIO(b'{"message":"Your account is too new to perform this action"}'),
+            )
+            with patch.object(reputation, "urlscan_quota", test_limiter_403), patch.object(
+                reputation._SAFE_URL_OPENER, "open", side_effect=err_403
+            ):
+                r403 = reputation._sync_check_urlscan_domain("new-acc.example", "us_new_acc_key")
+                self.assertIsNone(r403)
+                self.assertNotIn("new-acc.example", reputation._URLSCAN_CACHE)
+
+                # verify_urlscan_key распознаёт антиспам-карантин 403 и не светит ключ
+                ok_new, msg_new = reputation.verify_urlscan_key("us_new_acc_key")
+                self.assertFalse(ok_new)
+                self.assertIn("карантин", msg_new.lower())
+                self.assertNotIn("us_new_acc_key", msg_new)
+
+            # 3) Проверка verify_urlscan_key + Native Host RPC (test_api_key и get_api_keys_status)
+            test_limiter3 = UrlScanQuotaLimiter(file_path=Path(tmpdir) / "us_q3.json")
+            with patch.object(reputation, "urlscan_quota", test_limiter3), patch.object(
+                reputation._SAFE_URL_OPENER,
+                "open",
+                return_value=_FakeResp({"total": 42, "results": []}),
+            ), patch.dict(os.environ, {"URLSCAN_API_KEY": "us_live_test_key_9999"}, clear=False):
+                rpc_res = asyncio.run(
+                    handle_native_request({"id": "us1", "action": "test_api_key", "payload": {"key_id": "urlscan_api_key"}})
+                )
+                self.assertTrue(rpc_res["ok"])
+                self.assertTrue(rpc_res["data"]["valid"])
+                self.assertIn("42 записей", rpc_res["data"]["message"])
+                self.assertNotIn("us_live_test_key_9999", rpc_res["data"]["message"])
+
+                st_res = asyncio.run(handle_native_request({"id": "us2", "action": "get_api_keys_status", "payload": {}}))
+                self.assertTrue(st_res["ok"])
+                self.assertEqual(st_res["data"]["urlscan_api_key"]["quota"]["day_used"], 1)
+                self.assertEqual(st_res["data"]["urlscan_api_key"]["quota"]["minute_limit"], 120)
+                self.assertEqual(st_res["data"]["urlscan_api_key"]["quota"]["hour_limit"], 1000)
+                self.assertEqual(st_res["data"]["urlscan_api_key"]["quota"]["day_limit"], 1000)
+
 
 if __name__ == "__main__":
     unittest.main()

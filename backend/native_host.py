@@ -109,15 +109,17 @@ async def handle_native_request(msg: dict[str, Any]) -> dict[str, Any]:
             }
 
         if action == "get_api_keys_status":
-            from backend.reputation import vt_quota
+            from backend.reputation import urlscan_quota, vt_quota
 
             st = api_secrets.status()
             if "virustotal_api_key" in st:
                 st["virustotal_api_key"] = {**st["virustotal_api_key"], "quota": vt_quota.status()}
+            if "urlscan_api_key" in st:
+                st["urlscan_api_key"] = {**st["urlscan_api_key"], "quota": urlscan_quota.status()}
             return {"id": req_id, "ok": True, "data": st}
 
         if action == "set_api_key":
-            from backend.reputation import vt_quota
+            from backend.reputation import urlscan_quota, vt_quota
 
             key_id = str(payload.get("key_id", "")).strip()
             value = str(payload.get("value", "")).strip()
@@ -127,16 +129,20 @@ async def handle_native_request(msg: dict[str, Any]) -> dict[str, Any]:
             st = api_secrets.status()
             if "virustotal_api_key" in st:
                 st["virustotal_api_key"] = {**st["virustotal_api_key"], "quota": vt_quota.status()}
+            if "urlscan_api_key" in st:
+                st["urlscan_api_key"] = {**st["urlscan_api_key"], "quota": urlscan_quota.status()}
             return {"id": req_id, "ok": True, "data": st}
 
         if action == "delete_api_key":
-            from backend.reputation import vt_quota
+            from backend.reputation import urlscan_quota, vt_quota
 
             key_id = str(payload.get("key_id", "")).strip()
             api_secrets.delete_key(key_id)
             st = api_secrets.status()
             if "virustotal_api_key" in st:
                 st["virustotal_api_key"] = {**st["virustotal_api_key"], "quota": vt_quota.status()}
+            if "urlscan_api_key" in st:
+                st["urlscan_api_key"] = {**st["urlscan_api_key"], "quota": urlscan_quota.status()}
             return {"id": req_id, "ok": True, "data": st}
 
         if action == "test_api_key":
@@ -152,6 +158,12 @@ async def handle_native_request(msg: dict[str, Any]) -> dict[str, Any]:
 
                 vt_key = api_secrets.get_key("virustotal_api_key")
                 ok_flag, detail = await asyncio.to_thread(verify_virustotal_key, vt_key)
+                return {"id": req_id, "ok": True, "data": {"valid": ok_flag, "message": detail}}
+            if key_id == "urlscan_api_key":
+                from backend.reputation import verify_urlscan_key
+
+                urlscan_key = api_secrets.get_key("urlscan_api_key")
+                ok_flag, detail = await asyncio.to_thread(verify_urlscan_key, urlscan_key)
                 return {"id": req_id, "ok": True, "data": {"valid": ok_flag, "message": detail}}
             return {"id": req_id, "ok": False, "error": f"Проверка для '{key_id}' не поддерживается."}
 
