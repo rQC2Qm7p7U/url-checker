@@ -644,6 +644,8 @@ def _run_content_analyzers(normalized_target: str, fetch_res, url_res):
         unpacked_fragments=unpack_res.unpacked_fragments,
         all_scripts_text=all_scripts,
         is_trusted_domain=url_res.is_trusted_domain,
+        normalized_scripts=unpack_res.normalized_scripts,
+        normalized_html=unpack_res.normalized_html,
     )
     dom_res.stats.external_scripts_total = len(fetch_res.external_script_urls)
     dom_res.stats.external_scripts_scanned = len(fetch_res.external_scripts_content)
@@ -653,6 +655,8 @@ def _run_content_analyzers(normalized_target: str, fetch_res, url_res):
         scripts_list=all_scripts,
         unpacked_fragments=unpack_res.unpacked_fragments,
         is_trusted_domain=url_res.is_trusted_domain,
+        normalized_scripts=unpack_res.normalized_scripts,
+        norm_techniques=unpack_res.techniques_detected,
     )
 
     web3_res = analyze_web3(
@@ -661,6 +665,7 @@ def _run_content_analyzers(normalized_target: str, fetch_res, url_res):
         unpacked_fragments=unpack_res.unpacked_fragments,
         is_trusted_domain=url_res.is_trusted_domain,
         final_host=urllib.parse.urlsplit(fetch_res.final_url).hostname or "",
+        normalized_scripts=unpack_res.normalized_scripts,
     )
     return all_scripts, unpack_res, dom_res, js_res, web3_res
 

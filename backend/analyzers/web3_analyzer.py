@@ -4,7 +4,7 @@ import re
 from dataclasses import dataclass, field
 
 from backend.models import Finding
-from backend.unpacker import normalize_and_fold_js
+from backend.unpacker import normalize_scripts_isolated
 
 _WALLET_PROVIDER_RE = re.compile(
     r"""\b(?:window\.ethereum|ethereum\.request|window\.solana|window\.phantom|window\.tronWeb|window\.ton)\b""",
@@ -52,6 +52,7 @@ def analyze_web3(
     unpacked_fragments: list[str],
     is_trusted_domain: bool,
     final_host: str = "",
+    normalized_scripts: list[str] | None = None,
 ) -> Web3AnalysisResult:
     res = Web3AnalysisResult()
     host_low = (final_host or "").lower().strip(".")
@@ -64,7 +65,12 @@ def analyze_web3(
     if not raw_combined.strip():
         return res
 
-    norm_combined, _ = normalize_and_fold_js(raw_combined)
+    if normalized_scripts is not None:
+        norm_frags, _ = normalize_scripts_isolated(unpacked_fragments) if unpacked_fragments else ([], [])
+        norm_combined = "\n".join([*normalized_scripts, *norm_frags])
+    else:
+        norm_list, _ = normalize_scripts_isolated([*scripts_list, *unpacked_fragments])
+        norm_combined = "\n".join(norm_list)
     combined = raw_combined + "\n" + norm_combined
 
     provider_match = _WALLET_PROVIDER_RE.search(combined)

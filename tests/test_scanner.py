@@ -2090,6 +2090,77 @@ class TestUrlCheckerEngine(unittest.TestCase):
                 self.assertEqual(st_res["data"]["urlscan_api_key"]["quota"]["hour_limit"], 1000)
                 self.assertEqual(st_res["data"]["urlscan_api_key"]["quota"]["day_limit"], 1000)
 
+    def test_isolated_js_normalization_strict_eval_and_benign_hidden_iframes(self) -> None:
+        from backend.analyzers.js_analyzer import analyze_js
+        from backend.unpacker import normalize_and_fold_js, unpack_content
+
+        # 1) Изоляция нормализации между скриптами: алиас var r = decodeURIComponent из 1-го скрипта
+        #    НЕ должен протекать во 2-й скрипт (как происходило между gtag.js и criteo/ld.js)
+        script_a = "var r = decodeURIComponent; console.log(r('hello'));"
+        script_b = 'this.queueAndEval(r([{event:"flush"},{event:"setRequestType",type:"beacon"}]));'
+        unpack_res = unpack_content("https://example-etf.com/page", "<html></html>", [script_a, script_b])
+        js_res = analyze_js(
+            html_text="<html></html>",
+            scripts_list=[script_a, script_b],
+            unpacked_fragments=unpack_res.unpacked_fragments,
+            is_trusted_domain=False,
+            normalized_scripts=unpack_res.normalized_scripts,
+            norm_techniques=unpack_res.techniques_detected,
+        )
+        self.assertNotIn("JS_DYNAMIC_EXEC_DECODE", {f.id for f in js_res.findings})
+
+        # 2) _DYNAMIC_EXEC_RE: регистрозависимость и границы идентификаторов
+        benign_calls = [
+            "this.queueAndEval(decodeURIComponent(x));",
+            "obj.eval(atob(x));",
+            "myEval(unescape(x));",
+            "customFunction(String.fromCharCode(65));",
+        ]
+        for code in benign_calls:
+            with self.subTest(benign_js=code):
+                r = analyze_js("", [code], [], False)
+                self.assertNotIn("JS_DYNAMIC_EXEC_DECODE", {f.id for f in r.findings})
+
+        malicious_calls = [
+            'eval(atob("YWxlcnQoMSk="));',
+            "window.eval(decodeURIComponent(payload));",
+            "new Function(String.fromCharCode(97, 108, 101, 114, 116));",
+            'document.write(unescape("%3Cscript%3E"));',
+            'const dec = window.atob; eval(dec("YWxlcnQoMSk="));',
+        ]
+        for code in malicious_calls:
+            with self.subTest(malicious_js=code):
+                r = analyze_js("", [code], [], False)
+                self.assertIn("JS_DYNAMIC_EXEC_DECODE", {f.id for f in r.findings})
+
+        # 3) _FUNC_CALL_IDENT_RE не переписывает методы объектов (obj.dec(...)) и объявления функций
+        norm_method, _ = normalize_and_fold_js("const dec = window.atob; obj.dec('abc'); function dec(x){return x;}")
+        self.assertIn("obj.dec('abc')", norm_method)
+        self.assertIn("function dec(x)", norm_method)
+
+        # 4) Скрытые <iframe>: GTM <noscript> и same-site не дают ложных срабатываний,
+        #    а внешний недоверенный скрытый <iframe> по-прежнему ловится
+        benign_iframe_html = """
+        <html><body>
+          <noscript>
+            <iframe src="https://www.googletagmanager.com/ns.html?id=GTM-PH2RKKS8"
+                    height="0" width="0" style="display:none;visibility:hidden"></iframe>
+          </noscript>
+          <iframe src="/silent-refresh.html" style="display:none"></iframe>
+          <iframe src="https://challenges.cloudflare.com/turnstile" width="0" height="0"></iframe>
+        </body></html>
+        """
+        dom_benign = analyze_dom("https://example-etf.com/page", benign_iframe_html, [], [], False)
+        self.assertNotIn("DOM_HIDDEN_IFRAME", {f.id for f in dom_benign.findings})
+
+        evil_iframe_html = """
+        <html><body>
+          <iframe src="https://evil-exploit-gate.xyz/load" height="0" width="0" style="display:none"></iframe>
+        </body></html>
+        """
+        dom_evil = analyze_dom("https://example-etf.com/page", evil_iframe_html, [], [], False)
+        self.assertIn("DOM_HIDDEN_IFRAME", {f.id for f in dom_evil.findings})
+
 
 if __name__ == "__main__":
     unittest.main()

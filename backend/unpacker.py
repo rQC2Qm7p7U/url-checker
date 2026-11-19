@@ -16,6 +16,7 @@ MAX_ALIAS_ENTRIES = 20
 class UnpackResult:
     unpacked_fragments: list[str] = field(default_factory=list)
     normalized_scripts: list[str] = field(default_factory=list)
+    normalized_html: str = ""
     techniques_detected: list[str] = field(default_factory=list)
 
 
@@ -79,7 +80,7 @@ _FUNC_ARG_IDENT_RE = re.compile(
 _ALIAS_DECL_RE = re.compile(
     r"""\b(?:const|let|var)\s+([A-Za-z_$][A-Za-z0-9_$]{0,32})\s*=\s*(?:window\.|globalThis\.|self\.)?(atob|unescape|decodeURIComponent|eval)\b"""
 )
-_FUNC_CALL_IDENT_RE = re.compile(r"""\b([A-Za-z_$][A-Za-z0-9_$]{0,32})(\s*\()""")
+_FUNC_CALL_IDENT_RE = re.compile(r"""(?<![.\w$])(?<!function\s)\b([A-Za-z_$][A-Za-z0-9_$]{0,32})(\s*\()""")
 
 _STRING_CONCAT_DOUBLE_RE = re.compile(r'"([^"\\]{0,400})"\s*\+\s*"([^"\\]{0,400})"')
 _STRING_CONCAT_SINGLE_RE = re.compile(r"'([^'\\]{0,400})'\s*\+\s*'([^'\\]{0,400})'")
@@ -245,7 +246,16 @@ def normalize_and_fold_js(code: str) -> tuple[str, list[str]]:
     for am in _ALIAS_DECL_RE.finditer(out):
         if len(alias_map) >= MAX_ALIAS_ENTRIES:
             break
-        alias_map[am.group(1)] = am.group(2)
+        alias_name = am.group(1)
+        # В крупных минифицированных бандлах однобуквенные имена (e, r, t, n) переиспользуются
+        # в десятках областей видимости — не подменяем их глобально, если имя переопределяется.
+        if len(alias_name) == 1 and len(out) > 4096:
+            redecl_pat = re.compile(
+                rf"(?:\b(?:var|let|const|function)\s+{re.escape(alias_name)}\b|,\s*{re.escape(alias_name)}\s*=)"
+            )
+            if len(redecl_pat.findall(out)) > 1:
+                continue
+        alias_map[alias_name] = am.group(2)
 
     if alias_map:
         alias_resolved = False
@@ -341,22 +351,39 @@ def _extract_encoded_blocks_from_text(source: str, result: UnpackResult) -> None
             pass
 
 
+def normalize_scripts_isolated(scripts: list[str]) -> tuple[list[str], list[str]]:
+    """
+    Нормализует каждый скрипт в собственной изолированной области видимости,
+    чтобы локальные переменные и алиасы минификатора из одного файла (например, gtag.js)
+    не протекали в другие скрипты и не обрезали их по лимиту MAX_NORMALIZE_CHARS.
+    """
+    normalized_list: list[str] = []
+    all_techniques: list[str] = []
+    for script in scripts:
+        if not script:
+            continue
+        norm_s, s_techs = normalize_and_fold_js(script)
+        normalized_list.append(norm_s)
+        for tech in s_techs:
+            if tech not in all_techniques:
+                all_techniques.append(tech)
+    return normalized_list, all_techniques
+
+
 def unpack_content(raw_url: str, html_text: str, scripts_text: list[str]) -> UnpackResult:
     result = UnpackResult()
 
     norm_html, html_techs = normalize_and_fold_js(html_text)
+    result.normalized_html = norm_html
     for t in html_techs:
         if t not in result.techniques_detected:
             result.techniques_detected.append(t)
 
-    for s in scripts_text:
-        if not s:
-            continue
-        norm_s, s_techs = normalize_and_fold_js(s)
-        result.normalized_scripts.append(norm_s)
-        for t in s_techs:
-            if t not in result.techniques_detected:
-                result.techniques_detected.append(t)
+    norm_scripts, script_techs = normalize_scripts_isolated(scripts_text)
+    result.normalized_scripts.extend(norm_scripts)
+    for t in script_techs:
+        if t not in result.techniques_detected:
+            result.techniques_detected.append(t)
 
     combined_sources = [raw_url, html_text, norm_html, *scripts_text, *result.normalized_scripts]
     for source in combined_sources:

@@ -4,7 +4,7 @@ import re
 from dataclasses import dataclass, field
 
 from backend.models import Finding
-from backend.unpacker import normalize_and_fold_js
+from backend.unpacker import normalize_scripts_isolated
 
 # 1. ClickFix / Fake Captcha / Pastejacking (копирование команд терминала в буфер обмена)
 _CLIPBOARD_WRITE_RE = re.compile(
@@ -40,7 +40,7 @@ _OBFUSCATOR_ROTATION_RE = re.compile(
 )
 
 _DEAN_EDWARDS_PACKER_RE = re.compile(
-    r"""eval\s*\(\s*function\s*\(\s*p\s*,\s*a\s*,\s*c\s*,\s*k\s*,\s*e\s*,\s*[dr]\s*\)""",
+    r"""(?<![.\w$])eval\s*\(\s*function\s*\(\s*p\s*,\s*a\s*,\s*c\s*,\s*k\s*,\s*e\s*,\s*[dr]\s*\)""",
     re.IGNORECASE,
 )
 
@@ -49,9 +49,9 @@ _JSFUCK_AAENCODE_RE = re.compile(
 )
 
 # 4. Динамическое исполнение декодированного пейлоада (eval(atob(...)), document.write(window.atob(...)))
+# В JS встроенные функции регистрозависимы; запрещаем совпадения с методами вроде this.queueAndEval(...)
 _DYNAMIC_EXEC_RE = re.compile(
-    r"""(?:eval|Function|setTimeout|setInterval|document\.write(?:ln)?)\s*\(\s*(?:(?:window\.|globalThis\.|self\.)?atob|unescape|decodeURIComponent|String\.fromCharCode)\s*\(""",
-    re.IGNORECASE,
+    r"""(?:(?<![.\w$])(?:eval|Function|setTimeout|setInterval)|(?<![.\w$])(?:window|globalThis|self)\.(?:eval|Function|setTimeout|setInterval)|(?<![.\w$])document\.write(?:ln)?)\s*\(\s*(?:(?:window\.|globalThis\.|self\.)?atob|unescape|decodeURIComponent|String\.fromCharCode)\s*\("""
 )
 
 _DYNAMIC_IMPORT_OR_WORKER_RE = re.compile(
@@ -93,6 +93,8 @@ def analyze_js(
     scripts_list: list[str],
     unpacked_fragments: list[str],
     is_trusted_domain: bool,
+    normalized_scripts: list[str] | None = None,
+    norm_techniques: list[str] | None = None,
 ) -> JsAnalysisResult:
     res = JsAnalysisResult()
 
@@ -100,10 +102,17 @@ def analyze_js(
     if not raw_js.strip():
         return res
 
-    normalized_js, norm_techniques = normalize_and_fold_js(raw_js)
+    if normalized_scripts is not None:
+        norm_frags, frag_techs = normalize_scripts_isolated(unpacked_fragments) if unpacked_fragments else ([], [])
+        normalized_js = "\n".join([*normalized_scripts, *norm_frags])
+        detected_techs = list(norm_techniques or []) + frag_techs
+    else:
+        norm_list, detected_techs = normalize_scripts_isolated([*scripts_list, *unpacked_fragments])
+        normalized_js = "\n".join(norm_list)
+
     combined_js = raw_js + "\n" + normalized_js
 
-    if norm_techniques and not is_trusted_domain:
+    if detected_techs and not is_trusted_domain:
         res.has_obfuscation = True
 
     # 1. ClickFix / Pastejacking в JS — проверяется ВСЕГДА (включая доверенные домены с UGC!)

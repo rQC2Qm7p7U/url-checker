@@ -12,7 +12,7 @@ from backend.analyzers.url_analyzer import (
 )
 from backend.html_dom import parse_html_document
 from backend.models import DomStats, Finding
-from backend.unpacker import normalize_and_fold_js
+from backend.unpacker import normalize_and_fold_js, normalize_scripts_isolated
 
 # Ищет как полный URL api.telegram.org/bot..., так и путь /bot<id>:<token>/sendMessage (если хост собран динамически)
 _TELEGRAM_EXFIL_RE = re.compile(
@@ -77,6 +77,62 @@ _JS_NETWORK_EXFIL_RE = re.compile(
     r"""(?:\bfetch\s*\(\s*['"`](https?://[^'"`\s]+|/[^'"`\s]*)|new\s+XMLHttpRequest|navigator\.sendBeacon\s*\(|axios\.(?:post|put|request)\s*\(|new\s+WebSocket\s*\(\s*['"`]wss?://)""",
     re.IGNORECASE,
 )
+
+# Доверенные сторонние сервисы аналитики, тег-менеджмента, капчи и согласия (CMP),
+# которые штатно используют скрытые/нулевые <iframe> (например, Google Tag Manager <noscript>)
+_TRUSTED_IFRAME_EMBED_REG_DOMAINS = frozenset(
+    {
+        "googletagmanager.com",
+        "doubleclick.net",
+        "googlesyndication.com",
+        "googleadservices.com",
+        "recaptcha.net",
+        "hcaptcha.com",
+        "cookiebot.com",
+        "cookielaw.org",
+        "onetrust.com",
+        "trustarc.com",
+        "hsforms.net",
+        "youtube-nocookie.com",
+    }
+)
+
+_TRUSTED_IFRAME_EMBED_HOSTS = frozenset(
+    {
+        "challenges.cloudflare.com",
+        "js.stripe.com",
+        "connect.facebook.net",
+        "mc.yandex.ru",
+    }
+)
+
+
+def _is_benign_hidden_iframe_src(raw_src: str, final_url: str, page_reg_domain: str) -> bool:
+    """Возвращает True для пустых/служебных, same-site или доверенных инфраструктурных <iframe>."""
+    s = (raw_src or "").strip()
+    if not s:
+        return True
+    low = s.lower()
+    if low.startswith("about:blank") or low in {"javascript:false", "javascript:void(0)", "javascript:''", 'javascript:""'}:
+        return True
+
+    resolved = urllib.parse.urljoin(final_url, s)
+    parsed = urllib.parse.urlsplit(resolved)
+    if parsed.scheme.lower() not in {"http", "https"}:
+        return False
+
+    iframe_host = (parsed.hostname or "").lower().strip(".")
+    if not iframe_host:
+        return True
+
+    iframe_reg = get_registrable_domain(iframe_host)
+    if page_reg_domain and iframe_reg == page_reg_domain:
+        return True
+    if iframe_reg in _TRUSTED_IFRAME_EMBED_REG_DOMAINS or iframe_host in _TRUSTED_IFRAME_EMBED_HOSTS:
+        return True
+    if iframe_host in {"www.google.com", "google.com"} and parsed.path.startswith("/recaptcha"):
+        return True
+    return False
 
 
 @dataclass
@@ -169,6 +225,8 @@ def analyze_dom(
     unpacked_fragments: list[str],
     all_scripts_text: list[str],
     is_trusted_domain: bool,
+    normalized_scripts: list[str] | None = None,
+    normalized_html: str | None = None,
 ) -> DomAnalysisResult:
     res = DomAnalysisResult()
     res.stats.unpacked_blocks = len(unpacked_fragments)
@@ -184,9 +242,15 @@ def analyze_dom(
     page_host = (urllib.parse.urlsplit(final_url).hostname or "").lower()
     page_reg_domain = get_registrable_domain(page_host)
 
-    raw_full_source = combined_html + "\n" + "\n".join(all_scripts_text)
-    normalized_full_source, _ = normalize_and_fold_js(raw_full_source)
-    normalized_scripts_blob, _ = normalize_and_fold_js("\n".join([*all_scripts_text, *unpacked_fragments]))
+    norm_html_part = normalized_html if normalized_html is not None else normalize_and_fold_js(html_text or "")[0]
+    if normalized_scripts is not None:
+        norm_scripts_parts = list(normalized_scripts)
+    else:
+        norm_scripts_parts, _ = normalize_scripts_isolated(all_scripts_text)
+    norm_frags_parts, _ = normalize_scripts_isolated(unpacked_fragments) if unpacked_fragments else ([], [])
+
+    normalized_scripts_blob = "\n".join([*norm_scripts_parts, *norm_frags_parts])
+    normalized_full_source = "\n".join(p for p in [norm_html_part, normalized_scripts_blob] if p)
 
     (
         hidden_classes,
@@ -467,7 +531,7 @@ def analyze_dom(
 
         if zero_dims or has_hidden_attr or _HIDDEN_STYLE_RE.search(style) or hidden_by_css_rule:
             res.stats.hidden_iframes += 1
-            if not is_trusted_domain and src and not src.startswith("about:blank"):
+            if not is_trusted_domain and not _is_benign_hidden_iframe_src(src, final_url, page_reg_domain):
                 res.findings.append(
                     Finding(
                         id="DOM_HIDDEN_IFRAME",
