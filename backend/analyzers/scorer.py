@@ -1,0 +1,261 @@
+from __future__ import annotations
+
+from typing import Optional
+
+from backend.analyzers.dom_analyzer import DomAnalysisResult
+from backend.analyzers.js_analyzer import JsAnalysisResult
+from backend.analyzers.url_analyzer import UrlAnalysisResult
+from backend.analyzers.web3_analyzer import Web3AnalysisResult
+from backend.models import Finding, VerdictLevel
+from backend.unpacker import UnpackResult
+
+SEVERITY_ORDER = {"critical": 0, "high": 1, "medium": 2, "low": 3}
+
+# Шумные SPA-сигналы, которые могут встречаться на легитимных старых сайтах (≥ 1 года с валидным SSL)
+_ESTABLISHED_DOMAIN_NOISY_IDS = {
+    "UNPACK_HIDDEN_PAYLOAD",
+    "JS_OBFUSCATION_PACKER",
+    "JS_OBFUSCATION_MINOR",
+    "JS_DYNAMIC_EXEC_DECODE",
+    "DOM_PASSWORD_ON_UNTRUSTED",
+    "JS_FULLSCREEN_SPOOFING",
+    "JS_SERVICE_WORKER_REGISTER",
+    "URL_MANY_REDIRECTS",
+}
+
+
+def compute_contextual_risk(
+    url_res: UrlAnalysisResult,
+    dom_res: DomAnalysisResult,
+    js_res: JsAnalysisResult,
+    web3_res: Web3AnalysisResult,
+    unpack_res: UnpackResult,
+    ssl_valid: Optional[bool] = None,
+    ssl_error: Optional[str] = None,
+    ssrf_redirect_blocked: Optional[str] = None,
+    direct_malware_download: Optional[str] = None,
+    extra_findings: Optional[list[Finding]] = None,
+    fetch_error: Optional[str] = None,
+    html_was_inspected: bool = True,
+    domain_age_days: Optional[int] = None,
+    ssl_cert_age_hours: Optional[int] = None,
+) -> tuple[int, VerdictLevel, str, list[Finding]]:
+    """
+    Контекстный движок оценки риска v3.1:
+    - Чистая форма входа на собственном домене сайта дает 12 баллов (SAFE), не создавая ложной тревоги;
+    - Форма входа в сочетании с ЛЮБЫМ признаком подделки (бренд в заголовке, гомоглифы,
+      -webkit-text-security, динамический JS-пароль, fetch на чужой хост, atob-упаковка,
+      подозрительный TLD/туннель, невалидный SSL или молодой домен) активирует COMPOUND_CREDENTIAL_PHISHING (+40)
+      и выводит вердикт в DANGEROUS / CRITICAL (80–100);
+    - При ошибке загрузки без критических URL-признаков выставляется UNKNOWN.
+    """
+    all_findings: list[Finding] = [
+        *url_res.findings,
+        *dom_res.findings,
+        *js_res.findings,
+        *web3_res.findings,
+        *(extra_findings or []),
+    ]
+
+    if ssrf_redirect_blocked:
+        all_findings.append(
+            Finding(
+                id="NET_SSRF_REDIRECT_BLOCKED",
+                category="network",
+                severity="critical",
+                score_impact=85,
+                title="Атака SSRF через HTTP-редирект во внутреннюю сеть (заблокировано)",
+                description=(
+                    "Проверяемый сервер вернул HTTP 3xx перенаправление на внутренний, локальный "
+                    "или облачный метадата-адрес. Переход принудительно заблокирован защитой сканера."
+                ),
+                evidence=f"Location: {ssrf_redirect_blocked}",
+            )
+        )
+
+    if direct_malware_download:
+        all_findings.append(
+            Finding(
+                id="NET_DIRECT_MALWARE_DOWNLOAD",
+                category="exploit_js",
+                severity="critical",
+                score_impact=85,
+                title="Прямая выдача исполняемого файла (Direct Malware Download)",
+                description=(
+                    "Ссылка напрямую инициирует загрузку исполняемого или установочного бинарного файла "
+                    "(.exe, .msi, .dmg, .apk, .scr и др.). Загрузка тела прервана сканером до сохранения."
+                ),
+                evidence=direct_malware_download,
+            )
+        )
+
+    if ssl_valid is False:
+        all_findings.append(
+            Finding(
+                id="NET_INVALID_TLS_CERT",
+                category="network",
+                severity="medium",
+                score_impact=22,
+                title="Невалидный или самоподписанный TLS/SSL-сертификат",
+                description=(
+                    "HTTPS-соединение использует невалидный, просроченный или не соответствующий домену "
+                    "сертификат. Фишинговые и временные серверы часто имеют ошибки проверки цепочки доверия TLS."
+                ),
+                evidence=ssl_error or "SSL Certificate Verification Failed",
+            )
+        )
+
+    if unpack_res.unpacked_fragments and not url_res.is_trusted_domain:
+        techniques = ", ".join(sorted(set(unpack_res.techniques_detected)))
+        all_findings.append(
+            Finding(
+                id="UNPACK_HIDDEN_PAYLOAD",
+                category="exploit_js",
+                severity="high",
+                score_impact=35,
+                title=f"Распакован скрытый закодированный пейлоад ({len(unpack_res.unpacked_fragments)} шт.)",
+                description=(
+                    f"Пре-декодер обнаружил и распаковал скрытый контент ({techniques}), "
+                    "используемый для маскировки HTML-форм или вредоносных скриптов."
+                ),
+                evidence=unpack_res.unpacked_fragments[0][:180],
+            )
+        )
+
+    # Контекстные комбинированные правила (Compound Multipliers)
+    has_password_or_seed = dom_res.stats.password_inputs > 0 or dom_res.stats.seed_phrase_inputs > 0
+    has_brand_spoof = bool(url_res.impersonated_brand or dom_res.claimed_brand_in_title)
+    is_young_domain = domain_age_days is not None and domain_age_days <= 30
+    is_fresh_tls_cert = ssl_cert_age_hours is not None and ssl_cert_age_hours <= 48
+    is_established_domain = (
+        domain_age_days is not None
+        and domain_age_days >= 365
+        and ssl_valid is True
+        and not url_res.has_suspicious_tld_or_host
+        and not has_brand_spoof
+    )
+
+    # Свежий TLS-сертификат (<= 48 ч) — вспомогательный сигнал риска на недоверенном незрелом сайте
+    # (не срабатывает в одиночку на обычных автопродлениях Let's Encrypt)
+    if (
+        is_fresh_tls_cert
+        and not url_res.is_trusted_domain
+        and not is_established_domain
+        and (has_password_or_seed or has_brand_spoof or url_res.has_suspicious_tld_or_host or is_young_domain)
+    ):
+        all_findings.append(
+            Finding(
+                id="NET_FRESH_TLS_CERT",
+                category="network",
+                severity="low",
+                score_impact=10,
+                title=f"Свежевыпущенный TLS-сертификат (выдан {ssl_cert_age_hours} ч назад)",
+                description=(
+                    "TLS-сертификат сайта был выпущен менее 48 часов назад. В сочетании с формой ввода пароля "
+                    "или молодым доменом это характерный признак только что развернутого фишинга."
+                ),
+                evidence=f"TLS notBefore age: {ssl_cert_age_hours}h",
+            )
+        )
+
+    # Комбинация 1: Форма ввода учетных данных на недоверенном домене + любой признак подделки/обфускации/эксфильтрации
+    if has_password_or_seed and not url_res.is_trusted_domain and (
+        has_brand_spoof
+        or dom_res.has_suspicious_password_mechanic
+        or url_res.has_suspicious_tld_or_host
+        or ssl_valid is False
+        or is_young_domain
+        or (is_fresh_tls_cert and domain_age_days is None)
+        or (bool(unpack_res.unpacked_fragments) and not is_established_domain)
+    ):
+        brand_label = (url_res.impersonated_brand or dom_res.claimed_brand_in_title or "целевого сервиса").upper()
+        all_findings.append(
+            Finding(
+                id="COMPOUND_CREDENTIAL_PHISHING",
+                category="compound",
+                severity="critical",
+                score_impact=40,
+                title=f"Подтвержденная фишинговая атака (сбор учетных данных + признаки подделки {brand_label})",
+                description=(
+                    "Наличие формы ввода секретных данных (пароля / seed-фразы) в сочетании с имитацией бренда, "
+                    "маскировкой поля, отправкой на чужой хост или обфускацией указывает на фишинг."
+                ),
+                evidence=f"Полей пароля: {dom_res.stats.password_inputs}, Seed-полей: {dom_res.stats.seed_phrase_inputs}",
+            )
+        )
+
+    # Комбинация 2: Обращение к Web3 кошельку + обфускация JS или подозрительный домен
+    if web3_res.touches_wallet_provider and (
+        js_res.has_obfuscation or has_brand_spoof or url_res.has_suspicious_tld_or_host or is_young_domain
+    ):
+        all_findings.append(
+            Finding(
+                id="COMPOUND_WEB3_DRAINER",
+                category="compound",
+                severity="critical",
+                score_impact=25,
+                title="Высокая вероятность криптодрейнера (Web3 API + обфускация/подозрительный хост)",
+                description=(
+                    "Страница обращается к криптокошельку и одновременно использует обфускацию скриптов "
+                    "или подозрительный домен — характерный почерк Web3-дрейнеров."
+                ),
+                evidence="Wallet API + Obfuscation / Suspicious Host",
+            )
+        )
+
+    deduped_map: dict[str, Finding] = {}
+    for f in all_findings:
+        if f.id not in deduped_map or f.score_impact > deduped_map[f.id].score_impact:
+            deduped_map[f.id] = f
+
+    sorted_findings = sorted(
+        deduped_map.values(),
+        key=lambda item: (SEVERITY_ORDER.get(item.severity, 99), -item.score_impact),
+    )
+
+    high_med_sum = sum(f.score_impact for f in sorted_findings if f.severity in {"critical", "high", "medium"})
+    low_sum = min(25, sum(f.score_impact for f in sorted_findings if f.severity == "low"))
+    total_score = min(100, high_med_sum + low_sum)
+
+    # Динамическое доверие по возрасту домена (RDAP >= 365 дней + валидный SSL):
+    # если на зрелом сайте нет НИ ОДНОГО высокоуверенного признака атаки (ClickFix, Exfil, Drainer, BitB,
+    # OpenPhish/URLhaus, подмены бренда и т.д.), шумные SPA-эвристики смягчаются до SAFE (<= 15).
+    if is_established_domain and sorted_findings and all(f.id in _ESTABLISHED_DOMAIN_NOISY_IDS for f in sorted_findings):
+        total_score = min(total_score, 15)
+
+    if total_score >= 80:
+        verdict: VerdictLevel = "CRITICAL"
+    elif total_score >= 50:
+        verdict = "DANGEROUS"
+    elif total_score >= 20:
+        verdict = "SUSPICIOUS"
+    elif fetch_error and not url_res.is_trusted_domain:
+        verdict = "UNKNOWN"
+    elif not html_was_inspected and not url_res.is_trusted_domain:
+        verdict = "UNKNOWN"
+    else:
+        verdict = "SAFE"
+
+    if verdict == "UNKNOWN":
+        summary = (
+            f"Статус неизвестен (UNKNOWN): не удалось загрузить и проверить содержимое страницы "
+            f"({fetch_error or 'нет HTML-ответа'}). Переход не рекомендуется."
+        )
+    elif not sorted_findings:
+        if url_res.is_trusted_domain:
+            summary = "Безопасно: верифицированный доверенный домен, признаков вредоносного кода или фишинга не обнаружено."
+        else:
+            summary = "Проверено (низкий риск): в загруженном HTML и скриптах признаков фишинга, эксплойтов и дрейнеров не выявлено."
+    else:
+        top_titles = [f.title for f in sorted_findings[:3]]
+        prefix = {
+            "CRITICAL": "Критическая угроза! Переход крайне опасен",
+            "DANGEROUS": "Опасно! Высокий риск фишинга или вредоносного кода",
+            "SUSPICIOUS": "Подозрительная страница: требуется осторожность",
+            "UNVERIFIED": "Неподтвержденный источник",
+            "UNKNOWN": "Проверка не завершена",
+            "SAFE": "Низкий уровень риска (признаков подделки не выявлено)",
+        }[verdict]
+        summary = f"{prefix}: {'; '.join(top_titles)}."
+
+    return total_score, verdict, summary, sorted_findings

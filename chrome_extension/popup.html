@@ -1,0 +1,73 @@
+<!DOCTYPE html>
+<html lang="ru">
+<head>
+  <meta charset="utf-8">
+  <title>URL Checker</title>
+  <link rel="stylesheet" href="popup.css">
+</head>
+<body>
+  <header class="popup-header">
+    <div class="title-wrap">
+      <span class="logo">🛡️</span>
+      <div>
+        <h1>URL Checker</h1>
+        <p class="subtitle">Защита от фишинга и угроз</p>
+      </div>
+    </div>
+    <div class="header-actions">
+      <button id="openSettingsBtn" type="button" class="icon-btn" title="Открыть настройки">
+        ⚙️
+      </button>
+      <button id="openDashboardBtn" type="button" class="icon-btn" title="Открыть аналитическую панель">
+        ↗ Панель
+      </button>
+    </div>
+  </header>
+
+  <section class="settings-row">
+    <div id="hostStatusBar" class="host-status">⚡ Подключение к Native Host...</div>
+    <label class="guard-toggle">
+      <input type="checkbox" id="autoGuardCheckbox">
+      <span>🛡️ Автозащита при переходах (Auto-Guard + DNR)</span>
+    </label>
+  </section>
+
+  <section class="controls">
+    <button id="scanCurrentTabBtn" type="button" class="btn btn-primary full-width">
+      🔍 Проверить активную вкладку (+ живой DOM)
+    </button>
+
+    <form id="customUrlForm" class="url-form" autocomplete="off">
+      <input
+        id="customUrlInput"
+        type="text"
+        placeholder="Или вставьте любой URL для проверки..."
+        required
+      >
+      <button type="submit" class="btn btn-secondary">Проверить</button>
+    </form>
+  </section>
+
+  <div id="statusBanner" class="status-banner" hidden></div>
+
+  <section id="resultSection" class="result-section" hidden>
+    <div class="verdict-card">
+      <div id="scoreBadge" class="score-pill" data-verdict="SAFE">0 / 100</div>
+      <div class="verdict-info">
+        <strong id="verdictLabel" class="verdict-label">SAFE</strong>
+        <div id="scannedUrlText" class="scanned-url"></div>
+      </div>
+    </div>
+
+    <p id="summaryText" class="summary-text"></p>
+
+    <div id="findingsContainer" class="findings-list"></div>
+
+    <button id="openFullReportBtn" type="button" class="btn btn-outline full-width">
+      Открыть полный разбор в панели →
+    </button>
+  </section>
+
+  <script src="popup.js"></script>
+</body>
+</html>

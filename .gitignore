@@ -1,0 +1,16 @@
+# Byte-compiled / cache
+__pycache__/
+*.py[cod]
+*$py.class
+
+# Runtime data, SQLite databases & tokens
+data/
+*.db
+*.db-wal
+*.db-shm
+scanner_token.txt
+
+# OS / Editor
+.DS_Store
+.vscode/
+.idea/

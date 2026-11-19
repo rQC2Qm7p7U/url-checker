@@ -1,0 +1,187 @@
+<!DOCTYPE html>
+<html lang="ru">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>URL Checker v3.7 — Аналитическая панель проверки ссылок</title>
+  <link rel="stylesheet" href="/styles.css">
+</head>
+<body>
+  <header class="top-bar">
+    <div class="container top-bar-inner">
+      <div class="brand">
+        <div class="brand-shield" aria-hidden="true">🛡️</div>
+        <div>
+          <h1 class="brand-title">URL Checker <span class="version-pill">v3.7 Hardened</span></h1>
+          <p class="brand-subtitle">Статическая деобфускация JS, DOM/CSS инспекция, aiodns SSRF-Guard и Headless-песочница</p>
+        </div>
+      </div>
+      <div class="top-actions">
+        <div class="token-pair-box">
+          <label for="tokenInput" class="sr-only">Код сопряжения X-Scanner-Token</label>
+          <input
+            id="tokenInput"
+            type="password"
+            placeholder="🔑 Код сопряжения (HttpOnly сессия)"
+            class="token-input"
+            title="Введённый код обменивается на защищённую HttpOnly cookie и не сохраняется в localStorage"
+          >
+          <button id="saveTokenBtn" type="button" class="btn btn-secondary btn-sm">Войти</button>
+          <button id="logoutBtn" type="button" class="btn btn-ghost btn-sm" hidden title="Завершить текущую HttpOnly-сессию">Выйти</button>
+          <button id="rotateTokenBtn" type="button" class="btn btn-ghost btn-sm" title="Сгенерировать новый токен и сбросить старые сессии">🔄 Ротация</button>
+        </div>
+        <a href="/demo/safe-page" target="_blank" rel="noopener noreferrer" class="btn btn-secondary">
+          🧪 Полигон ссылок
+        </a>
+        <span id="apiStatusBadge" class="status-pill status-online">API v3.7</span>
+      </div>
+    </div>
+  </header>
+
+  <main class="container main-grid">
+    <section class="scanner-column">
+      <div class="panel scanner-box">
+        <form id="scanForm" class="scan-form" autocomplete="off">
+          <label for="urlInput" class="sr-only">Введите ссылку для глубокой проверки</label>
+          <div class="input-group">
+            <input
+              id="urlInput"
+              name="url"
+              type="text"
+              required
+              placeholder="Вставьте URL для проверки (например, https://... или data:text/html...)"
+              class="url-input"
+            >
+            <button type="submit" id="scanSubmitBtn" class="btn btn-primary">
+              🔍 Проверить URL
+            </button>
+          </div>
+          <div class="scan-options" role="radiogroup" aria-label="Режим проверки">
+            <label class="checkbox-label" title="Внешние JS + базы угроз (OpenPhish, URLhaus, MetaMask) + онлайн-репутация (RDAP, URLScan, VT, GSB) + авто-Chromium при обфускации + быстрый кэш">
+              <input type="radio" name="scanMode" id="modeSmart" value="smart" checked>
+              <span>⚡ Умная проверка (по умолчанию)</span>
+            </label>
+            <label class="checkbox-label" title="Принудительный запуск Chromium (Playwright) + внешние JS + все базы угроз и онлайн-репутация + без кэша">
+              <input type="radio" name="scanMode" id="modeDeep" value="deep">
+              <span>🔬 Максимальная глубина (Chromium + без кэша)</span>
+            </label>
+          </div>
+        </form>
+
+        <div class="demos-bar">
+          <span class="demos-label">Быстрые тестовые атаки (безопасная песочница):</span>
+          <div id="demoButtonsContainer" class="demo-chips"></div>
+        </div>
+      </div>
+
+      <div id="loadingState" class="panel loading-panel" hidden>
+        <div class="spinner" aria-hidden="true"></div>
+        <div>
+          <h3>Выполняется многоуровневая инспекция ссылки...</h3>
+          <p class="muted">Проверка SSRF/DNS -> Склейка конкатенаций и деобфускация -> Анализ DOM, CSS, JS и Web3</p>
+        </div>
+      </div>
+
+      <article id="reportContainer" class="panel report-panel" hidden aria-live="polite">
+        <div class="report-header">
+          <div class="gauge-wrap">
+            <div id="scoreCircle" class="score-circle" data-verdict="SAFE">
+              <span id="scoreValue" class="score-number">0</span>
+              <span class="score-max">/ 100</span>
+            </div>
+          </div>
+
+          <div class="verdict-meta">
+            <div class="verdict-title-row">
+              <span id="verdictBadge" class="verdict-badge" data-verdict="SAFE">SAFE</span>
+              <span id="scanDuration" class="meta-tag">0 мс</span>
+              <span id="cachedTag" class="meta-tag" hidden>Из кэша</span>
+            </div>
+            <p id="reportSummary" class="report-summary"></p>
+            <div class="url-breakdown">
+              <div class="url-row">
+                <span class="url-label">Исходный URL:</span>
+                <code id="reportTargetUrl" class="url-code"></code>
+              </div>
+              <div class="url-row" id="finalUrlRow">
+                <span class="url-label">Конечный URL:</span>
+                <code id="reportFinalUrl" class="url-code"></code>
+              </div>
+            </div>
+          </div>
+        </div>
+
+        <div class="metrics-grid">
+          <div class="metric-card">
+            <span class="metric-label">HTTP / IP / SSL</span>
+            <strong id="metricHttpIp" class="metric-val">—</strong>
+          </div>
+          <div class="metric-card">
+            <span class="metric-label">Поля паролей / Seed</span>
+            <strong id="metricPasswords" class="metric-val">0 / 0</strong>
+          </div>
+          <div class="metric-card">
+            <span class="metric-label">Скрытые iframe</span>
+            <strong id="metricIframes" class="metric-val">0</strong>
+          </div>
+          <div class="metric-card">
+            <span class="metric-label">Внешние JS / Распаковано</span>
+            <strong id="metricScripts" class="metric-val">0 / 0</strong>
+          </div>
+        </div>
+
+        <div id="fetchErrorBanner" class="fetch-error-banner" hidden></div>
+
+        <div class="findings-section">
+          <h3 class="section-heading">
+            Обнаруженные индикаторы угроз и улики (<span id="findingsCount">0</span>)
+          </h3>
+          <div id="findingsList" class="findings-list"></div>
+        </div>
+
+        <div class="redirects-section">
+          <h3 class="section-heading">Цепочка переходов (Redirect Chain)</h3>
+          <ol id="redirectChainList" class="redirect-list"></ol>
+        </div>
+      </article>
+    </section>
+
+    <aside class="sidebar-column">
+      <div class="panel metrics-panel">
+        <div class="panel-title-row">
+          <h2>📊 Наблюдаемость и базы</h2>
+          <button id="refreshMetricsBtn" type="button" class="btn btn-ghost btn-sm">Обновить</button>
+        </div>
+        <div id="healthSummary" class="telemetry-summary">
+          <span class="muted">Загрузка статуса движка...</span>
+        </div>
+        <div id="telemetrySummary" class="telemetry-summary">
+          <span class="muted">Подключите токен для просмотра метрик.</span>
+        </div>
+      </div>
+
+      <div class="panel history-panel">
+        <div class="panel-title-row">
+          <h2>История проверок</h2>
+          <button id="clearHistoryBtn" type="button" class="btn btn-ghost btn-sm">Очистить</button>
+        </div>
+        <div id="historyList" class="history-list">
+          <p class="muted">История пока пуста.</p>
+        </div>
+      </div>
+
+      <div class="panel extension-guide-panel">
+        <h2>🧩 Браузерное расширение</h2>
+        <ol class="guide-steps">
+          <li>Откройте <code>chrome://extensions</code> -> включите <b>Режим разработчика</b>.</li>
+          <li>Нажмите <b>Загрузить распакованное</b> и выберите папку <code>chrome_extension</code>.</li>
+          <li>Зарегистрируйте Native Messaging Host один раз: <code>python3 install_native_host.py &lt;ID_расширения&gt;</code>.</li>
+          <li>При желании включите <b>«Автозащита при переходах (Auto-Guard + DNR)»</b> и настройте API-ключи в панели расширения.</li>
+        </ol>
+      </div>
+    </aside>
+  </main>
+
+  <script src="/app.js" defer></script>
+</body>
+</html>

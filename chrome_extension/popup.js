@@ -1,0 +1,202 @@
+const openSettingsBtn = document.getElementById("openSettingsBtn");
+const openDashboardBtn = document.getElementById("openDashboardBtn");
+const hostStatusBar = document.getElementById("hostStatusBar");
+const autoGuardCheckbox = document.getElementById("autoGuardCheckbox");
+const scanCurrentTabBtn = document.getElementById("scanCurrentTabBtn");
+const customUrlForm = document.getElementById("customUrlForm");
+const customUrlInput = document.getElementById("customUrlInput");
+const statusBanner = document.getElementById("statusBanner");
+const resultSection = document.getElementById("resultSection");
+const scoreBadge = document.getElementById("scoreBadge");
+const verdictLabel = document.getElementById("verdictLabel");
+const scannedUrlText = document.getElementById("scannedUrlText");
+const summaryText = document.getElementById("summaryText");
+const findingsContainer = document.getElementById("findingsContainer");
+const openFullReportBtn = document.getElementById("openFullReportBtn");
+
+let currentReportScanId = null;
+
+function showStatus(text) {
+  statusBanner.hidden = false;
+  statusBanner.textContent = text;
+}
+
+function hideStatus() {
+  statusBanner.hidden = true;
+}
+
+const POPUP_VERDICT_LABELS = {
+  SAFE: "🟢 Безопасно",
+  SUSPICIOUS: "🟡 Будьте осторожны",
+  DANGEROUS: "🟠 Опасно",
+  CRITICAL: "🔴 Критическая угроза",
+  UNKNOWN: "⚪ Не удалось проверить",
+  UNVERIFIED: "⚪ Не подтверждено"
+};
+
+function renderPopupReport(report) {
+  hideStatus();
+  resultSection.hidden = false;
+  currentReportScanId = report.scan_id;
+
+  scoreBadge.dataset.verdict = report.verdict;
+  scoreBadge.textContent = `${report.risk_score} / 100`;
+
+  verdictLabel.textContent = POPUP_VERDICT_LABELS[report.verdict] || report.verdict;
+  scannedUrlText.textContent = report.final_url || report.target_url;
+  summaryText.textContent = report.summary;
+
+  findingsContainer.replaceChildren();
+  const topFindings = (report.findings || []).slice(0, 4);
+  for (const f of topFindings) {
+    const item = document.createElement("div");
+    item.className = "finding-item";
+
+    const title = document.createElement("strong");
+    title.textContent = `${f.title} (+${f.score_impact})`;
+
+    const desc = document.createElement("span");
+    desc.textContent = f.description;
+
+    item.append(title, desc);
+    findingsContainer.appendChild(item);
+  }
+}
+
+async function checkNativeHostStatus() {
+  const resp = await chrome.runtime.sendMessage({
+    type: "URL_CHECKER_NATIVE_CALL",
+    action: "health",
+    payload: {}
+  });
+  if (resp?.ok) {
+    const caps = resp.data?.capabilities || {};
+    const feeds = caps.feeds || {};
+    const trancoPart = feeds.tranco_count ? ` • Tranco ${Math.round(feeds.tranco_count / 1000)}k` : "";
+    hostStatusBar.dataset.state = "ok";
+    hostStatusBar.textContent = `● Защита активна${trancoPart}`;
+    hostStatusBar.title = `DNS: ${caps.aiodns ? "aiodns" : "stdlib"} • Chromium: ${caps.playwright ? "активен" : "не установлен"}`;
+  } else {
+    hostStatusBar.dataset.state = "error";
+    hostStatusBar.textContent = `⚠️ Выполните 1 раз: python3 install_native_host.py ${chrome.runtime.id}`;
+  }
+}
+
+async function triggerScan(url, renderedHtml = null, forceRescan = true, tabId = null) {
+  resultSection.hidden = true;
+  showStatus("Выполняется глубокий анализ ссылки и контента...");
+
+  const response = await chrome.runtime.sendMessage({
+    type: "URL_CHECKER_RUN_SCAN",
+    url,
+    renderedHtml,
+    forceRescan,
+    tabId
+  });
+
+  if (!response?.ok) {
+    showStatus(response?.error || "Ошибка связи с Native Messaging Host.");
+    return;
+  }
+
+  renderPopupReport(response.report);
+}
+
+autoGuardCheckbox.addEventListener("change", async () => {
+  await chrome.storage.local.set({ autoGuardEnabled: autoGuardCheckbox.checked });
+});
+
+openSettingsBtn.addEventListener("click", async () => {
+  await chrome.tabs.create({ url: chrome.runtime.getURL("dashboard.html#settings") });
+});
+
+openDashboardBtn.addEventListener("click", async () => {
+  await chrome.tabs.create({ url: chrome.runtime.getURL("dashboard.html") });
+});
+
+if (chrome.storage?.onChanged) {
+  chrome.storage.onChanged.addListener((changes, area) => {
+    if (area === "local" && changes.autoGuardEnabled) {
+      autoGuardCheckbox.checked = Boolean(changes.autoGuardEnabled.newValue);
+    }
+  });
+}
+
+openFullReportBtn.addEventListener("click", async () => {
+  const url = currentReportScanId
+    ? chrome.runtime.getURL(`dashboard.html?scan_id=${encodeURIComponent(currentReportScanId)}`)
+    : chrome.runtime.getURL("dashboard.html");
+  await chrome.tabs.create({ url });
+});
+
+scanCurrentTabBtn.addEventListener("click", async () => {
+  const [tab] = await chrome.tabs.query({ active: true, currentWindow: true });
+  if (!tab?.id) {
+    showStatus("Не удалось определить активную вкладку.");
+    return;
+  }
+
+  let tabUrl = tab.url || "";
+  let renderedHtml = null;
+
+  try {
+    await chrome.scripting.executeScript({
+      target: { tabId: tab.id },
+      files: ["content.js"]
+    });
+    const snap = await chrome.tabs.sendMessage(tab.id, {
+      type: "URL_CHECKER_GET_DOM_SNAPSHOT"
+    });
+    if (snap?.html) {
+      renderedHtml = snap.html;
+    }
+    if (!tabUrl) {
+      const [locRes] = await chrome.scripting.executeScript({
+        target: { tabId: tab.id },
+        func: () => window.location.href
+      });
+      tabUrl = locRes?.result || "";
+    }
+  } catch (_err) {
+    renderedHtml = null;
+  }
+
+  if (!tabUrl) {
+    showStatus("На системных страницах браузера (chrome://) чтение вкладки недоступно. Вставьте URL вручную.");
+    return;
+  }
+
+  await triggerScan(tabUrl, renderedHtml, true, tab.id);
+});
+
+customUrlForm.addEventListener("submit", async (e) => {
+  e.preventDefault();
+  const target = customUrlInput.value.trim();
+  if (target) {
+    const [tab] = await chrome.tabs.query({ active: true, currentWindow: true });
+    await triggerScan(target, null, true, tab?.id || null);
+  }
+});
+
+(async () => {
+  const [tab] = await chrome.tabs.query({ active: true, currentWindow: true });
+  const {
+    autoGuardEnabled = false,
+    tabReports = {},
+    lastScanReport
+  } = await chrome.storage.local.get([
+    "autoGuardEnabled",
+    "tabReports",
+    "lastScanReport"
+  ]);
+  autoGuardCheckbox.checked = Boolean(autoGuardEnabled);
+
+  const currentTabReport = tab?.id ? tabReports[String(tab.id)] : null;
+  if (currentTabReport) {
+    renderPopupReport(currentTabReport);
+  } else if (lastScanReport) {
+    renderPopupReport(lastScanReport);
+  }
+
+  await checkNativeHostStatus();
+})();

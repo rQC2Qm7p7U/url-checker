@@ -1,0 +1,395 @@
+import test from "node:test";
+import assert from "node:assert/strict";
+import fs from "node:fs";
+import path from "node:path";
+import vm from "node:vm";
+import crypto from "node:crypto";
+import { createRequire } from "node:module";
+import { fileURLToPath } from "node:url";
+
+const require = createRequire(import.meta.url);
+const __dirname = path.dirname(fileURLToPath(import.meta.url));
+const EXT_DIR = path.resolve(__dirname, "../chrome_extension");
+const utils = require("../chrome_extension/ext_utils.js");
+
+function createBackgroundHarness({ nativeHandler, failNative = false, initialLocal = {} }) {
+  const localStore = { ...initialLocal };
+  const sessionStore = {};
+  const dynamicRules = new Map();
+  const listeners = {
+    onInstalled: [],
+    onStartup: [],
+    onStorageChanged: [],
+    onBeforeNavigate: [],
+    onContextMenuClicked: [],
+    onTabRemoved: [],
+    onMessage: []
+  };
+  const badgeState = { text: "", color: "", title: "" };
+  const tabUpdates = [];
+  const tabsCreated = [];
+  const nativeCalls = [];
+
+  const EXT_ID = "abcdefghijklmnopabcdefghijklmnop";
+
+  function makeStorageArea(storeObj) {
+    return {
+      async get(keys) {
+        if (typeof keys === "string") {
+          return { [keys]: storeObj[keys] };
+        }
+        if (Array.isArray(keys)) {
+          const out = {};
+          for (const k of keys) {
+            if (k in storeObj) out[k] = storeObj[k];
+          }
+          return out;
+        }
+        return { ...storeObj };
+      },
+      async set(obj) {
+        Object.assign(storeObj, obj);
+      },
+      async remove(keys) {
+        const list = Array.isArray(keys) ? keys : [keys];
+        for (const k of list) delete storeObj[k];
+      }
+    };
+  }
+
+  const chromeMock = {
+    runtime: {
+      id: EXT_ID,
+      lastError: null,
+      getURL: (p) => `chrome-extension://${EXT_ID}/${p}`,
+      onInstalled: { addListener: (fn) => listeners.onInstalled.push(fn) },
+      onStartup: { addListener: (fn) => listeners.onStartup.push(fn) },
+      onMessage: { addListener: (fn) => listeners.onMessage.push(fn) },
+      connectNative: () => {
+        const msgListeners = [];
+        const discListeners = [];
+        return {
+          onMessage: { addListener: (fn) => msgListeners.push(fn) },
+          onDisconnect: { addListener: (fn) => discListeners.push(fn) },
+          postMessage: (msg) => {
+            nativeCalls.push(msg);
+            if (failNative) {
+              chromeMock.runtime.lastError = { message: "Specified native messaging host not found." };
+              queueMicrotask(() => {
+                for (const fn of discListeners) fn();
+                chromeMock.runtime.lastError = null;
+              });
+              return;
+            }
+            queueMicrotask(() => {
+              const resp = nativeHandler(msg);
+              for (const fn of msgListeners) fn(resp);
+            });
+          }
+        };
+      }
+    },
+    storage: {
+      local: makeStorageArea(localStore),
+      session: makeStorageArea(sessionStore),
+      onChanged: { addListener: (fn) => listeners.onStorageChanged.push(fn) }
+    },
+    action: {
+      async setBadgeText(opts) {
+        badgeState.text = opts.text;
+      },
+      async getBadgeText() {
+        return badgeState.text;
+      },
+      async setBadgeBackgroundColor(opts) {
+        badgeState.color = opts.color;
+      },
+      async setTitle(opts) {
+        badgeState.title = opts.title;
+      }
+    },
+    contextMenus: {
+      async removeAll() {},
+      create() {},
+      onClicked: { addListener: (fn) => listeners.onContextMenuClicked.push(fn) }
+    },
+    declarativeNetRequest: {
+      async getDynamicRules() {
+        return Array.from(dynamicRules.values());
+      },
+      async updateDynamicRules({ removeRuleIds = [], addRules = [] }) {
+        for (const id of removeRuleIds) dynamicRules.delete(id);
+        for (const r of addRules) dynamicRules.set(r.id, r);
+      }
+    },
+    webNavigation: {
+      onBeforeNavigate: { addListener: (fn) => listeners.onBeforeNavigate.push(fn) }
+    },
+    tabs: {
+      async update(tabId, props) {
+        tabUpdates.push({ tabId, ...props });
+      },
+      async create(props) {
+        tabsCreated.push(props);
+      },
+      async sendMessage() {
+        return {};
+      },
+      onRemoved: { addListener: (fn) => listeners.onTabRemoved.push(fn) }
+    },
+    scripting: {
+      async executeScript() {
+        return [];
+      }
+    }
+  };
+
+  const sandbox = {
+    chrome: chromeMock,
+    URL,
+    crypto,
+    setTimeout,
+    clearTimeout,
+    console,
+    importScripts: (scriptName) => {
+      const code = fs.readFileSync(path.join(EXT_DIR, scriptName), "utf8");
+      vm.runInContext(code, ctx, { filename: scriptName });
+    }
+  };
+  sandbox.globalThis = sandbox;
+  const ctx = vm.createContext(sandbox);
+  const bgCode = fs.readFileSync(path.join(EXT_DIR, "background.js"), "utf8");
+  vm.runInContext(bgCode, ctx, { filename: "background.js" });
+
+  return {
+    EXT_ID,
+    listeners,
+    localStore,
+    sessionStore,
+    dynamicRules,
+    badgeState,
+    tabUpdates,
+    tabsCreated,
+    nativeCalls
+  };
+}
+
+// ---------------------------------------------------------------------------
+// 1. Unit tests for ext_utils.js
+// ---------------------------------------------------------------------------
+
+test("stableRuleIdForUrl is deterministic and stays below preemptive DNR range (500000)", () => {
+  const id1 = utils.stableRuleIdForUrl("https://evil-phish.xyz/login");
+  const id2 = utils.stableRuleIdForUrl("https://evil-phish.xyz/login");
+  const id3 = utils.stableRuleIdForUrl("https://other-phish.top/claim");
+
+  assert.equal(id1, id2);
+  assert.notEqual(id1, id3);
+  assert.ok(id1 >= 1000 && id1 < 500000, `Unexpected rule ID: ${id1}`);
+});
+
+test("buildDnrUrlFilter strips DNR wildcards and preserves clean anchor syntax", () => {
+  const { cleanHost, safeUrlFilter } = utils.buildDnrUrlFilter("https://Evil.Example/path*|test?a=1");
+  assert.equal(cleanHost, "evil.example");
+  assert.equal(safeUrlFilter, "||evil.example/pathtest^");
+});
+
+test("isOneTimeOrSensitiveUrl protects magic links, password resets, and unsubscribe URLs", () => {
+  const sensitive = [
+    "https://app.example.com/auth?token=abc123",
+    "https://app.example.com/reset-password/998877",
+    "https://app.example.com/verify-email?user=1",
+    "https://mail.example.com/unsubscribe/xyz",
+    "https://sso.example.com/oauth/callback?code=xyz",
+    "https://service.example.com/login?magic=1"
+  ];
+  for (const u of sensitive) {
+    assert.equal(utils.isOneTimeOrSensitiveUrl(u), true, `Expected sensitive: ${u}`);
+  }
+
+  const normal = [
+    "https://example.com/articles/security-guide",
+    "https://shop.example.org/products?page=2&sort=price",
+    "https://docs.google.com/document/d/12345/edit?usp=sharing"
+  ];
+  for (const u of normal) {
+    assert.equal(utils.isOneTimeOrSensitiveUrl(u), false, `Expected normal: ${u}`);
+  }
+});
+
+test("isDomainAllowlisted matches exact host and subdomains without suffix spoofing", () => {
+  const allowlist = ["company.com", "my-bank.org"];
+  assert.equal(utils.isDomainAllowlisted("company.com", allowlist), true);
+  assert.equal(utils.isDomainAllowlisted("mail.company.com", allowlist), true);
+  assert.equal(utils.isDomainAllowlisted("evil-company.com", allowlist), false);
+  assert.equal(utils.isDomainAllowlisted("company.com.evil.xyz", allowlist), false);
+});
+
+test("isValidScanId and sanitizeHttpNavUrl reject XSS/injection payloads", () => {
+  assert.equal(utils.isValidScanId("0f0e0e2e-2a60-46f2-85bc-a71c4698901a"), true);
+  assert.equal(utils.isValidScanId("../admin"), false);
+  assert.equal(utils.isValidScanId("<script>alert(1)</script>"), false);
+
+  assert.equal(utils.sanitizeHttpNavUrl("https://example.com/page"), "https://example.com/page");
+  assert.equal(utils.sanitizeHttpNavUrl("javascript:alert(1)"), "");
+  assert.equal(utils.sanitizeHttpNavUrl("data:text/html,<h1>x</h1>"), "");
+  assert.equal(utils.sanitizeHttpNavUrl("file:///etc/passwd"), "");
+});
+
+// ---------------------------------------------------------------------------
+// 2. Behavioral tests executing real background.js inside mocked Chrome MV3
+// ---------------------------------------------------------------------------
+
+test("background.js: preemptive DNR sync installs blocklist rules >= 500000 and respects user allowlist", async () => {
+  const h = createBackgroundHarness({
+    initialLocal: {
+      autoGuardEnabled: true,
+      userAllowlistDomains: ["corp-allowlisted.example"]
+    },
+    nativeHandler: (msg) => {
+      if (msg.action === "dnr_blocklist") {
+        return {
+          id: msg.id,
+          ok: true,
+          data: { domains: ["known-drainer.xyz", "corp-allowlisted.example", "openphish-hit.top"] }
+        };
+      }
+      return { id: msg.id, ok: true, data: {} };
+    }
+  });
+
+  await h.listeners.onInstalled[0]();
+  const rules = Array.from(h.dynamicRules.values());
+  assert.equal(rules.length, 2);
+  assert.deepEqual(
+    rules.map((r) => r.condition.requestDomains[0]).sort(),
+    ["known-drainer.xyz", "openphish-hit.top"]
+  );
+  assert.ok(rules.every((r) => r.id >= 500000 && r.action.type === "block"));
+});
+
+test("background.js: sets red '!' error badge when Native Host disconnects during Auto-Guard", async () => {
+  const h = createBackgroundHarness({
+    initialLocal: { autoGuardEnabled: true },
+    failNative: true
+  });
+
+  await h.listeners.onBeforeNavigate[0]({
+    frameId: 0,
+    tabId: 7,
+    url: "https://suspicious-target.xyz/login"
+  });
+
+  assert.equal(h.badgeState.text, "!");
+  assert.equal(h.badgeState.color, "#dc2626");
+  assert.match(h.badgeState.title, /Ошибка защиты/);
+});
+
+test("background.js: sends skip_network_fetch=true for one-time links, blocks CRITICAL, and handles Allow Once", async () => {
+  const h = createBackgroundHarness({
+    initialLocal: { autoGuardEnabled: true },
+    nativeHandler: (msg) => {
+      if (msg.action === "scan") {
+        const isPhish = msg.payload.url.includes("evil-phish.xyz");
+        return {
+          id: msg.id,
+          ok: true,
+          data: {
+            scan_id: "scan-abc-123",
+            target_url: msg.payload.url,
+            final_url: msg.payload.url,
+            verdict: isPhish ? "CRITICAL" : "SAFE",
+            risk_score: isPhish ? 95 : 0,
+            summary: isPhish ? "Phishing" : "Safe",
+            findings: []
+          }
+        };
+      }
+      return { id: msg.id, ok: true, data: {} };
+    }
+  });
+
+  // 1) Одноразовая ссылка: skip_network_fetch должен быть true
+  await h.listeners.onBeforeNavigate[0]({
+    frameId: 0,
+    tabId: 11,
+    url: "https://bank.example/reset-password?token=one-time-secret"
+  });
+  const firstScan = h.nativeCalls.find((c) => c.action === "scan");
+  assert.equal(firstScan.payload.skip_network_fetch, true);
+  assert.equal(h.tabUpdates.length, 0);
+
+  // 2) Опасная страница -> warning.html + DNR-правило + session payload
+  const evilUrl = "https://evil-phish.xyz/login";
+  await h.listeners.onBeforeNavigate[0]({ frameId: 0, tabId: 12, url: evilUrl });
+  assert.equal(h.tabUpdates.length, 1);
+  assert.match(h.tabUpdates[0].url, /warning\.html\?id=/);
+  const evilRuleId = utils.stableRuleIdForUrl(evilUrl);
+  assert.ok(h.dynamicRules.has(evilRuleId));
+  assert.equal(Object.keys(h.sessionStore.warningPayloads).length, 1);
+
+  // 3) Allow Once от warning.html снимает DNR-правило
+  const allowResp = await new Promise((resolve) => {
+    h.listeners.onMessage[0](
+      { type: "URL_CHECKER_ALLOW_ONCE", url: evilUrl },
+      { id: h.EXT_ID, url: `chrome-extension://${h.EXT_ID}/warning.html?id=1` },
+      resolve
+    );
+  });
+  assert.equal(allowResp.ok, true);
+  assert.equal(h.dynamicRules.has(evilRuleId), false);
+
+  // 4) Разделение привилегий: контент-скрипт с сайта не может вызывать URL_CHECKER_ALLOW_ONCE или URL_CHECKER_RUN_SCAN
+  const forbiddenResp = await new Promise((resolve) => {
+    h.listeners.onMessage[0](
+      { type: "URL_CHECKER_ALLOW_ONCE", url: evilUrl },
+      { id: h.EXT_ID, url: "https://evil-phish.xyz/login" },
+      resolve
+    );
+  });
+  assert.equal(forbiddenResp.ok, false);
+  assert.equal(forbiddenResp.error, "Forbidden sender");
+});
+
+test("background.js: respects protectOneTimeLinks setting in URL_CHECKER_RUN_SCAN and context menu", async () => {
+  const h = createBackgroundHarness({
+    initialLocal: { protectOneTimeLinks: false },
+    nativeHandler: (msg) => {
+      if (msg.action === "scan") {
+        return {
+          id: msg.id,
+          ok: true,
+          data: {
+            scan_id: "scan-ot-1",
+            target_url: msg.payload.url,
+            final_url: msg.payload.url,
+            verdict: "SAFE",
+            risk_score: 0,
+            summary: "Safe",
+            findings: []
+          }
+        };
+      }
+      return { id: msg.id, ok: true, data: {} };
+    }
+  });
+
+  const oneTimeUrl = "https://service.example/reset-password?token=secret123";
+  const resp = await new Promise((resolve) => {
+    h.listeners.onMessage[0](
+      { type: "URL_CHECKER_RUN_SCAN", url: oneTimeUrl, forceRescan: true },
+      { id: h.EXT_ID, url: `chrome-extension://${h.EXT_ID}/popup.html` },
+      resolve
+    );
+  });
+  assert.equal(resp.ok, true);
+  assert.equal(h.nativeCalls[0].payload.skip_network_fetch, false);
+
+  h.localStore.protectOneTimeLinks = true;
+  await h.listeners.onContextMenuClicked[0](
+    { menuItemId: "url-checker-scan-link", linkUrl: oneTimeUrl + "&v=2" },
+    { id: 5 }
+  );
+  const ctxCall = h.nativeCalls[h.nativeCalls.length - 1];
+  assert.equal(ctxCall.payload.skip_network_fetch, true);
+});

@@ -1,0 +1,286 @@
+* {
+  box-sizing: border-box;
+  margin: 0;
+  padding: 0;
+}
+
+body {
+  width: 370px;
+  font-family: system-ui, -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif;
+  background: #0b1120;
+  color: #f8fafc;
+  padding: 14px;
+  line-height: 1.45;
+}
+
+.popup-header {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  margin-bottom: 12px;
+  padding-bottom: 10px;
+  border-bottom: 1px solid #1e293b;
+}
+
+.title-wrap {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+}
+
+.logo {
+  font-size: 22px;
+}
+
+h1 {
+  font-size: 15px;
+  font-weight: 700;
+}
+
+.subtitle {
+  font-size: 11px;
+  color: #94a3b8;
+}
+
+.header-actions {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+}
+
+.icon-btn {
+  background: #1e293b;
+  color: #38bdf8;
+  border: 1px solid #334155;
+  border-radius: 6px;
+  padding: 5px 9px;
+  font-size: 12px;
+  font-weight: 600;
+  cursor: pointer;
+}
+
+.icon-btn:hover {
+  border-color: #38bdf8;
+}
+
+.controls {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  margin-bottom: 12px;
+}
+
+.settings-row {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  margin-bottom: 10px;
+  padding-bottom: 10px;
+  border-bottom: 1px solid #1e293b;
+}
+
+.token-row {
+  display: flex;
+  gap: 6px;
+}
+
+.token-row input {
+  flex: 1;
+  background: #111827;
+  color: #f8fafc;
+  border: 1px solid #334155;
+  border-radius: 6px;
+  padding: 5px 8px;
+  font-size: 11.5px;
+}
+
+.guard-toggle {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  font-size: 11.5px;
+  color: #cbd5e1;
+  cursor: pointer;
+}
+
+.url-form {
+  display: flex;
+  gap: 6px;
+}
+
+.url-form input {
+  flex: 1;
+  background: #111827;
+  color: #f8fafc;
+  border: 1px solid #334155;
+  border-radius: 8px;
+  padding: 7px 10px;
+  font-size: 12px;
+}
+
+.btn {
+  border: 1px solid transparent;
+  border-radius: 8px;
+  padding: 8px 12px;
+  font-size: 12.5px;
+  font-weight: 700;
+  cursor: pointer;
+}
+
+.btn-primary {
+  background: #38bdf8;
+  color: #082f49;
+}
+
+.btn-primary:hover {
+  background: #7dd3fc;
+}
+
+.btn-secondary {
+  background: #1e293b;
+  color: #f8fafc;
+  border-color: #334155;
+}
+
+.btn-outline {
+  background: transparent;
+  color: #38bdf8;
+  border-color: #334155;
+  margin-top: 8px;
+}
+
+.btn-outline:hover {
+  border-color: #38bdf8;
+  background: #111827;
+}
+
+.full-width {
+  width: 100%;
+}
+
+.status-banner {
+  background: #1e293b;
+  border: 1px solid #334155;
+  border-radius: 8px;
+  padding: 9px 11px;
+  font-size: 12px;
+  color: #cbd5e1;
+  margin-bottom: 10px;
+}
+
+.result-section {
+  background: #111827;
+  border: 1px solid #26334d;
+  border-radius: 10px;
+  padding: 12px;
+}
+
+.verdict-card {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  margin-bottom: 8px;
+}
+
+.score-pill {
+  font-weight: 800;
+  font-size: 14px;
+  padding: 6px 10px;
+  border-radius: 8px;
+  background: rgba(34, 197, 94, 0.18);
+  color: #4ade80;
+  flex-shrink: 0;
+}
+
+.score-pill[data-verdict="UNKNOWN"],
+.score-pill[data-verdict="UNVERIFIED"] {
+  background: rgba(100, 116, 139, 0.25);
+  color: #cbd5e1;
+}
+
+.score-pill[data-verdict="SUSPICIOUS"] {
+  background: rgba(245, 158, 11, 0.22);
+  color: #fbbf24;
+}
+
+.score-pill[data-verdict="DANGEROUS"] {
+  background: rgba(249, 115, 22, 0.22);
+  color: #fb923c;
+}
+
+.score-pill[data-verdict="CRITICAL"] {
+  background: rgba(239, 68, 68, 0.25);
+  color: #fca5a5;
+}
+
+.verdict-info {
+  min-width: 0;
+}
+
+.verdict-label {
+  font-size: 13px;
+  display: block;
+}
+
+.scanned-url {
+  font-size: 11px;
+  color: #94a3b8;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+.summary-text {
+  font-size: 12px;
+  color: #e2e8f0;
+  margin-bottom: 8px;
+}
+
+.findings-list {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+}
+
+.finding-item {
+  background: #0b1120;
+  border: 1px solid #1e293b;
+  border-radius: 6px;
+  padding: 6px 8px;
+  font-size: 11.5px;
+}
+
+.finding-item strong {
+  display: block;
+  color: #f8fafc;
+}
+
+.finding-item span {
+  color: #94a3b8;
+}
+
+[hidden] {
+  display: none !important;
+}
+
+.host-status {
+  font-size: 11.5px;
+  padding: 6px 8px;
+  border-radius: 6px;
+  background: #0f172a;
+  border: 1px solid #334155;
+  color: #cbd5e1;
+  word-break: break-all;
+}
+
+.host-status[data-state="ok"] {
+  border-color: rgba(34, 197, 94, 0.45);
+  color: #86efac;
+  background: rgba(20, 83, 45, 0.25);
+}
+
+.host-status[data-state="error"] {
+  border-color: rgba(245, 158, 11, 0.55);
+  color: #fde68a;
+  background: rgba(120, 53, 15, 0.28);
+}

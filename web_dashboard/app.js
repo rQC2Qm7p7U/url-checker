@@ -1,0 +1,425 @@
+(() => {
+  const scanForm = document.getElementById("scanForm");
+  const urlInput = document.getElementById("urlInput");
+  const modeDeep = document.getElementById("modeDeep");
+  const demoButtonsContainer = document.getElementById("demoButtonsContainer");
+  const loadingState = document.getElementById("loadingState");
+  const reportContainer = document.getElementById("reportContainer");
+
+  const tokenInput = document.getElementById("tokenInput");
+  const saveTokenBtn = document.getElementById("saveTokenBtn");
+  const logoutBtn = document.getElementById("logoutBtn");
+  const rotateTokenBtn = document.getElementById("rotateTokenBtn");
+  const apiStatusBadge = document.getElementById("apiStatusBadge");
+
+  const scoreCircle = document.getElementById("scoreCircle");
+  const scoreValue = document.getElementById("scoreValue");
+  const verdictBadge = document.getElementById("verdictBadge");
+  const scanDuration = document.getElementById("scanDuration");
+  const cachedTag = document.getElementById("cachedTag");
+  const reportSummary = document.getElementById("reportSummary");
+  const reportTargetUrl = document.getElementById("reportTargetUrl");
+  const reportFinalUrl = document.getElementById("reportFinalUrl");
+
+  const metricHttpIp = document.getElementById("metricHttpIp");
+  const metricPasswords = document.getElementById("metricPasswords");
+  const metricIframes = document.getElementById("metricIframes");
+  const metricScripts = document.getElementById("metricScripts");
+  const fetchErrorBanner = document.getElementById("fetchErrorBanner");
+
+  const findingsCount = document.getElementById("findingsCount");
+  const findingsList = document.getElementById("findingsList");
+  const redirectChainList = document.getElementById("redirectChainList");
+
+  const historyList = document.getElementById("historyList");
+  const clearHistoryBtn = document.getElementById("clearHistoryBtn");
+  const healthSummary = document.getElementById("healthSummary");
+  const telemetrySummary = document.getElementById("telemetrySummary");
+  const refreshMetricsBtn = document.getElementById("refreshMetricsBtn");
+
+  // Токен больше НИКОГДА не хранится в localStorage — используется HttpOnly SameSite=Strict cookie
+  try {
+    localStorage.removeItem("urlCheckerApiToken");
+  } catch (_e) {
+    // Ignore storage errors
+  }
+
+  async function loadHealth() {
+    try {
+      const resp = await fetch("/api/v1/health", { credentials: "same-origin" });
+      if (!resp.ok) return;
+      const h = await resp.json();
+      const caps = h.capabilities || {};
+      const feeds = caps.feeds || {};
+      apiStatusBadge.title =
+        `Движок v${h.version || "3.7"} • DNS: ${caps.aiodns ? "aiodns" : "stdlib"} • ` +
+        `Chromium: ${caps.playwright ? "активен" : "не установлен"}`;
+
+      if (healthSummary) {
+        healthSummary.replaceChildren();
+        const lineA = document.createElement("div");
+        lineA.textContent =
+          `Движок v${h.version || "3.7"} • DNS: ${caps.aiodns ? "aiodns ✓" : "stdlib"} • ` +
+          `Chromium: ${caps.playwright ? "✓" : "нет"}`;
+        const lineB = document.createElement("div");
+        lineB.textContent =
+          `Базы: Tranco ${feeds.tranco_count || 0} • OpenPhish ${feeds.openphish_count || 0} • ` +
+          `URLhaus ${feeds.urlhaus_count || 0} • MetaMask ${feeds.metamask_count || 0}`;
+        healthSummary.append(lineA, lineB);
+      }
+    } catch (_e) {
+      // Ignore
+    }
+  }
+
+  async function refreshAuthStatus() {
+    try {
+      const resp = await fetch("/api/v1/auth/status", { credentials: "same-origin" });
+      if (resp.ok) {
+        const data = await resp.json();
+        const authed = Boolean(data.authenticated);
+        apiStatusBadge.textContent = authed ? "Сессия HttpOnly ✓" : "Требуется вход";
+        if (logoutBtn) logoutBtn.hidden = !authed;
+      }
+    } catch (_e) {
+      // Ignore
+    }
+  }
+
+  if (logoutBtn) {
+    logoutBtn.addEventListener("click", async () => {
+      await apiFetch("/api/v1/auth/logout", { method: "POST" });
+      await refreshAuthStatus();
+      telemetrySummary.replaceChildren();
+      const msg = document.createElement("span");
+      msg.className = "muted";
+      msg.textContent = "Сессия завершена. Введите код сопряжения для входа.";
+      telemetrySummary.appendChild(msg);
+      historyList.replaceChildren();
+      const empty = document.createElement("p");
+      empty.className = "muted";
+      empty.textContent = "Войдите, чтобы увидеть историю проверок.";
+      historyList.appendChild(empty);
+    });
+  }
+
+  saveTokenBtn.addEventListener("click", async () => {
+    const candidate = tokenInput.value.trim();
+    if (!candidate) return;
+    const resp = await fetch("/api/v1/auth/login", {
+      method: "POST",
+      credentials: "same-origin",
+      headers: {
+        "Content-Type": "application/json",
+        "X-Scanner-Client": "web-dashboard",
+      },
+      body: JSON.stringify({ token: candidate }),
+    });
+    if (!resp.ok) {
+      const errData = await resp.json().catch(() => ({}));
+      alert(errData.detail || `Ошибка авторизации: HTTP ${resp.status}`);
+      return;
+    }
+    tokenInput.value = "";
+    await refreshAuthStatus();
+    await loadHistory();
+    await loadMetrics();
+  });
+
+  rotateTokenBtn.addEventListener("click", async () => {
+    const resp = await apiFetch("/api/v1/auth/rotate-token", { method: "POST" });
+    if (!resp.ok) {
+      const errData = await resp.json().catch(() => ({}));
+      alert(errData.detail || "Сначала выполните вход с текущим кодом сопряжения.");
+      return;
+    }
+    const data = await resp.json();
+    alert(
+      `Токен успешно обновлён и записан в data/scanner_token.txt.\n` +
+      `Новый код сопряжения для веб-панели / CLI:\n${data.token}`
+    );
+  });
+
+  async function apiFetch(path, options = {}) {
+    const headers = {
+      ...(options.headers || {}),
+      "X-Scanner-Client": "web-dashboard",
+    };
+    return fetch(path, { ...options, credentials: "same-origin", headers });
+  }
+
+  function renderReport(report) {
+    loadingState.hidden = true;
+    reportContainer.hidden = false;
+
+    scoreCircle.dataset.verdict = report.verdict;
+    scoreValue.textContent = String(report.risk_score);
+
+    verdictBadge.dataset.verdict = report.verdict;
+    verdictBadge.textContent = report.verdict;
+    scanDuration.textContent = `${report.duration_ms} мс`;
+    cachedTag.hidden = !report.cached;
+
+    reportSummary.textContent = report.summary;
+    reportTargetUrl.textContent = report.target_url;
+    reportFinalUrl.textContent = report.final_url;
+
+    const statusStr = report.network.status_code ? `HTTP ${report.network.status_code}` : "No-Net";
+    const ipStr = report.network.ip_address || "—";
+    const sslTag =
+      report.network.ssl_valid === false
+        ? " • SSL ERR"
+        : report.network.ssl_valid === true
+          ? " • SSL OK"
+          : "";
+    const ageTag =
+      report.network.domain_age_days != null
+        ? ` • ${report.network.domain_age_days}дн.`
+        : "";
+    metricHttpIp.textContent = `${statusStr} (${ipStr})${sslTag}${ageTag}`;
+
+    metricPasswords.textContent = `${report.dom_stats.password_inputs} пар. / ${report.dom_stats.seed_phrase_inputs} seed`;
+    metricIframes.textContent = String(report.dom_stats.hidden_iframes);
+    metricScripts.textContent = `${report.dom_stats.external_scripts_scanned}/${report.dom_stats.external_scripts_total} JS (${report.dom_stats.unpacked_blocks} unpk)`;
+
+    if (report.network.fetch_error) {
+      fetchErrorBanner.hidden = false;
+      fetchErrorBanner.textContent = `Примечание сетевого загрузчика: ${report.network.fetch_error}`;
+    } else {
+      fetchErrorBanner.hidden = true;
+    }
+
+    findingsCount.textContent = String(report.findings.length);
+    findingsList.replaceChildren();
+
+    if (report.findings.length === 0) {
+      const emptyMsg = document.createElement("p");
+      emptyMsg.className = "muted";
+      emptyMsg.textContent = "Индикаторов фишинга, обфускации или эксплойтов не обнаружено.";
+      findingsList.appendChild(emptyMsg);
+    } else {
+      for (const f of report.findings) {
+        const card = document.createElement("div");
+        card.className = "finding-card";
+        card.dataset.severity = f.severity;
+
+        const top = document.createElement("div");
+        top.className = "finding-top";
+
+        const title = document.createElement("span");
+        title.className = "finding-title";
+        title.textContent = f.title;
+
+        const pills = document.createElement("div");
+        pills.className = "finding-pills";
+
+        const impact = document.createElement("span");
+        impact.className = "impact-pill";
+        impact.textContent = `+${f.score_impact} риск (${f.severity.toUpperCase()})`;
+
+        pills.appendChild(impact);
+        top.append(title, pills);
+
+        const desc = document.createElement("p");
+        desc.className = "finding-desc";
+        desc.textContent = f.description;
+
+        card.append(top, desc);
+
+        if (f.evidence) {
+          const ev = document.createElement("pre");
+          ev.className = "finding-evidence";
+          ev.textContent = f.evidence;
+          card.appendChild(ev);
+        }
+
+        findingsList.appendChild(card);
+      }
+    }
+
+    redirectChainList.replaceChildren();
+    const chain = report.network.redirect_chain?.length
+      ? report.network.redirect_chain
+      : [report.target_url];
+    for (const hop of chain) {
+      const li = document.createElement("li");
+      li.textContent = hop;
+      redirectChainList.appendChild(li);
+    }
+  }
+
+  async function runScan(urlToScan, force = false) {
+    urlInput.value = urlToScan;
+    reportContainer.hidden = true;
+    loadingState.hidden = false;
+
+    try {
+      const isDeepMode = Boolean(modeDeep?.checked);
+      const resp = await apiFetch("/api/v1/scan", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({
+          url: urlToScan,
+          scan_external_scripts: true,
+          enable_reputation: true,
+          enable_headless: isDeepMode,
+          force_rescan: force || isDeepMode,
+        }),
+      });
+      if (!resp.ok) {
+        const errData = await resp.json().catch(() => ({}));
+        throw new Error(errData.detail || `HTTP ${resp.status}`);
+      }
+      const report = await resp.json();
+      renderReport(report);
+      await loadHistory();
+      await loadMetrics();
+    } catch (err) {
+      loadingState.hidden = true;
+      alert(`Ошибка: ${err.message}\nПроверьте, что в верхнем поле введен актуальный X-Scanner-Token из консоли.`);
+    }
+  }
+
+  async function loadDemos() {
+    try {
+      const resp = await fetch("/api/v1/demos");
+      const demos = await resp.json();
+      demoButtonsContainer.replaceChildren();
+      for (const d of demos) {
+        const btn = document.createElement("button");
+        btn.type = "button";
+        btn.className = "demo-chip";
+        btn.textContent = `${d.title} (${d.expected_verdict})`;
+        btn.title = d.description;
+        btn.addEventListener("click", () => runScan(d.url, true));
+        demoButtonsContainer.appendChild(btn);
+      }
+    } catch (err) {
+      console.error("Failed to load demos:", err);
+    }
+  }
+
+  async function loadMetrics() {
+    try {
+      const resp = await apiFetch("/api/v1/metrics");
+      if (!resp.ok) return;
+      const m = await resp.json();
+      telemetrySummary.replaceChildren();
+
+      const line1 = document.createElement("div");
+      line1.textContent = `Всего сканов: ${m.total_scans} (Кэш: ${m.cached_hits}, Ошибок сети: ${m.fetch_errors})`;
+
+      const line2 = document.createElement("div");
+      line2.textContent = `Среднее время: ${m.avg_duration_ms} мс • Rate-limit 429: ${m.rate_limited_drops}`;
+
+      const topEntries = Object.entries(m.top_findings || {}).slice(0, 4);
+      const line3 = document.createElement("div");
+      line3.textContent = topEntries.length
+        ? `Топ правил: ${topEntries.map(([k, v]) => `${k} (${v})`).join(", ")}`
+        : "Срабатываний правил пока нет.";
+
+      telemetrySummary.append(line1, line2, line3);
+    } catch (_e) {
+      // Ignore
+    }
+  }
+
+  async function loadHistory() {
+    try {
+      const resp = await apiFetch("/api/v1/history?limit=20");
+      if (!resp.ok) return;
+      const items = await resp.json();
+      historyList.replaceChildren();
+
+      if (!items.length) {
+        const empty = document.createElement("p");
+        empty.className = "muted";
+        empty.textContent = "История проверок пока пуста.";
+        historyList.appendChild(empty);
+        return;
+      }
+
+      for (const item of items) {
+        const btn = document.createElement("button");
+        btn.type = "button";
+        btn.className = "history-item";
+
+        const left = document.createElement("div");
+        const urlEl = document.createElement("div");
+        urlEl.className = "history-url";
+        urlEl.textContent = item.target_url;
+
+        const timeEl = document.createElement("div");
+        timeEl.className = "history-time";
+        const dt = new Date(item.timestamp);
+        timeEl.textContent = `${dt.toLocaleTimeString()} • ${item.verdict}`;
+
+        left.append(urlEl, timeEl);
+
+        const badge = document.createElement("span");
+        badge.className = "verdict-badge";
+        badge.dataset.verdict = item.verdict;
+        badge.textContent = `${item.risk_score}`;
+
+        btn.append(left, badge);
+        btn.addEventListener("click", () => {
+          urlInput.value = item.target_url;
+          renderReport(item);
+        });
+        historyList.appendChild(btn);
+      }
+    } catch (err) {
+      console.error("Failed to load history:", err);
+    }
+  }
+
+  scanForm.addEventListener("submit", (e) => {
+    e.preventDefault();
+    const target = urlInput.value.trim();
+    if (target) {
+      runScan(target);
+    }
+  });
+
+  clearHistoryBtn.addEventListener("click", async () => {
+    await apiFetch("/api/v1/history", { method: "DELETE" });
+    await loadHistory();
+  });
+
+  refreshMetricsBtn.addEventListener("click", async () => {
+    await loadHealth();
+    await loadMetrics();
+  });
+
+  async function initFromQueryParams() {
+    const params = new URLSearchParams(window.location.search);
+    const scanId = params.get("scan_id");
+    const urlParam = params.get("url");
+
+    if (scanId) {
+      try {
+        const resp = await apiFetch(`/api/v1/scan/${encodeURIComponent(scanId)}`);
+        if (resp.ok) {
+          const report = await resp.json();
+          urlInput.value = report.target_url;
+          renderReport(report);
+          return;
+        }
+      } catch (e) {
+        console.error(e);
+      }
+    }
+    if (urlParam) {
+      await runScan(urlParam);
+    }
+  }
+
+  (async () => {
+    await loadHealth();
+    await refreshAuthStatus();
+    await loadDemos();
+    await loadHistory();
+    await loadMetrics();
+    await initFromQueryParams();
+  })();
+})();

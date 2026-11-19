@@ -1,0 +1,1087 @@
+(() => {
+  // Навигация между Дашбордом и Настройками
+  const brandHomeBtn = document.getElementById("brandHomeBtn");
+  const openSettingsBtn = document.getElementById("openSettingsBtn");
+  const backToDashboardBtn = document.getElementById("backToDashboardBtn");
+  const scannerView = document.getElementById("scannerView");
+  const settingsView = document.getElementById("settingsView");
+  const settingsToast = document.getElementById("settingsToast");
+  const settingsNavBtns = Array.from(document.querySelectorAll(".settings-nav-btn"));
+  const settingsSections = Array.from(document.querySelectorAll(".settings-section"));
+
+  // Элементы главного экрана сканера
+  const scanForm = document.getElementById("scanForm");
+  const urlInput = document.getElementById("urlInput");
+  const pasteAndScanBtn = document.getElementById("pasteAndScanBtn");
+  const modeSmart = document.getElementById("modeSmart");
+  const modeDeep = document.getElementById("modeDeep");
+  const setupBanner = document.getElementById("setupBanner");
+  const welcomeState = document.getElementById("welcomeState");
+  const loadingState = document.getElementById("loadingState");
+  const reportContainer = document.getElementById("reportContainer");
+
+  const apiStatusBadge = document.getElementById("apiStatusBadge");
+  const apiStatusText = document.getElementById("apiStatusText");
+
+  const verdictBanner = document.getElementById("verdictBanner");
+  const verdictEmoji = document.getElementById("verdictEmoji");
+  const verdictHeadline = document.getElementById("verdictHeadline");
+  const verdictAdvice = document.getElementById("verdictAdvice");
+  const scoreChip = document.getElementById("scoreChip");
+  const reportTargetUrl = document.getElementById("reportTargetUrl");
+  const trustFacts = document.getElementById("trustFacts");
+  const openSafeLinkBtn = document.getElementById("openSafeLinkBtn");
+  const deepRescanBtn = document.getElementById("deepRescanBtn");
+  const copyReportBtn = document.getElementById("copyReportBtn");
+
+  const fetchErrorBanner = document.getElementById("fetchErrorBanner");
+  const findingsHeading = document.getElementById("findingsHeading");
+  const findingsList = document.getElementById("findingsList");
+
+  const reportFinalUrl = document.getElementById("reportFinalUrl");
+  const metricHttpIp = document.getElementById("metricHttpIp");
+  const metricPasswords = document.getElementById("metricPasswords");
+  const metricScripts = document.getElementById("metricScripts");
+  const redirectChainList = document.getElementById("redirectChainList");
+
+  const historyList = document.getElementById("historyList");
+  const clearHistoryBtn = document.getElementById("clearHistoryBtn");
+  const filterAllBtn = document.getElementById("filterAllBtn");
+  const filterRiskyBtn = document.getElementById("filterRiskyBtn");
+
+  const telemetrySummary = document.getElementById("telemetrySummary");
+  const refreshFeedsBtn = document.getElementById("refreshFeedsBtn");
+  const feedProgressBanner = document.getElementById("feedProgressBanner");
+  const feedProgressLabel = document.getElementById("feedProgressLabel");
+  const feedProgressBytes = document.getElementById("feedProgressBytes");
+  const feedProgressFill = document.getElementById("feedProgressFill");
+  const demoButtonsContainer = document.getElementById("demoButtonsContainer");
+
+  // Элементы страницы настроек
+  const setAutoGuard = document.getElementById("setAutoGuard");
+  const setDefaultMode = document.getElementById("setDefaultMode");
+  const setProtectOneTime = document.getElementById("setProtectOneTime");
+  const setScanExternalJs = document.getElementById("setScanExternalJs");
+  const setEnableReputation = document.getElementById("setEnableReputation");
+  const allowlistForm = document.getElementById("allowlistForm");
+  const allowlistInput = document.getElementById("allowlistInput");
+  const allowlistContainer = document.getElementById("allowlistContainer");
+  const settingsFeedsGrid = document.getElementById("settingsFeedsGrid");
+  const settingsRefreshFeedsBtn = document.getElementById("settingsRefreshFeedsBtn");
+  const settingsAcceleratorsText = document.getElementById("settingsAcceleratorsText");
+  const settingsInstallHint = document.getElementById("settingsInstallHint");
+  const settingsVersionText = document.getElementById("settingsVersionText");
+  const settingsDataDirText = document.getElementById("settingsDataDirText");
+  const apiKeysReputationHint = document.getElementById("apiKeysReputationHint");
+  const apiKeysList = document.getElementById("apiKeysList");
+  const clearExtCacheBtn = document.getElementById("clearExtCacheBtn");
+  const settingsClearHistoryBtn = document.getElementById("settingsClearHistoryBtn");
+  const resetDefaultsBtn = document.getElementById("resetDefaultsBtn");
+
+  const DEFAULT_SETTINGS = {
+    autoGuardEnabled: false,
+    defaultScanMode: "smart",
+    protectOneTimeLinks: true,
+    scanExternalScripts: true,
+    enableReputation: true,
+  };
+
+  let appSettings = { ...DEFAULT_SETTINGS };
+  let currentReport = null;
+  let cachedHistoryItems = [];
+  let historyFilter = "all";
+  let lastHealthInfo = null;
+  let lastApiKeysStatus = {};
+  let feedPollTimer = null;
+  let toastTimer = null;
+
+  const VERDICT_COPY = {
+    SAFE: {
+      emoji: "🟢",
+      headline: "Безопасно — можно открывать",
+      advice: "Признаков фишинга, обмана или вредоносного кода не обнаружено.",
+      short: "Безопасно",
+    },
+    SUSPICIOUS: {
+      emoji: "🟡",
+      headline: "Будьте осторожны",
+      advice: "Есть сомнительные признаки. Убедитесь, что доверяете отправителю, и не вводите пароли.",
+      short: "Осторожно",
+    },
+    DANGEROUS: {
+      emoji: "🟠",
+      headline: "Опасно — высокий риск",
+      advice: "Сайт похож на фишинг или содержит опасные скрипты. Не вводите личные данные.",
+      short: "Опасно",
+    },
+    CRITICAL: {
+      emoji: "🔴",
+      headline: "Критическая угроза — не переходите",
+      advice: "Обнаружены явные признаки атаки, кражи данных или вредоносного ПО.",
+      short: "Угроза",
+    },
+    UNKNOWN: {
+      emoji: "⚪",
+      headline: "Не удалось проверить сайт",
+      advice: "Страница не ответила на запрос. Будьте осторожны при переходе.",
+      short: "Не проверено",
+    },
+    UNVERIFIED: {
+      emoji: "⚪",
+      headline: "Источник не подтверждён",
+      advice: "Недостаточно данных о сайте. Переходите с осторожностью.",
+      short: "Не проверено",
+    },
+  };
+
+  const SEVERITY_LABELS = {
+    critical: "Критично",
+    high: "Высокий риск",
+    medium: "Внимание",
+    low: "Инфо",
+  };
+
+  const FEED_DISPLAY_NAMES = {
+    tranco: "Tranco Top-10k",
+    openphish: "OpenPhish",
+    urlhaus: "URLhaus",
+    metamask: "MetaMask Web3",
+  };
+
+  function showSettingsToast(message = "✓ Настройки сохранены") {
+    settingsToast.textContent = message;
+    settingsToast.hidden = false;
+    if (toastTimer) clearTimeout(toastTimer);
+    toastTimer = setTimeout(() => {
+      settingsToast.hidden = true;
+    }, 2000);
+  }
+
+  function showView(viewName, updateHash = true) {
+    const isSettings = viewName === "settings";
+    scannerView.hidden = isSettings;
+    settingsView.hidden = !isSettings;
+    openSettingsBtn.textContent = isSettings ? "← К проверке" : "⚙️ Настройки";
+    if (updateHash) {
+      const targetHash = isSettings ? "#settings" : "";
+      if (window.location.hash !== targetHash) {
+        history.pushState(null, "", targetHash || window.location.pathname + window.location.search);
+      }
+    }
+    if (isSettings) {
+      renderSettingsFeedsAndSystem();
+      renderAllowlist();
+      renderApiKeys();
+    }
+  }
+
+  function switchSettingsSection(sectionName) {
+    for (const btn of settingsNavBtns) {
+      btn.dataset.active = btn.dataset.section === sectionName ? "true" : "false";
+    }
+    for (const panel of settingsSections) {
+      panel.hidden = panel.dataset.sectionPanel !== sectionName;
+    }
+  }
+
+  function formatDomainAge(days) {
+    if (days == null) return null;
+    if (days >= 365) {
+      return `📅 Домену ${Math.floor(days / 365)} г.`;
+    }
+    if (days >= 30) {
+      return `📅 Домену ${Math.floor(days / 30)} мес.`;
+    }
+    return `⚠️ Молодой домен (${days} дн.)`;
+  }
+
+  function formatRelativeTime(isoOrEpochSec) {
+    let tsMs = 0;
+    if (typeof isoOrEpochSec === "number") {
+      if (!isoOrEpochSec) return "не обновлялась";
+      tsMs = isoOrEpochSec * 1000;
+    } else {
+      tsMs = new Date(isoOrEpochSec).getTime();
+    }
+    const diffSec = Math.max(0, Math.floor((Date.now() - tsMs) / 1000));
+    if (diffSec < 60) return "только что";
+    if (diffSec < 3600) return `${Math.floor(diffSec / 60)} мин назад`;
+    if (diffSec < 86400) return `${Math.floor(diffSec / 3600)} ч назад`;
+    return new Date(tsMs).toLocaleDateString("ru-RU", { day: "numeric", month: "short" });
+  }
+
+  function formatBytes(bytes) {
+    const b = Number(bytes || 0);
+    if (b >= 1024 * 1024) return `${(b / (1024 * 1024)).toFixed(1)} МБ`;
+    if (b >= 1024) return `${Math.round(b / 1024)} КБ`;
+    return `${b} Б`;
+  }
+
+  async function callNative(action, payload = {}) {
+    const resp = await chrome.runtime.sendMessage({
+      type: "URL_CHECKER_NATIVE_CALL",
+      action,
+      payload,
+    });
+    if (!resp?.ok) {
+      throw new Error(resp?.error || "Не удалось связаться с локальным движком.");
+    }
+    return resp.data;
+  }
+
+  function showSetupHint(errMsg) {
+    setupBanner.hidden = false;
+    setupBanner.textContent =
+      `${errMsg} — Выполните один раз в терминале: python3 install_native_host.py ${chrome.runtime.id}`;
+    apiStatusBadge.dataset.state = "error";
+    apiStatusText.textContent = "Требуется настройка";
+  }
+
+  function hideSetupHint() {
+    setupBanner.hidden = true;
+  }
+
+  function updateFeedProgressUI(feeds) {
+    const inProgress = Boolean(feeds?.refresh_in_progress);
+    const prog = feeds?.progress || {};
+
+    if (!inProgress) {
+      feedProgressBanner.hidden = true;
+      if (feedPollTimer) {
+        clearTimeout(feedPollTimer);
+        feedPollTimer = null;
+      }
+      return;
+    }
+
+    feedProgressBanner.hidden = false;
+    const feedTitle = FEED_DISPLAY_NAMES[prog.feed] || prog.feed || "баз угроз";
+    const stepStr = prog.steps_total ? ` (${prog.step}/${prog.steps_total})` : "";
+    feedProgressLabel.textContent = `Обновление базы ${feedTitle}${stepStr}...`;
+
+    const dl = Number(prog.bytes_downloaded || 0);
+    const tot = Number(prog.bytes_total || 0);
+    if (tot > 0) {
+      const pct = Math.min(100, Math.max(4, Math.round((dl / tot) * 100)));
+      feedProgressBytes.textContent = `${formatBytes(dl)} / ${formatBytes(tot)} (${pct}%)`;
+      feedProgressFill.dataset.indeterminate = "false";
+      feedProgressFill.style.width = `${pct}%`;
+    } else {
+      feedProgressBytes.textContent = dl > 0 ? `Скачано: ${formatBytes(dl)}` : "Подключение...";
+      feedProgressFill.dataset.indeterminate = "true";
+      feedProgressFill.style.width = "";
+    }
+
+    if (!feedPollTimer) {
+      feedPollTimer = setTimeout(async () => {
+        feedPollTimer = null;
+        await refreshHealth();
+        await loadMetrics();
+      }, 600);
+    }
+  }
+
+  function renderSettingsFeedsAndSystem() {
+    const caps = lastHealthInfo?.capabilities || {};
+    const feeds = caps.feeds || {};
+    const lastErrors = feeds.last_errors || {};
+    const hasUrlhausKey = Boolean(lastApiKeysStatus?.urlhaus_auth_key?.configured);
+
+    settingsFeedsGrid.replaceChildren();
+    const cards = [
+      {
+        key: "tranco",
+        title: "Известные сайты (Tranco)",
+        count: feeds.tranco_count || 0,
+        updated: formatRelativeTime(feeds.tranco_updated_at || 0),
+      },
+      {
+        key: "openphish",
+        title: "Фишинг (OpenPhish)",
+        count: feeds.openphish_count || 0,
+        updated: formatRelativeTime(feeds.openphish_updated_at || 0),
+      },
+      {
+        key: "urlhaus",
+        title: "Малварь (URLhaus)",
+        count: feeds.urlhaus_count || 0,
+        updated: feeds.urlhaus_updated_at
+          ? formatRelativeTime(feeds.urlhaus_updated_at)
+          : hasUrlhausKey
+            ? "ожидает обновления"
+            : "требует Auth-Key",
+      },
+      {
+        key: "metamask",
+        title: "Web3-дрейнеры (MetaMask)",
+        count: feeds.metamask_count || 0,
+        updated: formatRelativeTime(feeds.metamask_updated_at || 0),
+      },
+    ];
+    for (const c of cards) {
+      const card = document.createElement("div");
+      card.className = "feed-stat-card";
+      const label = document.createElement("span");
+      label.textContent = c.title;
+      const val = document.createElement("strong");
+      val.textContent = Number(c.count).toLocaleString("ru-RU");
+      const sub = document.createElement("div");
+      sub.className = "feed-stat-sub";
+      sub.textContent = `Обновлено: ${c.updated}`;
+      card.append(label, val, sub);
+      if (lastErrors[c.key]) {
+        const errEl = document.createElement("div");
+        errEl.className = "feed-stat-err";
+        errEl.textContent = `Ошибка: ${lastErrors[c.key]}`;
+        card.appendChild(errEl);
+      }
+      settingsFeedsGrid.appendChild(card);
+    }
+
+    const dnsStr = caps.aiodns ? "aiodns ✓ (быстрый)" : "stdlib (базовый)";
+    const pwStr = caps.playwright ? "Playwright Chromium ✓ (активен)" : "Playwright Chromium не установлен";
+    settingsAcceleratorsText.textContent = `DNS: ${dnsStr} • 2-й этап: ${pwStr}`;
+    settingsInstallHint.hidden = Boolean(caps.aiodns && caps.playwright);
+    const extVer = chrome.runtime.getManifest?.().version || "";
+    const engVer = lastHealthInfo?.version || extVer;
+    if (settingsVersionText) {
+      settingsVersionText.textContent = `Движок v${engVer} • Расширение v${extVer} (Native Messaging)`;
+    }
+    settingsDataDirText.textContent = feeds.data_dir || "~/Library/Application Support/URLChecker/data";
+  }
+
+  async function refreshHealth() {
+    try {
+      const h = await callNative("health");
+      lastHealthInfo = h;
+      hideSetupHint();
+
+      const caps = h.capabilities || {};
+      const feeds = caps.feeds || {};
+      const threatsTotal =
+        (feeds.openphish_count || 0) + (feeds.urlhaus_count || 0) + (feeds.metamask_count || 0);
+      const staleList = Array.isArray(feeds.stale_feeds) ? feeds.stale_feeds : [];
+      const inProgress = Boolean(feeds.refresh_in_progress);
+      const prog = feeds.progress || {};
+
+      updateFeedProgressUI(feeds);
+
+      if (inProgress) {
+        const dlText = prog.bytes_downloaded ? ` (${formatBytes(prog.bytes_downloaded)})` : "";
+        apiStatusBadge.dataset.state = "ok";
+        apiStatusText.textContent = `Обновление баз${dlText}`;
+      } else if (feeds.tranco_count > 0 || threatsTotal > 0) {
+        apiStatusBadge.dataset.state = "ok";
+        apiStatusText.textContent = "Защита активна";
+      } else {
+        apiStatusBadge.dataset.state = "error";
+        apiStatusText.textContent = "Базы не загружены";
+      }
+
+      const fallbackVer = chrome.runtime.getManifest?.().version || "";
+      apiStatusBadge.title =
+        `Движок v${h.version || fallbackVer} • DNS: ${caps.aiodns ? "aiodns" : "stdlib"} • ` +
+        `Chromium: ${caps.playwright ? "активен" : "не установлен"} • ` +
+        `Tranco: ${feeds.tranco_count || 0} • Базы угроз: ${threatsTotal}` +
+        (staleList.length ? ` • Не обновились: ${staleList.join(", ")}` : "");
+
+      renderSettingsFeedsAndSystem();
+    } catch (err) {
+      feedProgressBanner.hidden = true;
+      showSetupHint(err.message);
+    }
+  }
+
+  function addFactPill(text, tone = "neutral") {
+    const pill = document.createElement("span");
+    pill.className = "fact-pill";
+    pill.dataset.tone = tone;
+    pill.textContent = text;
+    trustFacts.appendChild(pill);
+  }
+
+  function renderReport(report) {
+    currentReport = report;
+    welcomeState.hidden = true;
+    loadingState.hidden = true;
+    reportContainer.hidden = false;
+
+    const copy = VERDICT_COPY[report.verdict] || VERDICT_COPY.UNKNOWN;
+    verdictBanner.dataset.verdict = report.verdict;
+    verdictEmoji.textContent = copy.emoji;
+    verdictHeadline.textContent = copy.headline;
+    verdictAdvice.textContent = copy.advice;
+    scoreChip.textContent = `Риск ${report.risk_score}/100 • ${report.duration_ms} мс`;
+
+    reportTargetUrl.textContent = report.target_url;
+
+    trustFacts.replaceChildren();
+    if (report.network.is_trusted_domain) {
+      addFactPill("✅ Известный официальный сайт", "good");
+    }
+    if (report.network.ssl_valid === true) {
+      addFactPill("🔒 Защищённое соединение", "good");
+    } else if (report.network.ssl_valid === false) {
+      addFactPill("⚠️ Проблема с SSL-сертификатом", "bad");
+    }
+    const ageLabel = formatDomainAge(report.network.domain_age_days);
+    if (ageLabel) {
+      const tone = report.network.domain_age_days <= 30 ? "warn" : "good";
+      addFactPill(ageLabel, tone);
+    }
+    if (report.cached) {
+      addFactPill("⚡ Быстрый ответ из кэша", "neutral");
+    }
+
+    let safeHref = "";
+    if (report.verdict === "SAFE") {
+      try {
+        const u = new URL(report.final_url || report.target_url);
+        if (u.protocol === "http:" || u.protocol === "https:") {
+          safeHref = u.href;
+        }
+      } catch (_e) {
+        safeHref = "";
+      }
+    }
+    if (safeHref) {
+      openSafeLinkBtn.href = safeHref;
+      openSafeLinkBtn.hidden = false;
+    } else {
+      openSafeLinkBtn.hidden = true;
+    }
+
+    if (report.network.fetch_error) {
+      fetchErrorBanner.hidden = false;
+      fetchErrorBanner.textContent = `Примечание при загрузке: ${report.network.fetch_error}`;
+    } else {
+      fetchErrorBanner.hidden = true;
+    }
+
+    findingsList.replaceChildren();
+    if (!report.findings || report.findings.length === 0) {
+      findingsHeading.textContent = "Результаты проверки";
+      const okMsg = document.createElement("p");
+      okMsg.className = "muted";
+      okMsg.textContent = "Никаких подозрительных элементов, скрытых скриптов или попыток обмана не найдено.";
+      findingsList.appendChild(okMsg);
+    } else {
+      findingsHeading.textContent = `На что обратить внимание (${report.findings.length})`;
+      for (const f of report.findings) {
+        const card = document.createElement("div");
+        card.className = "finding-card";
+        card.dataset.severity = f.severity;
+
+        const top = document.createElement("div");
+        top.className = "finding-top";
+
+        const title = document.createElement("span");
+        title.className = "finding-title";
+        title.textContent = f.title;
+
+        const sev = document.createElement("span");
+        sev.className = "severity-tag";
+        sev.textContent = SEVERITY_LABELS[f.severity] || f.severity;
+
+        top.append(title, sev);
+
+        const desc = document.createElement("p");
+        desc.className = "finding-desc";
+        desc.textContent = f.description;
+
+        card.append(top, desc);
+
+        if (f.evidence) {
+          const ev = document.createElement("pre");
+          ev.className = "finding-evidence";
+          ev.textContent = f.evidence;
+          card.appendChild(ev);
+        }
+        findingsList.appendChild(card);
+      }
+    }
+
+    reportFinalUrl.textContent = report.final_url || report.target_url;
+    const statusStr = report.network.status_code ? `HTTP ${report.network.status_code}` : "Без сети";
+    const ipStr = report.network.ip_address || "—";
+    const sslTag =
+      report.network.ssl_valid === false
+        ? " • SSL ERR"
+        : report.network.ssl_valid === true
+          ? " • SSL OK"
+          : "";
+    metricHttpIp.textContent = `${statusStr} (${ipStr})${sslTag}`;
+    metricPasswords.textContent = `${report.dom_stats.forms_count || 0} форм • ${report.dom_stats.password_inputs} пар. • ${report.dom_stats.seed_phrase_inputs} seed`;
+    metricScripts.textContent = `${report.dom_stats.external_scripts_scanned}/${report.dom_stats.external_scripts_total} JS • ${report.dom_stats.unpacked_blocks || 0} расп. • ${report.dom_stats.hidden_iframes} фрейм.`;
+
+    redirectChainList.replaceChildren();
+    const chain = report.network.redirect_chain?.length
+      ? report.network.redirect_chain
+      : [report.target_url];
+    for (const hop of chain) {
+      const li = document.createElement("li");
+      li.textContent = hop;
+      redirectChainList.appendChild(li);
+    }
+  }
+
+  async function runScan(urlToScan, forceDeep = false) {
+    showView("scanner", false);
+    urlInput.value = urlToScan;
+    welcomeState.hidden = true;
+    reportContainer.hidden = true;
+    loadingState.hidden = false;
+
+    try {
+      const isDeepMode = forceDeep || Boolean(modeDeep?.checked);
+      const isOneTime = Boolean(
+        appSettings.protectOneTimeLinks &&
+          globalThis.UrlCheckerUtils?.isOneTimeOrSensitiveUrl?.(urlToScan)
+      );
+      const report = await callNative("scan", {
+        url: urlToScan,
+        scan_external_scripts: Boolean(appSettings.scanExternalScripts),
+        enable_reputation: Boolean(appSettings.enableReputation),
+        enable_headless: isDeepMode && !isOneTime,
+        force_rescan: isDeepMode,
+        skip_network_fetch: isOneTime,
+      });
+      hideSetupHint();
+      renderReport(report);
+      await loadHistory();
+      await loadMetrics();
+    } catch (err) {
+      loadingState.hidden = true;
+      showSetupHint(err.message);
+    }
+  }
+
+  function renderHistory() {
+    historyList.replaceChildren();
+    const filtered =
+      historyFilter === "risky"
+        ? cachedHistoryItems.filter((item) => item.verdict !== "SAFE")
+        : cachedHistoryItems;
+
+    if (!filtered.length) {
+      const empty = document.createElement("p");
+      empty.className = "muted";
+      empty.textContent =
+        historyFilter === "risky"
+          ? "Опасных или подозрительных ссылок в истории нет."
+          : "История проверок пока пуста.";
+      historyList.appendChild(empty);
+      return;
+    }
+
+    for (const item of filtered) {
+      const btn = document.createElement("button");
+      btn.type = "button";
+      btn.className = "history-item";
+
+      const left = document.createElement("div");
+      left.className = "history-left";
+
+      const urlEl = document.createElement("div");
+      urlEl.className = "history-url";
+      urlEl.textContent = item.target_url;
+      urlEl.title = item.target_url;
+
+      const timeEl = document.createElement("div");
+      timeEl.className = "history-time";
+      timeEl.textContent = formatRelativeTime(item.timestamp);
+
+      left.append(urlEl, timeEl);
+
+      const badge = document.createElement("span");
+      badge.className = "history-badge";
+      badge.dataset.verdict = item.verdict;
+      badge.textContent = (VERDICT_COPY[item.verdict] || VERDICT_COPY.UNKNOWN).short;
+
+      btn.append(left, badge);
+      btn.addEventListener("click", () => {
+        urlInput.value = item.target_url;
+        renderReport(item);
+      });
+      historyList.appendChild(btn);
+    }
+  }
+
+  async function loadHistory() {
+    try {
+      cachedHistoryItems = await callNative("history", { limit: 30 });
+      renderHistory();
+    } catch (_err) {
+      // Handled by refreshHealth banner
+    }
+  }
+
+  async function loadMetrics() {
+    try {
+      const m = await callNative("metrics");
+      telemetrySummary.replaceChildren();
+
+      const caps = lastHealthInfo?.capabilities || {};
+      const feeds = caps.feeds || {};
+      const staleList = Array.isArray(feeds.stale_feeds) ? feeds.stale_feeds : [];
+      const errMap = feeds.last_errors || {};
+      const errEntries = Object.entries(errMap).map(([k, v]) => `${k}: ${v}`);
+
+      const rows = [
+        `Проверок за сессию: ${m.total_scans} (из кэша: ${m.cached_hits})`,
+        `Среднее время ответа: ${m.avg_duration_ms} мс`,
+        `База известных сайтов (Tranco): ${feeds.tranco_count || 0}`,
+        `Базы угроз (OpenPhish: ${feeds.openphish_count || 0} • URLhaus: ${feeds.urlhaus_count || 0} • MetaMask: ${feeds.metamask_count || 0})`,
+        feeds.refresh_in_progress
+          ? "⏳ Идёт фоновое обновление баз..."
+          : staleList.length
+            ? `ℹ️ Не удалось обновить: ${staleList.join(", ")}${errEntries.length ? ` (${errEntries.join("; ")})` : ""}`
+            : "✓ Все базы актуальны",
+        `Ускорители: DNS ${caps.aiodns ? "aiodns ✓" : "stdlib"} • Chromium ${caps.playwright ? "✓" : "не установлен"}`,
+      ];
+      for (const text of rows) {
+        const div = document.createElement("div");
+        div.textContent = text;
+        telemetrySummary.appendChild(div);
+      }
+    } catch (_err) {
+      // Handled by refreshHealth banner
+    }
+  }
+
+  async function loadDemos() {
+    try {
+      const demos = await callNative("demos");
+      demoButtonsContainer.replaceChildren();
+      for (const d of demos) {
+        const btn = document.createElement("button");
+        btn.type = "button";
+        btn.className = "demo-chip";
+        btn.textContent = d.title;
+        btn.title = d.description;
+        btn.addEventListener("click", () => runScan(d.url, true));
+        demoButtonsContainer.appendChild(btn);
+      }
+    } catch (_err) {
+      // Handled by refreshHealth banner
+    }
+  }
+
+  async function loadSettings() {
+    const stored = await chrome.storage.local.get(Object.keys(DEFAULT_SETTINGS));
+    appSettings = { ...DEFAULT_SETTINGS, ...stored };
+
+    setAutoGuard.checked = Boolean(appSettings.autoGuardEnabled);
+    setDefaultMode.value = appSettings.defaultScanMode === "deep" ? "deep" : "smart";
+    setProtectOneTime.checked = Boolean(appSettings.protectOneTimeLinks);
+    setScanExternalJs.checked = Boolean(appSettings.scanExternalScripts);
+    setEnableReputation.checked = Boolean(appSettings.enableReputation);
+
+    if (appSettings.defaultScanMode === "deep") {
+      modeDeep.checked = true;
+    } else {
+      modeSmart.checked = true;
+    }
+  }
+
+  async function saveSettingsPatch(patch, toastMsg = "✓ Настройки сохранены") {
+    appSettings = { ...appSettings, ...patch };
+    await chrome.storage.local.set(patch);
+    showSettingsToast(toastMsg);
+  }
+
+  async function renderAllowlist() {
+    const { userAllowlistDomains = [] } = await chrome.storage.local.get("userAllowlistDomains");
+    allowlistContainer.replaceChildren();
+    if (!userAllowlistDomains.length) {
+      const empty = document.createElement("p");
+      empty.className = "muted";
+      empty.textContent = "Список исключений пуст. Добавьте доверенные рабочие или личные домены выше.";
+      allowlistContainer.appendChild(empty);
+      return;
+    }
+    for (const dom of userAllowlistDomains) {
+      const row = document.createElement("div");
+      row.className = "allowlist-row";
+
+      const label = document.createElement("span");
+      label.className = "allowlist-domain";
+      label.textContent = dom;
+
+      const delBtn = document.createElement("button");
+      delBtn.type = "button";
+      delBtn.className = "btn btn-ghost btn-sm";
+      delBtn.textContent = "Удалить";
+      delBtn.addEventListener("click", async () => {
+        const next = userAllowlistDomains.filter((d) => d !== dom);
+        await chrome.storage.local.set({ userAllowlistDomains: next });
+        await renderAllowlist();
+        showSettingsToast(`Удалено из исключений: ${dom}`);
+      });
+
+      row.append(label, delBtn);
+      allowlistContainer.appendChild(row);
+    }
+  }
+
+  const API_KEY_CATALOG = [
+    {
+      id: "virustotal_api_key",
+      title: "VirusTotal API v3",
+      desc: "Пассивная проверка домена по 70+ антивирусам. Лимиты бесплатного API (4/мин, 500/день, 15.5K/мес) соблюдаются автоматически + кэш 6 ч.",
+      placeholder: "Вставьте VirusTotal API Key...",
+    },
+    {
+      id: "google_safe_browsing_key",
+      title: "Google Safe Browsing v4",
+      desc: "Проверка URL по базе угроз Google (query-параметры вырезаются перед отправкой).",
+      placeholder: "Вставьте Google Safe Browsing Key...",
+    },
+    {
+      id: "urlscan_api_key",
+      title: "URLScan.io API Key",
+      desc: "Повышает лимиты пассивного поиска по доменам (без ключа базовый поиск уже работает).",
+      placeholder: "Вставьте URLScan API Key...",
+    },
+    {
+      id: "urlhaus_auth_key",
+      title: "URLhaus Auth-Key (abuse.ch)",
+      desc: "Бесплатный личный Auth-Key с auth.abuse.ch — загружает официальный дамп recent.csv (лимит платформы: не чаще 1 раза в 5 мин).",
+      placeholder: "Вставьте abuse.ch Auth-Key...",
+    },
+  ];
+
+  async function renderApiKeys() {
+    if (apiKeysReputationHint) {
+      apiKeysReputationHint.hidden = Boolean(appSettings.enableReputation);
+    }
+    let statusMap = {};
+    try {
+      statusMap = await callNative("get_api_keys_status");
+    } catch (_err) {
+      statusMap = {};
+    }
+    lastApiKeysStatus = statusMap;
+    renderSettingsFeedsAndSystem();
+
+    apiKeysList.replaceChildren();
+    for (const item of API_KEY_CATALOG) {
+      const st = statusMap[item.id] || { configured: false, masked: "", source: "none" };
+      const card = document.createElement("div");
+      card.className = "apikey-card";
+
+      const header = document.createElement("div");
+      header.className = "apikey-header";
+
+      const title = document.createElement("div");
+      title.className = "setting-title";
+      title.textContent = item.title;
+
+      const badge = document.createElement("span");
+      badge.className = "apikey-status";
+      badge.dataset.configured = st.configured ? "true" : "false";
+      badge.textContent = st.configured
+        ? `Подключён (${st.masked}${st.source === "env" ? ", env" : ""})`
+        : "Не задан";
+
+      header.append(title, badge);
+
+      const desc = document.createElement("div");
+      desc.className = "setting-desc";
+      desc.textContent = item.desc;
+
+      let quotaEl = null;
+      if (item.id === "virustotal_api_key" && st.quota && typeof st.quota === "object") {
+        const q = st.quota;
+        quotaEl = document.createElement("div");
+        quotaEl.className = "setting-desc";
+        const cdNote = q.cooldown_remaining_sec > 0 ? ` · пауза ${q.cooldown_remaining_sec}с` : "";
+        quotaEl.textContent = `Квота: ${q.minute_used}/${q.minute_limit} мин · ${q.day_used}/${q.day_limit} день · ${q.month_used}/${q.month_limit} мес${cdNote}`;
+      }
+
+      const form = document.createElement("form");
+      form.className = "apikey-form";
+      form.autocomplete = "off";
+
+      const input = document.createElement("input");
+      input.type = "password";
+      input.className = "url-input";
+      input.placeholder = st.configured ? "Введите новый ключ для замены..." : item.placeholder;
+
+      const saveBtn = document.createElement("button");
+      saveBtn.type = "submit";
+      saveBtn.className = "btn btn-primary btn-sm";
+      saveBtn.textContent = "Сохранить";
+
+      form.append(input, saveBtn);
+
+      if ((item.id === "google_safe_browsing_key" || item.id === "virustotal_api_key") && st.configured) {
+        const testBtn = document.createElement("button");
+        testBtn.type = "button";
+        testBtn.className = "btn btn-secondary btn-sm";
+        testBtn.textContent = "Проверить";
+        testBtn.addEventListener("click", async () => {
+          testBtn.disabled = true;
+          testBtn.textContent = "Проверка...";
+          try {
+            const res = await callNative("test_api_key", { key_id: item.id });
+            showSettingsToast(res.valid ? `✓ ${res.message}` : `⚠️ ${res.message}`);
+            if (item.id === "virustotal_api_key") {
+              await renderApiKeys();
+            }
+          } catch (err) {
+            showSetupHint(err.message);
+          } finally {
+            testBtn.disabled = false;
+            testBtn.textContent = "Проверить";
+          }
+        });
+        form.appendChild(testBtn);
+      }
+
+      if (st.configured && st.source === "file") {
+        const delBtn = document.createElement("button");
+        delBtn.type = "button";
+        delBtn.className = "btn btn-ghost btn-sm";
+        delBtn.textContent = "Удалить";
+        delBtn.addEventListener("click", async () => {
+          try {
+            await callNative("delete_api_key", { key_id: item.id });
+            showSettingsToast(`Ключ ${item.title} удалён`);
+            await renderApiKeys();
+          } catch (err) {
+            showSetupHint(err.message);
+          }
+        });
+        form.appendChild(delBtn);
+      }
+
+      form.addEventListener("submit", async (e) => {
+        e.preventDefault();
+        const val = input.value.trim();
+        if (!val) return;
+        try {
+          await callNative("set_api_key", { key_id: item.id, value: val });
+          input.value = "";
+          showSettingsToast(`✓ Ключ ${item.title} сохранён (0600)`);
+          await renderApiKeys();
+          await refreshHealth();
+        } catch (err) {
+          showSetupHint(err.message);
+        }
+      });
+
+      if (quotaEl) {
+        card.append(header, desc, quotaEl, form);
+      } else {
+        card.append(header, desc, form);
+      }
+      apiKeysList.appendChild(card);
+    }
+  }
+
+  // Навигация Дашборд <-> Настройки
+  openSettingsBtn.addEventListener("click", () => {
+    showView(settingsView.hidden ? "settings" : "scanner");
+  });
+  backToDashboardBtn.addEventListener("click", () => showView("scanner"));
+  brandHomeBtn.addEventListener("click", () => showView("scanner"));
+
+  window.addEventListener("hashchange", () => {
+    showView(window.location.hash === "#settings" ? "settings" : "scanner", false);
+  });
+
+  document.addEventListener("keydown", (e) => {
+    if (e.key === "Escape" && !settingsView.hidden) {
+      showView("scanner");
+    }
+  });
+
+  for (const btn of settingsNavBtns) {
+    btn.addEventListener("click", () => switchSettingsSection(btn.dataset.section));
+  }
+
+  // Обработчики переключателей настроек (мгновенное автосохранение)
+  setAutoGuard.addEventListener("change", () =>
+    saveSettingsPatch({ autoGuardEnabled: setAutoGuard.checked })
+  );
+  setDefaultMode.addEventListener("change", () => {
+    const val = setDefaultMode.value === "deep" ? "deep" : "smart";
+    if (val === "deep") modeDeep.checked = true;
+    else modeSmart.checked = true;
+    saveSettingsPatch({ defaultScanMode: val });
+  });
+  setProtectOneTime.addEventListener("change", () =>
+    saveSettingsPatch({ protectOneTimeLinks: setProtectOneTime.checked })
+  );
+  setScanExternalJs.addEventListener("change", () =>
+    saveSettingsPatch({ scanExternalScripts: setScanExternalJs.checked })
+  );
+  setEnableReputation.addEventListener("change", () => {
+    if (apiKeysReputationHint) {
+      apiKeysReputationHint.hidden = setEnableReputation.checked;
+    }
+    saveSettingsPatch({ enableReputation: setEnableReputation.checked });
+  });
+
+  if (chrome.storage?.onChanged) {
+    chrome.storage.onChanged.addListener((changes, area) => {
+      if (area !== "local") return;
+      const settingKeys = Object.keys(DEFAULT_SETTINGS);
+      if (settingKeys.some((k) => k in changes)) {
+        loadSettings().then(() => {
+          if (apiKeysReputationHint) {
+            apiKeysReputationHint.hidden = Boolean(appSettings.enableReputation);
+          }
+        });
+      }
+      if ("userAllowlistDomains" in changes) {
+        renderAllowlist();
+      }
+    });
+  }
+
+  allowlistForm.addEventListener("submit", async (e) => {
+    e.preventDefault();
+    const raw = allowlistInput.value
+      .trim()
+      .toLowerCase()
+      .replace(/^https?:\/\//, "")
+      .split("/")[0]
+      .replace(/^\.+|\.+$/g, "");
+    if (!raw || !raw.includes(".")) return;
+    const { userAllowlistDomains = [] } = await chrome.storage.local.get("userAllowlistDomains");
+    if (!userAllowlistDomains.includes(raw)) {
+      await chrome.storage.local.set({ userAllowlistDomains: [...userAllowlistDomains, raw].slice(-100) });
+      showSettingsToast(`Добавлено в исключения: ${raw}`);
+    }
+    allowlistInput.value = "";
+    await renderAllowlist();
+  });
+
+  async function triggerFeedRefresh() {
+    try {
+      await callNative("refresh_feeds");
+      showSettingsToast("⏳ Обновление баз запущено");
+      await refreshHealth();
+      await loadMetrics();
+    } catch (err) {
+      showSetupHint(err.message);
+    }
+  }
+
+  refreshFeedsBtn.addEventListener("click", triggerFeedRefresh);
+  settingsRefreshFeedsBtn.addEventListener("click", triggerFeedRefresh);
+
+  clearExtCacheBtn.addEventListener("click", async () => {
+    await chrome.storage.local.remove("extensionScanCache");
+    showSettingsToast("✓ Локальный кэш расширения очищен");
+  });
+
+  async function handleClearHistory() {
+    try {
+      await callNative("clear_history");
+      await loadHistory();
+      showSettingsToast("✓ История проверок очищена");
+    } catch (err) {
+      showSetupHint(err.message);
+    }
+  }
+
+  clearHistoryBtn.addEventListener("click", handleClearHistory);
+  settingsClearHistoryBtn.addEventListener("click", handleClearHistory);
+
+  resetDefaultsBtn.addEventListener("click", async () => {
+    await saveSettingsPatch({ ...DEFAULT_SETTINGS }, "✓ Настройки сброшены по умолчанию");
+    await loadSettings();
+  });
+
+  // Обработчики главного сканера
+  scanForm.addEventListener("submit", (e) => {
+    e.preventDefault();
+    const target = urlInput.value.trim();
+    if (target) runScan(target, false);
+  });
+
+  pasteAndScanBtn.addEventListener("click", async () => {
+    try {
+      const clipText = (await navigator.clipboard.readText()).trim();
+      if (clipText) await runScan(clipText, false);
+    } catch (_err) {
+      urlInput.focus();
+    }
+  });
+
+  deepRescanBtn.addEventListener("click", () => {
+    if (currentReport?.target_url) runScan(currentReport.target_url, true);
+  });
+
+  copyReportBtn.addEventListener("click", async () => {
+    if (!currentReport) return;
+    const copy = VERDICT_COPY[currentReport.verdict] || VERDICT_COPY.UNKNOWN;
+    const lines = [
+      `URL Checker: ${copy.emoji} ${copy.headline} (риск ${currentReport.risk_score}/100)`,
+      `Ссылка: ${currentReport.target_url}`,
+    ];
+    if (currentReport.findings?.length) {
+      lines.push(`Причины: ${currentReport.findings.slice(0, 3).map((f) => f.title).join("; ")}`);
+    }
+    try {
+      await navigator.clipboard.writeText(lines.join("\n"));
+      showSettingsToast("✓ Итог скопирован в буфер");
+    } catch (_err) {
+      // Ignore
+    }
+  });
+
+  filterAllBtn.addEventListener("click", () => {
+    historyFilter = "all";
+    filterAllBtn.dataset.active = "true";
+    filterRiskyBtn.dataset.active = "false";
+    renderHistory();
+  });
+
+  filterRiskyBtn.addEventListener("click", () => {
+    historyFilter = "risky";
+    filterAllBtn.dataset.active = "false";
+    filterRiskyBtn.dataset.active = "true";
+    renderHistory();
+  });
+
+  async function initFromQueryParams() {
+    const params = new URLSearchParams(window.location.search);
+    const scanId = params.get("scan_id");
+    const urlParam = params.get("url");
+
+    if (window.location.hash === "#settings") {
+      showView("settings", false);
+      return;
+    }
+
+    if (scanId) {
+      try {
+        const report = await callNative("get_scan", { scan_id: scanId });
+        if (report) {
+          urlInput.value = report.target_url;
+          renderReport(report);
+          return;
+        }
+      } catch (_err) {
+        // Ignore missing scan_id
+      }
+    }
+    if (urlParam) {
+      await runScan(urlParam, false);
+    }
+  }
+
+  (async () => {
+    await loadSettings();
+    await refreshHealth();
+    await loadDemos();
+    await loadHistory();
+    await loadMetrics();
+    await renderAllowlist();
+    await initFromQueryParams();
+  })();
+})();

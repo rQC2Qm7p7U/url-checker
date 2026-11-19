@@ -1,0 +1,406 @@
+<!DOCTYPE html>
+<html lang="ru">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>URL Checker — Проверка ссылок</title>
+  <link rel="stylesheet" href="dashboard.css">
+</head>
+<body>
+  <header class="top-bar">
+    <div class="container top-bar-inner">
+      <button type="button" id="brandHomeBtn" class="brand brand-btn" title="Вернуться на главный экран">
+        <div class="brand-shield" aria-hidden="true">🛡️</div>
+        <div>
+          <h1 class="brand-title">URL Checker</h1>
+          <p class="brand-subtitle">Проверка ссылок на фишинг и вредоносные сайты</p>
+        </div>
+      </button>
+      <div class="top-actions">
+        <div id="apiStatusBadge" class="status-pill" title="Подключение к локальному движку...">
+          <span class="status-dot" aria-hidden="true"></span>
+          <span id="apiStatusText">Подключение...</span>
+        </div>
+        <button type="button" id="openSettingsBtn" class="btn btn-secondary btn-sm">
+          ⚙️ Настройки
+        </button>
+      </div>
+    </div>
+  </header>
+
+  <div class="container global-banners">
+    <div id="setupBanner" class="setup-banner" hidden></div>
+
+    <div id="feedProgressBanner" class="feed-progress-banner" hidden>
+      <div class="feed-progress-row">
+        <span id="feedProgressLabel" class="feed-progress-label">Обновление баз угроз...</span>
+        <span id="feedProgressBytes" class="feed-progress-bytes">0 КБ</span>
+      </div>
+      <div class="feed-progress-track">
+        <div id="feedProgressFill" class="feed-progress-fill"></div>
+      </div>
+    </div>
+  </div>
+
+  <!-- Главный экран сканера -->
+  <main id="scannerView" class="container main-grid">
+    <section class="scanner-column">
+
+      <div class="panel scanner-box">
+        <form id="scanForm" class="scan-form" autocomplete="off">
+          <label for="urlInput" class="sr-only">Вставьте ссылку для проверки</label>
+          <div class="input-group">
+            <input
+              id="urlInput"
+              name="url"
+              type="text"
+              required
+              placeholder="Вставьте ссылку из письма или мессенджера (https://...)"
+              class="url-input"
+            >
+            <button type="button" id="pasteAndScanBtn" class="btn btn-secondary" title="Вставить ссылку из буфера обмена и сразу проверить">
+              📋 Вставить
+            </button>
+            <button type="submit" id="scanSubmitBtn" class="btn btn-primary">
+              Проверить
+            </button>
+          </div>
+
+          <div class="mode-bar" role="radiogroup" aria-label="Режим проверки">
+            <label class="mode-pill" title="Быстрая умная проверка: скрипты, возраст домена, базы угроз и кэш">
+              <input type="radio" name="scanMode" id="modeSmart" value="smart" checked>
+              <span>⚡ Обычная проверка</span>
+            </label>
+            <label class="mode-pill" title="Глубокая проверка в изолированном браузере Chromium без использования кэша">
+              <input type="radio" name="scanMode" id="modeDeep" value="deep">
+              <span>🔬 Глубокая (без кэша)</span>
+            </label>
+          </div>
+        </form>
+      </div>
+
+      <div id="welcomeState" class="panel welcome-panel">
+        <div class="welcome-icon" aria-hidden="true">🔍</div>
+        <h2>Проверьте любую ссылку перед переходом</h2>
+        <p>Вставьте URL выше или нажмите правой кнопкой мыши по любой ссылке на странице → «Проверить ссылку в URL Checker».</p>
+      </div>
+
+      <div id="loadingState" class="panel loading-panel" hidden>
+        <div class="spinner" aria-hidden="true"></div>
+        <div>
+          <h3>Проверяем ссылку...</h3>
+          <p class="muted">Анализируем домен, сертификат, базы угроз и содержимое страницы</p>
+        </div>
+      </div>
+
+      <article id="reportContainer" class="panel report-panel" hidden aria-live="polite">
+        <div id="verdictBanner" class="verdict-banner" data-verdict="SAFE">
+          <div class="verdict-top-row">
+            <div class="verdict-headline-wrap">
+              <div id="verdictEmoji" class="verdict-emoji" aria-hidden="true">🟢</div>
+              <div>
+                <h2 id="verdictHeadline" class="verdict-headline">Безопасно</h2>
+                <p id="verdictAdvice" class="verdict-advice"></p>
+              </div>
+            </div>
+            <span id="scoreChip" class="score-chip">Риск 0/100</span>
+          </div>
+
+          <div id="reportTargetUrl" class="verdict-url-line"></div>
+
+          <div id="trustFacts" class="trust-facts"></div>
+
+          <div class="report-actions">
+            <a id="openSafeLinkBtn" class="btn btn-safe btn-sm" target="_blank" rel="noopener noreferrer" hidden>
+              Открыть сайт ↗
+            </a>
+            <button type="button" id="deepRescanBtn" class="btn btn-secondary btn-sm">
+              🔬 Проверить глубже
+            </button>
+            <button type="button" id="copyReportBtn" class="btn btn-secondary btn-sm">
+              📤 Скопировать итог
+            </button>
+          </div>
+        </div>
+
+        <div id="fetchErrorBanner" class="fetch-error-banner" hidden></div>
+
+        <div id="findingsBlock">
+          <h3 class="section-heading" id="findingsHeading">На что обратить внимание</h3>
+          <div id="findingsList" class="findings-list"></div>
+        </div>
+
+        <details class="tech-details">
+          <summary>🔧 Технические подробности (IP, сертификат, переходы)</summary>
+          <div class="tech-details-body">
+            <div class="tech-kv-grid">
+              <div class="tech-kv">
+                <span>Конечный адрес</span>
+                <strong id="reportFinalUrl">—</strong>
+              </div>
+              <div class="tech-kv">
+                <span>HTTP / IP / SSL</span>
+                <strong id="metricHttpIp">—</strong>
+              </div>
+              <div class="tech-kv">
+                <span>Формы / Пароли / Seed</span>
+                <strong id="metricPasswords">0 / 0 / 0</strong>
+              </div>
+              <div class="tech-kv">
+                <span>Скрипты / Распаковано / Фреймы</span>
+                <strong id="metricScripts">0 / 0 / 0</strong>
+              </div>
+            </div>
+            <div>
+              <h4 class="section-heading">Цепочка переходов</h4>
+              <ol id="redirectChainList" class="redirect-list"></ol>
+            </div>
+          </div>
+        </details>
+      </article>
+    </section>
+
+    <aside class="sidebar-column">
+      <div class="panel">
+        <div class="panel-title-row">
+          <h2>История проверок</h2>
+          <button id="clearHistoryBtn" type="button" class="btn btn-ghost">Очистить</button>
+        </div>
+        <div class="filter-tabs" role="tablist">
+          <button type="button" id="filterAllBtn" class="filter-tab" data-active="true">Все</button>
+          <button type="button" id="filterRiskyBtn" class="filter-tab" data-active="false">⚠️ С риском</button>
+        </div>
+        <div id="historyList" class="history-list">
+          <p class="muted">История проверок пока пуста.</p>
+        </div>
+      </div>
+
+      <details class="tech-details">
+        <summary>📊 Статус защиты и базы угроз</summary>
+        <div class="tech-details-body">
+          <div id="telemetrySummary" class="telemetry-summary">
+            <span class="muted">Загрузка...</span>
+          </div>
+          <div class="report-actions">
+            <button id="refreshFeedsBtn" type="button" class="btn btn-secondary btn-sm">🔄 Обновить базы</button>
+          </div>
+        </div>
+      </details>
+
+      <details class="tech-details">
+        <summary>🧪 Тестовый полигон (демо-атаки)</summary>
+        <div class="tech-details-body">
+          <p class="muted">Безопасные симуляции для проверки работы сканера:</p>
+          <div id="demoButtonsContainer" class="demo-chips"></div>
+        </div>
+      </details>
+    </aside>
+  </main>
+
+  <!-- Страница настроек приложения -->
+  <section id="settingsView" class="container settings-view" hidden aria-label="Настройки URL Checker">
+    <div class="settings-topbar">
+      <div class="settings-heading-group">
+        <button type="button" id="backToDashboardBtn" class="btn btn-secondary btn-sm">
+          ← Назад к проверке
+        </button>
+        <h2>Настройки приложения</h2>
+      </div>
+      <span class="muted">Изменения сохраняются автоматически</span>
+    </div>
+
+    <div class="settings-grid">
+      <nav class="settings-nav" aria-label="Разделы настроек">
+        <button type="button" class="settings-nav-btn" data-section="protection" data-active="true">
+          🛡️ Защита и сканирование
+        </button>
+        <button type="button" class="settings-nav-btn" data-section="allowlist" data-active="false">
+          ✅ Исключения (белый список)
+        </button>
+        <button type="button" class="settings-nav-btn" data-section="feeds" data-active="false">
+          🗄️ Базы угроз и ускорители
+        </button>
+        <button type="button" class="settings-nav-btn" data-section="apikeys" data-active="false">
+          🔑 API-ключи (онлайн)
+        </button>
+        <button type="button" class="settings-nav-btn" data-section="data" data-active="false">
+          🧹 Данные и приватность
+        </button>
+      </nav>
+
+      <div class="settings-content">
+        <!-- Раздел 1: Защита и сканирование -->
+        <div class="panel settings-section" data-section-panel="protection">
+          <div class="settings-card-header">
+            <h3>Защита и сканирование</h3>
+            <p class="muted">Управляйте тем, как расширение проверяет ссылки и защищает переходы в браузере.</p>
+          </div>
+
+          <div class="setting-row">
+            <div class="setting-info">
+              <div class="setting-title">Автозащита при переходах (Auto-Guard + 0 мс DNR)</div>
+              <div class="setting-desc">Мгновенно блокирует известные фишинговые домены до загрузки и проверяет новые переходы в фоне.</div>
+            </div>
+            <label class="toggle-switch">
+              <input type="checkbox" id="setAutoGuard">
+              <span class="toggle-slider"></span>
+            </label>
+          </div>
+
+          <div class="setting-row">
+            <div class="setting-info">
+              <div class="setting-title">Режим проверки по умолчанию</div>
+              <div class="setting-desc">Какой режим автоматически выбран на главном экране панели.</div>
+            </div>
+            <select id="setDefaultMode" class="setting-select">
+              <option value="smart">⚡ Обычная проверка</option>
+              <option value="deep">🔬 Глубокая (без кэша)</option>
+            </select>
+          </div>
+
+          <div class="setting-row">
+            <div class="setting-info">
+              <div class="setting-title">Защита одноразовых ссылок</div>
+              <div class="setting-desc">Не открывать фоновым запросом ссылки со сбросом пароля, magic-link и подтверждением email, чтобы токены не «сгорали».</div>
+            </div>
+            <label class="toggle-switch">
+              <input type="checkbox" id="setProtectOneTime" checked>
+              <span class="toggle-slider"></span>
+            </label>
+          </div>
+
+          <div class="setting-row">
+            <div class="setting-info">
+              <div class="setting-title">Анализ внешних JavaScript-скриптов</div>
+              <div class="setting-desc">Скачивать и проверять до 12 подключённых скриптов на странице (поиск обфускации, ClickFix и Web3-дрейнеров).</div>
+            </div>
+            <label class="toggle-switch">
+              <input type="checkbox" id="setScanExternalJs" checked>
+              <span class="toggle-slider"></span>
+            </label>
+          </div>
+
+          <div class="setting-row">
+            <div class="setting-info">
+              <div class="setting-title">Онлайн-репутация (RDAP, URLScan, VirusTotal, Safe Browsing)</div>
+              <div class="setting-desc">Проверять возраст домена (RDAP) и внешние базы угроз (URLScan, а также VirusTotal и Google Safe Browsing при заданных API-ключах). Query-параметры и локальные адреса никогда не отправляются.</div>
+            </div>
+            <label class="toggle-switch">
+              <input type="checkbox" id="setEnableReputation" checked>
+              <span class="toggle-slider"></span>
+            </label>
+          </div>
+        </div>
+
+        <!-- Раздел 2: Исключения (белый список) -->
+        <div class="panel settings-section" data-section-panel="allowlist" hidden>
+          <div class="settings-card-header">
+            <h3>Исключения (белый список доменов)</h3>
+            <p class="muted">Домены из этого списка пропускаются автозащитой и не попадают в превентивную DNR-блокировку.</p>
+          </div>
+
+          <form id="allowlistForm" class="input-group" autocomplete="off">
+            <label for="allowlistInput" class="sr-only">Добавить домен в исключения</label>
+            <input id="allowlistInput" type="text" class="url-input" placeholder="Введите домен, например: company.com">
+            <button type="submit" class="btn btn-primary">Добавить</button>
+          </form>
+
+          <div id="allowlistContainer" class="allowlist-items"></div>
+        </div>
+
+        <!-- Раздел 3: Базы угроз и ускорители -->
+        <div class="panel settings-section" data-section-panel="feeds" hidden>
+          <div class="settings-card-header">
+            <h3>Базы угроз и ускорители движка</h3>
+            <p class="muted">Базы обновляются автоматически в фоне. Можно запустить обновление вручную прямо сейчас.</p>
+          </div>
+
+          <div id="settingsFeedsGrid" class="feeds-cards-grid"></div>
+
+          <div class="report-actions" style="margin-bottom: 18px;">
+            <button type="button" id="settingsRefreshFeedsBtn" class="btn btn-primary btn-sm">
+              🔄 Обновить базы сейчас
+            </button>
+          </div>
+
+          <div class="setting-row">
+            <div class="setting-info">
+              <div class="setting-title">Неблокирующий DNS (aiodns) и 2-й этап (Playwright Chromium)</div>
+              <div id="settingsAcceleratorsText" class="setting-desc">Проверка состояния...</div>
+              <div id="settingsInstallHint" class="code-hint" hidden>
+                pip install aiodns playwright &amp;&amp; playwright install chromium
+              </div>
+            </div>
+          </div>
+        </div>
+
+        <!-- Раздел 3b: API-ключи внешних сервисов -->
+        <div class="panel settings-section" data-section-panel="apikeys" hidden>
+          <div class="settings-card-header">
+            <h3>API-ключи онлайн-сервисов (опционально)</h3>
+            <p class="muted">
+              Ключи сохраняются строго локально в файле <code>api_keys.json</code> с правами <code>0600</code>
+              (внутри <code>Application Support</code>) и никогда не отображаются обратно в открытом виде.
+            </p>
+          </div>
+          <div id="apiKeysReputationHint" class="setup-banner" style="margin-bottom: 14px;" hidden>
+            Онлайн-репутация сейчас отключена в разделе «Защита и сканирование» — ключи VirusTotal, URLScan и Google Safe Browsing не используются при проверке ссылок.
+          </div>
+          <div id="apiKeysList" class="apikeys-list"></div>
+        </div>
+
+        <!-- Раздел 4: Данные и приватность -->
+        <div class="panel settings-section" data-section-panel="data" hidden>
+          <div class="settings-card-header">
+            <h3>Данные и приватность</h3>
+            <p class="muted">Все данные хранятся строго локально на вашем компьютере с правами доступа только для вашей учётной записи (0700 / 0600).</p>
+          </div>
+
+          <div class="setting-row">
+            <div class="setting-info">
+              <div class="setting-title">Версия приложения и движка</div>
+              <div id="settingsVersionText" class="setting-desc">Определение версии...</div>
+            </div>
+          </div>
+
+          <div class="setting-row">
+            <div class="setting-info">
+              <div class="setting-title">Каталог локальных данных</div>
+              <div id="settingsDataDirText" class="setting-desc">Загрузка пути...</div>
+            </div>
+          </div>
+
+          <div class="setting-row">
+            <div class="setting-info">
+              <div class="setting-title">Локальный кэш расширения</div>
+              <div class="setting-desc">Очистить 5-минутный кэш быстрых проверок в памяти браузера.</div>
+            </div>
+            <button type="button" id="clearExtCacheBtn" class="btn btn-secondary btn-sm">Очистить кэш</button>
+          </div>
+
+          <div class="setting-row">
+            <div class="setting-info">
+              <div class="setting-title">История проверок (SQLite)</div>
+              <div class="setting-desc">Полностью удалить сохранённую историю сканирований с диска.</div>
+            </div>
+            <button type="button" id="settingsClearHistoryBtn" class="btn btn-danger btn-sm">Очистить историю</button>
+          </div>
+
+          <div class="setting-row">
+            <div class="setting-info">
+              <div class="setting-title">Сбросить настройки по умолчанию</div>
+              <div class="setting-desc">Вернёт все переключатели защиты к рекомендованным значениям (список исключений сохранится).</div>
+            </div>
+            <button type="button" id="resetDefaultsBtn" class="btn btn-secondary btn-sm">Сбросить</button>
+          </div>
+        </div>
+      </div>
+    </div>
+  </section>
+
+  <div id="settingsToast" class="settings-toast" hidden>✓ Настройки сохранены</div>
+
+  <script src="ext_utils.js" defer></script>
+  <script src="dashboard.js" defer></script>
+</body>
+</html>

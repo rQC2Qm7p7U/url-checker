@@ -1,0 +1,11 @@
+# Ядро URL Checker работает на стандартной библиотеке Python 3.11+ (Zero External Dependencies).
+#
+# Опциональные ускорители и снятие архитектурных ограничений (рекомендуется для максимальной защиты):
+# 1) aiodns (c-ares) — полностью неблокирующий асинхронный DNS-резолвер с жёстким таймаутом (устраняет блокировку потоков libc getaddrinfo).
+# 2) playwright — 2-й этап динамического анализа в изолированном Headless Chromium с перехватом Web3/Clipboard/Runtime Exfil.
+#
+# Установка полного стека:
+#   pip install aiodns>=3.2.0 playwright>=1.42.0
+#   playwright install chromium
+aiodns>=3.2.0
+playwright>=1.42.0
