@@ -76,8 +76,33 @@
   const allowlistContainer = document.getElementById("allowlistContainer");
   const settingsFeedsGrid = document.getElementById("settingsFeedsGrid");
   const settingsRefreshFeedsBtn = document.getElementById("settingsRefreshFeedsBtn");
-  const settingsAcceleratorsText = document.getElementById("settingsAcceleratorsText");
-  const settingsInstallHint = document.getElementById("settingsInstallHint");
+  const accelRecheckBtn = document.getElementById("accelRecheckBtn");
+  const accelAiodnsBadge = document.getElementById("accelAiodnsBadge");
+  const accelAiodnsMeta = document.getElementById("accelAiodnsMeta");
+  const installAiodnsBtn = document.getElementById("installAiodnsBtn");
+  const accelPlaywrightBadge = document.getElementById("accelPlaywrightBadge");
+  const accelPlaywrightMeta = document.getElementById("accelPlaywrightMeta");
+  const installPlaywrightBtn = document.getElementById("installPlaywrightBtn");
+  const accelAutoBar = document.getElementById("accelAutoBar");
+  const installAllAccelBtn = document.getElementById("installAllAccelBtn");
+  const accelInstallPathCode = document.getElementById("accelInstallPathCode");
+  const accelAllReadyBanner = document.getElementById("accelAllReadyBanner");
+  const accelReadyDetails = document.getElementById("accelReadyDetails");
+  const accelProgressPanel = document.getElementById("accelProgressPanel");
+  const accelProgressLabel = document.getElementById("accelProgressLabel");
+  const accelProgressPct = document.getElementById("accelProgressPct");
+  const accelProgressFill = document.getElementById("accelProgressFill");
+  const cancelAccelInstallBtn = document.getElementById("cancelAccelInstallBtn");
+  const accelErrorText = document.getElementById("accelErrorText");
+  const accelLogDetails = document.getElementById("accelLogDetails");
+  const accelLogPre = document.getElementById("accelLogPre");
+  const accelPythonPath = document.getElementById("accelPythonPath");
+  const accelManagedPath = document.getElementById("accelManagedPath");
+  const accelDefaultCachePath = document.getElementById("accelDefaultCachePath");
+  const accelCmdAll = document.getElementById("accelCmdAll");
+  const accelCmdAiodns = document.getElementById("accelCmdAiodns");
+  const accelCmdPlaywright = document.getElementById("accelCmdPlaywright");
+  const accelCopyBtns = Array.from(document.querySelectorAll(".accel-copy-btn"));
   const settingsVersionText = document.getElementById("settingsVersionText");
   const settingsDataDirText = document.getElementById("settingsDataDirText");
   const apiKeysReputationHint = document.getElementById("apiKeysReputationHint");
@@ -101,6 +126,8 @@
   let lastHealthInfo = null;
   let lastApiKeysStatus = {};
   let feedPollTimer = null;
+  let accelPollTimer = null;
+  let wasAccelInstalling = false;
   let toastTimer = null;
 
   const VERDICT_COPY = {
@@ -346,16 +373,192 @@
       settingsFeedsGrid.appendChild(card);
     }
 
-    const dnsStr = caps.aiodns ? "aiodns ✓ (быстрый)" : "stdlib (базовый)";
-    const pwStr = caps.playwright ? "Playwright Chromium ✓ (активен)" : "Playwright Chromium не установлен";
-    settingsAcceleratorsText.textContent = `DNS: ${dnsStr} • 2-й этап: ${pwStr}`;
-    settingsInstallHint.hidden = Boolean(caps.aiodns && caps.playwright);
+    renderAcceleratorsUI(caps.accelerators, caps);
     const extVer = chrome.runtime.getManifest?.().version || "";
     const engVer = lastHealthInfo?.version || extVer;
     if (settingsVersionText) {
       settingsVersionText.textContent = `Движок v${engVer} • Расширение v${extVer} (Native Messaging)`;
     }
     settingsDataDirText.textContent = feeds.data_dir || "~/Library/Application Support/URLChecker/data";
+  }
+
+  function formatAccelSourceLabel(source) {
+    if (source === "managed") return "папка приложения";
+    if (source === "system") return "системный Python";
+    return "";
+  }
+
+  function stopAccelPolling() {
+    if (accelPollTimer) {
+      clearTimeout(accelPollTimer);
+      accelPollTimer = null;
+    }
+  }
+
+  function scheduleAccelPolling() {
+    if (accelPollTimer) return;
+    accelPollTimer = setTimeout(async () => {
+      accelPollTimer = null;
+      try {
+        const acc = await callNative("get_accelerators_status");
+        if (lastHealthInfo?.capabilities) {
+          lastHealthInfo.capabilities.accelerators = acc;
+          lastHealthInfo.capabilities.aiodns = Boolean(acc?.aiodns?.installed);
+          lastHealthInfo.capabilities.playwright = Boolean(acc?.playwright?.installed);
+        }
+        renderAcceleratorsUI(acc, lastHealthInfo?.capabilities || {});
+        if (!acc?.install?.in_progress) {
+          await refreshHealth();
+        }
+      } catch (_err) {
+        stopAccelPolling();
+      }
+    }, 1200);
+  }
+
+  function renderAcceleratorsUI(accData, capsFallback = {}) {
+    if (!accelAiodnsBadge || !accelPlaywrightBadge) return;
+
+    const aiodns = accData?.aiodns || { installed: Boolean(capsFallback.aiodns), source: null };
+    const pw = accData?.playwright || {
+      installed: Boolean(capsFallback.playwright),
+      package_installed: Boolean(capsFallback.playwright),
+      chromium_installed: Boolean(capsFallback.playwright),
+      source: null,
+    };
+    const paths = accData?.paths || {};
+    const cmds = accData?.manual_commands || {};
+    const inst = accData?.install || { in_progress: false, stage: "idle", percent: 0, log_tail: [] };
+
+    const aiodnsOk = Boolean(aiodns.installed);
+    const pwOk = Boolean(pw.installed);
+    const pwPartial = Boolean(pw.package_installed && !pw.chromium_installed);
+    const inProgress = Boolean(inst.in_progress);
+
+    // Карточка 1: aiodns
+    accelAiodnsBadge.dataset.state = aiodnsOk ? "ready" : "missing";
+    accelAiodnsBadge.textContent = aiodnsOk ? "✓ Активен" : "Базовый DNS";
+    const aiodnsSrc = formatAccelSourceLabel(aiodns.source);
+    accelAiodnsMeta.textContent = aiodnsOk
+      ? `Установлен${aiodnsSrc ? ` (${aiodnsSrc})` : ""}`
+      : "~2 МБ • Python-библиотека";
+    installAiodnsBtn.hidden = aiodnsOk;
+    installAiodnsBtn.disabled = inProgress;
+
+    // Карточка 2: Playwright Chromium
+    if (pwOk) {
+      accelPlaywrightBadge.dataset.state = "ready";
+      accelPlaywrightBadge.textContent = "✓ Активен";
+      const pwSrc = formatAccelSourceLabel(pw.source);
+      accelPlaywrightMeta.textContent = `Установлен${pwSrc ? ` (${pwSrc})` : ""}`;
+    } else if (pwPartial) {
+      accelPlaywrightBadge.dataset.state = "partial";
+      accelPlaywrightBadge.textContent = "Нужен Chromium";
+      accelPlaywrightMeta.textContent = "Пакет Playwright найден • осталось скачать Chromium (~180–250 МБ)";
+    } else {
+      accelPlaywrightBadge.dataset.state = "missing";
+      accelPlaywrightBadge.textContent = "Не установлен";
+      accelPlaywrightMeta.textContent = "~180–250 МБ • отдельная копия Chromium";
+    }
+    installPlaywrightBtn.hidden = pwOk;
+    installPlaywrightBtn.disabled = inProgress;
+    installPlaywrightBtn.textContent = pwPartial ? "⬇️ Скачать Chromium" : "⬇️ Установить Chromium";
+
+    // Главная панель автоустановки vs баннер «Всё готово»
+    const bothReady = aiodnsOk && pwOk;
+    accelAutoBar.hidden = bothReady;
+    accelAllReadyBanner.hidden = !bothReady;
+    if (!bothReady) {
+      installAllAccelBtn.disabled = inProgress;
+      if (!aiodnsOk && !pwOk) {
+        installAllAccelBtn.textContent = inProgress
+          ? "⏳ Идёт установка..."
+          : "⬇️ Установить aiodns и Chromium автоматически";
+      } else if (!aiodnsOk) {
+        installAllAccelBtn.textContent = inProgress
+          ? "⏳ Установка aiodns..."
+          : "⬇️ Установить aiodns автоматически";
+      } else {
+        installAllAccelBtn.textContent = inProgress
+          ? "⏳ Установка Chromium..."
+          : pwPartial
+            ? "⬇️ Скачать Playwright Chromium автоматически"
+            : "⬇️ Установить Playwright Chromium автоматически";
+      }
+    } else if (accelReadyDetails) {
+      const sources = [];
+      if (aiodns.source) sources.push(`aiodns: ${formatAccelSourceLabel(aiodns.source)}`);
+      if (pw.source) sources.push(`Chromium: ${formatAccelSourceLabel(pw.source)}`);
+      accelReadyDetails.textContent = sources.length ? `(${sources.join(" • ")})` : "";
+    }
+
+    // Пути и команды для ручной установки
+    if (paths.accelerators_dir) {
+      accelInstallPathCode.textContent = paths.accelerators_dir;
+      accelManagedPath.textContent = paths.accelerators_dir;
+    }
+    if (paths.python_executable) {
+      accelPythonPath.textContent = paths.python_executable;
+    }
+    if (paths.default_playwright_cache) {
+      accelDefaultCachePath.textContent = paths.default_playwright_cache;
+    }
+    if (cmds.all) accelCmdAll.textContent = cmds.all;
+    if (cmds.aiodns) accelCmdAiodns.textContent = cmds.aiodns;
+    if (cmds.playwright) accelCmdPlaywright.textContent = cmds.playwright;
+
+    // Панель прогресса установки
+    const showProgress =
+      inProgress || inst.stage === "error" || inst.stage === "cancelled" || (inst.stage === "done" && wasAccelInstalling);
+    accelProgressPanel.hidden = !showProgress;
+    if (showProgress) {
+      const pct = Math.max(0, Math.min(100, Number(inst.percent) || 0));
+      accelProgressLabel.textContent = inst.stage_label || (inProgress ? "Установка..." : "Готово");
+      accelProgressPct.textContent = inst.stage === "error" ? "Ошибка" : inst.stage === "cancelled" ? "Отменено" : `${pct}%`;
+      if (inProgress && pct <= 12) {
+        accelProgressFill.dataset.indeterminate = "true";
+        accelProgressFill.style.width = "";
+      } else {
+        accelProgressFill.dataset.indeterminate = "false";
+        accelProgressFill.style.width = `${pct}%`;
+      }
+      cancelAccelInstallBtn.hidden = !inProgress;
+      cancelAccelInstallBtn.disabled = inst.stage === "cancelling";
+
+      if (inst.error) {
+        accelErrorText.textContent = inst.error;
+        accelErrorText.hidden = false;
+      } else {
+        accelErrorText.hidden = true;
+      }
+
+      const logs = Array.isArray(inst.log_tail) ? inst.log_tail : [];
+      if (logs.length > 0) {
+        accelLogDetails.hidden = false;
+        accelLogPre.textContent = logs.join("\n");
+        accelLogPre.scrollTop = accelLogPre.scrollHeight;
+      } else {
+        accelLogDetails.hidden = true;
+      }
+    }
+
+    // Управление поллингом и тост по завершении
+    if (inProgress) {
+      wasAccelInstalling = true;
+      scheduleAccelPolling();
+    } else {
+      stopAccelPolling();
+      if (wasAccelInstalling) {
+        wasAccelInstalling = false;
+        if (inst.stage === "done") {
+          showSettingsToast("✅ Ускорители установлены и сразу активированы");
+        } else if (inst.stage === "cancelled") {
+          showSettingsToast("Установка ускорителей отменена");
+        } else if (inst.stage === "error") {
+          showSettingsToast("⚠ Не удалось установить ускорители — см. журнал");
+        }
+      }
+    }
   }
 
   async function refreshHealth() {
@@ -1126,6 +1329,57 @@
 
   refreshFeedsBtn.addEventListener("click", triggerFeedRefresh);
   settingsRefreshFeedsBtn.addEventListener("click", triggerFeedRefresh);
+
+  async function startAcceleratorInstall(target) {
+    try {
+      wasAccelInstalling = true;
+      const res = await callNative("install_accelerators", { target });
+      if (res?.accelerators) {
+        renderAcceleratorsUI(res.accelerators, lastHealthInfo?.capabilities || {});
+      }
+      if (res?.started) {
+        showSettingsToast("⏳ Установка ускорителей запущена");
+      }
+    } catch (err) {
+      wasAccelInstalling = false;
+      showSettingsToast(`⚠ Ошибка: ${err.message}`);
+    }
+  }
+
+  async function cancelAcceleratorInstall() {
+    try {
+      const res = await callNative("cancel_accelerators_install");
+      if (res?.accelerators) {
+        renderAcceleratorsUI(res.accelerators, lastHealthInfo?.capabilities || {});
+      }
+    } catch (err) {
+      showSettingsToast(`⚠ Не удалось отменить: ${err.message}`);
+    }
+  }
+
+  installAllAccelBtn?.addEventListener("click", () => startAcceleratorInstall("all"));
+  installAiodnsBtn?.addEventListener("click", () => startAcceleratorInstall("aiodns"));
+  installPlaywrightBtn?.addEventListener("click", () => startAcceleratorInstall("playwright"));
+  cancelAccelInstallBtn?.addEventListener("click", cancelAcceleratorInstall);
+  accelRecheckBtn?.addEventListener("click", async () => {
+    await refreshHealth();
+    showSettingsToast("✓ Состояние ускорителей обновлено");
+  });
+
+  for (const btn of accelCopyBtns) {
+    btn.addEventListener("click", async () => {
+      const targetId = btn.dataset.copyTarget;
+      const el = targetId ? document.getElementById(targetId) : null;
+      const text = el?.textContent?.trim();
+      if (!text) return;
+      try {
+        await navigator.clipboard.writeText(text);
+        showSettingsToast("✓ Команда скопирована в буфер");
+      } catch (_err) {
+        showSettingsToast("⚠ Не удалось скопировать — выделите текст вручную");
+      }
+    });
+  }
 
   clearExtCacheBtn.addEventListener("click", async () => {
     await chrome.storage.local.remove("extensionScanCache");

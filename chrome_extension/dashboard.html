@@ -342,14 +342,154 @@
             </button>
           </div>
 
-          <div class="setting-row">
-            <div class="setting-info">
-              <div class="setting-title">Неблокирующий DNS (aiodns) и 2-й этап (Playwright Chromium)</div>
-              <div id="settingsAcceleratorsText" class="setting-desc">Проверка состояния...</div>
-              <div id="settingsInstallHint" class="code-hint" hidden>
-                pip install aiodns playwright &amp;&amp; playwright install chromium
+          <div class="accelerators-block">
+            <div class="accelerators-header">
+              <div>
+                <h4 class="accelerators-title">Ускорители и глубокая проверка</h4>
+                <p class="setting-desc">
+                  Дополнительные модули для более быстрой и глубокой защиты. Расширение работает и без них,
+                  но с ними точнее выявляет скрытый фишинг и не тормозит на медленных сайтах.
+                </p>
+              </div>
+              <button type="button" id="accelRecheckBtn" class="btn btn-secondary btn-sm" title="Проверить, установлены ли ускорители">
+                🔄 Проверить
+              </button>
+            </div>
+
+            <div class="accelerators-cards-grid">
+              <div class="accelerator-card" id="accelCardAiodns">
+                <div class="accelerator-card-top">
+                  <div class="accelerator-card-title">⚡ Быстрый DNS (aiodns)</div>
+                  <span id="accelAiodnsBadge" class="accelerator-badge" data-state="missing">Проверка...</span>
+                </div>
+                <p class="accelerator-card-desc">
+                  Ускоряет определение адресов сайтов и не даёт медленным или зависшим доменам задерживать проверку других ссылок.
+                </p>
+                <div class="accelerator-card-meta" id="accelAiodnsMeta">~2 МБ • Python-библиотека</div>
+                <div class="accelerator-card-actions">
+                  <button type="button" id="installAiodnsBtn" class="btn btn-secondary btn-sm" hidden>
+                    ⬇️ Установить aiodns
+                  </button>
+                </div>
+              </div>
+
+              <div class="accelerator-card" id="accelCardPlaywright">
+                <div class="accelerator-card-top">
+                  <div class="accelerator-card-title">🧪 Изолированный браузер (Chromium)</div>
+                  <span id="accelPlaywrightBadge" class="accelerator-badge" data-state="missing">Проверка...</span>
+                </div>
+                <p class="accelerator-card-desc">
+                  Безопасно открывает подозрительные страницы в скрытой песочнице (Playwright), чтобы поймать
+                  замаскированный фишинг, фальшивые формы входа и криптодрейнеры после запуска JavaScript.
+                </p>
+                <div class="accelerator-card-meta" id="accelPlaywrightMeta">~180–250 МБ • отдельная копия Chromium</div>
+                <div class="accelerator-card-actions">
+                  <button type="button" id="installPlaywrightBtn" class="btn btn-secondary btn-sm" hidden>
+                    ⬇️ Установить Chromium
+                  </button>
+                </div>
               </div>
             </div>
+
+            <div id="accelAutoBar" class="accelerator-auto-bar" hidden>
+              <div class="accelerator-auto-actions">
+                <button type="button" id="installAllAccelBtn" class="btn btn-primary btn-sm">
+                  ⬇️ Установить aiodns и Chromium автоматически
+                </button>
+                <span class="setting-desc">Без терминала и прав администратора — включится сразу после установки.</span>
+              </div>
+              <div class="accelerator-location-box">
+                <div class="accelerator-location-title">📁 Куда установятся файлы</div>
+                <p class="setting-desc">
+                  Всё скачивается изолированно в служебную папку приложения — ваш основной браузер Chrome и системный Python не затрагиваются:
+                </p>
+                <code id="accelInstallPathCode" class="accelerator-path-code">~/Library/Application Support/URLChecker/data/accelerators</code>
+              </div>
+            </div>
+
+            <div id="accelAllReadyBanner" class="accelerator-ready-banner" hidden>
+              ✅ Оба ускорителя установлены и активны. <span id="accelReadyDetails" class="muted"></span>
+            </div>
+
+            <div id="accelProgressPanel" class="feed-progress-banner accelerator-progress-panel" role="status" aria-live="polite" hidden>
+              <div class="feed-progress-row">
+                <span id="accelProgressLabel" class="feed-progress-label">Подготовка установки...</span>
+                <div class="accelerator-progress-right">
+                  <span id="accelProgressPct" class="feed-progress-bytes">0%</span>
+                  <button type="button" id="cancelAccelInstallBtn" class="btn btn-danger btn-sm" hidden>
+                    Отменить
+                  </button>
+                </div>
+              </div>
+              <div class="feed-progress-track">
+                <div id="accelProgressFill" class="feed-progress-fill"></div>
+              </div>
+              <div id="accelErrorText" class="feed-stat-err" hidden></div>
+              <details id="accelLogDetails" class="checks-skipped-details" hidden>
+                <summary class="checks-skipped-summary">Подробный журнал установки</summary>
+                <pre id="accelLogPre" class="accelerator-log-pre"></pre>
+              </details>
+            </div>
+
+            <details id="accelManualDetails" class="checks-skipped-details accelerator-manual-details">
+              <summary class="checks-skipped-summary">
+                🛠️ Для продвинутых пользователей: ручная установка и пути
+              </summary>
+              <div class="accelerator-manual-body">
+                <p class="setting-desc">
+                  Если вы предпочитаете контролировать зависимости самостоятельно (в своём <code>venv</code>, <code>pyenv</code> или системном окружении),
+                  установите компоненты в тот интерпретатор Python, которым запускается Native Host:
+                </p>
+                <div class="accelerator-kv-row">
+                  <span class="accelerator-kv-label">Интерпретатор Python:</span>
+                  <code id="accelPythonPath" class="accelerator-inline-code">python3</code>
+                </div>
+                <div class="accelerator-kv-row">
+                  <span class="accelerator-kv-label">Папка автоустановки:</span>
+                  <code id="accelManagedPath" class="accelerator-inline-code">~/Library/Application Support/URLChecker/data/accelerators</code>
+                </div>
+                <div class="accelerator-kv-row">
+                  <span class="accelerator-kv-label">Стандартный кэш Playwright:</span>
+                  <code id="accelDefaultCachePath" class="accelerator-inline-code">~/Library/Caches/ms-playwright</code>
+                </div>
+
+                <div class="accelerator-cmd-block">
+                  <div class="accelerator-cmd-head">
+                    <span>Установить оба компонента вручную</span>
+                    <button type="button" class="btn btn-secondary btn-sm accel-copy-btn" data-copy-target="accelCmdAll">
+                      Копировать
+                    </button>
+                  </div>
+                  <div id="accelCmdAll" class="code-hint">python3 -m pip install aiodns playwright &amp;&amp; python3 -m playwright install chromium</div>
+                </div>
+
+                <div class="accelerator-cmd-grid">
+                  <div class="accelerator-cmd-block">
+                    <div class="accelerator-cmd-head">
+                      <span>Только aiodns</span>
+                      <button type="button" class="btn btn-secondary btn-sm accel-copy-btn" data-copy-target="accelCmdAiodns">
+                        Копировать
+                      </button>
+                    </div>
+                    <div id="accelCmdAiodns" class="code-hint">python3 -m pip install aiodns</div>
+                  </div>
+                  <div class="accelerator-cmd-block">
+                    <div class="accelerator-cmd-head">
+                      <span>Только Playwright + Chromium</span>
+                      <button type="button" class="btn btn-secondary btn-sm accel-copy-btn" data-copy-target="accelCmdPlaywright">
+                        Копировать
+                      </button>
+                    </div>
+                    <div id="accelCmdPlaywright" class="code-hint">python3 -m pip install playwright &amp;&amp; python3 -m playwright install chromium</div>
+                  </div>
+                </div>
+
+                <p class="setting-desc">
+                  После ручной установки в терминале нажмите <strong>«🔄 Проверить»</strong> выше — URL Checker автоматически
+                  подхватит и системные пакеты, и стандартный кэш Playwright без перезапуска Chrome.
+                </p>
+              </div>
+            </details>
           </div>
         </div>
 
