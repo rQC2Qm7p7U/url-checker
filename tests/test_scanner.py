@@ -2739,6 +2739,16 @@ class TestUrlCheckerEngine(unittest.TestCase):
                 self.assertTrue(inst_resp["data"]["started"])
                 mock_start.assert_called_once_with(target="aiodns")
 
+                # Пока установка активна, опрос статуса НЕ должен вызывать reload_aiodns() (защита от mid-install Gatekeeper)
+                with patch.object(acc_mod.accelerator_installer, "is_in_progress", return_value=True), patch(
+                    "backend.fetcher.reload_aiodns"
+                ) as mock_reload:
+                    poll_resp = asyncio.run(
+                        handle_native_request({"id": "acc-5", "action": "get_accelerators_status"})
+                    )
+                self.assertTrue(poll_resp["ok"])
+                mock_reload.assert_not_called()
+
 
 if __name__ == "__main__":
     unittest.main()

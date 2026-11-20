@@ -73,7 +73,8 @@ async def handle_native_request(msg: dict[str, Any]) -> dict[str, Any]:
     try:
         if action == "health":
             intel_feeds.maybe_schedule_background_refresh()
-            reload_aiodns()
+            if not accelerator_installer.is_in_progress():
+                reload_aiodns()
             return {
                 "id": req_id,
                 "ok": True,
@@ -92,7 +93,8 @@ async def handle_native_request(msg: dict[str, Any]) -> dict[str, Any]:
             }
 
         if action == "get_accelerators_status":
-            reload_aiodns()
+            if not accelerator_installer.is_in_progress():
+                reload_aiodns()
             return {
                 "id": req_id,
                 "ok": True,

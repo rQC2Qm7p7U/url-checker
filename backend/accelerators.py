@@ -19,6 +19,27 @@ from backend import storage as _storage
 ALLOWED_INSTALL_TARGETS = {"all", "aiodns", "playwright"}
 _ANSI_ESCAPE_RE = re.compile(r"\x1b\[[0-9;]*[A-Za-z]")
 _PERCENT_RE = re.compile(r"\b(\d{1,3})%")
+_QUARANTINE_CLEARED_DIRS: set[str] = set()
+
+
+def _clear_macos_quarantine(target_dir: Path) -> None:
+    """
+    На macOS процессы, запущенные из Chrome (Native Messaging Host), автоматически помечают
+    скачанные файлы атрибутом com.apple.quarantine, из-за чего Gatekeeper блокирует .so/.dylib
+    и бинарники Chromium/Node. Снимаем карантин с изолированного каталога ускорителей приложения.
+    """
+    if sys.platform != "darwin" or not target_dir.exists():
+        return
+    try:
+        subprocess.run(
+            ["xattr", "-dr", "com.apple.quarantine", str(target_dir)],
+            capture_output=True,
+            text=True,
+            check=False,
+            timeout=15,
+        )
+    except Exception:
+        pass
 
 
 @dataclass(frozen=True)
@@ -60,6 +81,14 @@ def activate_managed_accelerators() -> None:
     paths = get_accelerators_paths()
     sp = paths.site_packages_dir
     if sp.is_dir():
+        root_key = str(paths.root_dir)
+        if (
+            sys.platform == "darwin"
+            and root_key not in _QUARANTINE_CLEARED_DIRS
+            and not accelerator_installer.is_in_progress()
+        ):
+            _clear_macos_quarantine(paths.root_dir)
+            _QUARANTINE_CLEARED_DIRS.add(root_key)
         sp_str = str(sp)
         if sp_str not in sys.path:
             sys.path.insert(0, sp_str)
@@ -211,6 +240,10 @@ class AcceleratorInstaller:
                 return
             self._log_tail.append(clean)
 
+    def is_in_progress(self) -> bool:
+        with self._lock:
+            return self._in_progress
+
     def install_status(self) -> dict[str, Any]:
         with self._lock:
             return {
@@ -328,6 +361,9 @@ class AcceleratorInstaller:
                         self._set_state(percent=mapped, stage_label=label)
                     except ValueError:
                         pass
+                elif "installing collected packages" in line.lower():
+                    mid = percent_start + int((percent_end - percent_start) * 0.65)
+                    self._set_state(percent=mid)
             rc = proc.wait()
             return rc
         finally:
@@ -409,6 +445,7 @@ class AcceleratorInstaller:
                     raise RuntimeError(
                         "Не удалось установить пакет aiodns (см. подробный журнал установки)."
                     )
+                _clear_macos_quarantine(paths.site_packages_dir)
 
             # 2. Установка Python-пакета playwright
             if want_pw_pkg:
@@ -440,6 +477,7 @@ class AcceleratorInstaller:
                     raise RuntimeError(
                         "Не удалось установить пакет playwright (см. подробный журнал установки)."
                     )
+                _clear_macos_quarantine(paths.site_packages_dir)
 
             # 3. Загрузка изолированного браузера Chromium
             if want_chromium:
@@ -462,6 +500,7 @@ class AcceleratorInstaller:
                     raise RuntimeError(
                         "Не удалось загрузить браузер Chromium для Playwright (см. подробный журнал установки)."
                     )
+                _clear_macos_quarantine(paths.browsers_dir)
 
             # 4. Мгновенная активация без перезапуска процесса
             self._set_state(
@@ -469,6 +508,8 @@ class AcceleratorInstaller:
                 stage_label="Активация установленных ускорителей...",
                 percent=96,
             )
+            _clear_macos_quarantine(paths.root_dir)
+            _QUARANTINE_CLEARED_DIRS.add(str(paths.root_dir))
             activate_managed_accelerators()
             reload_aiodns()
 

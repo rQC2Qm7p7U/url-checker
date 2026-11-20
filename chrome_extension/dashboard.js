@@ -127,6 +127,7 @@
   let lastApiKeysStatus = {};
   let feedPollTimer = null;
   let accelPollTimer = null;
+  let accelPollFailures = 0;
   let wasAccelInstalling = false;
   let toastTimer = null;
 
@@ -395,12 +396,13 @@
     }
   }
 
-  function scheduleAccelPolling() {
+  function scheduleAccelPolling(delayMs = 1200) {
     if (accelPollTimer) return;
     accelPollTimer = setTimeout(async () => {
       accelPollTimer = null;
       try {
         const acc = await callNative("get_accelerators_status");
+        accelPollFailures = 0;
         if (lastHealthInfo?.capabilities) {
           lastHealthInfo.capabilities.accelerators = acc;
           lastHealthInfo.capabilities.aiodns = Boolean(acc?.aiodns?.installed);
@@ -411,9 +413,23 @@
           await refreshHealth();
         }
       } catch (_err) {
+        accelPollFailures += 1;
+        if (accelPollFailures < 5) {
+          scheduleAccelPolling(2000);
+          return;
+        }
         stopAccelPolling();
+        wasAccelInstalling = false;
+        if (accelErrorText) {
+          accelErrorText.textContent =
+            "Связь с установщиком временно прервалась (установка может продолжаться в фоне). Нажмите «🔄 Проверить» выше.";
+          accelErrorText.hidden = false;
+        }
+        if (installAllAccelBtn) installAllAccelBtn.disabled = false;
+        if (installAiodnsBtn) installAiodnsBtn.disabled = false;
+        if (installPlaywrightBtn) installPlaywrightBtn.disabled = false;
       }
-    }, 1200);
+    }, delayMs);
   }
 
   function renderAcceleratorsUI(accData, capsFallback = {}) {
@@ -1362,6 +1378,7 @@
   installPlaywrightBtn?.addEventListener("click", () => startAcceleratorInstall("playwright"));
   cancelAccelInstallBtn?.addEventListener("click", cancelAcceleratorInstall);
   accelRecheckBtn?.addEventListener("click", async () => {
+    accelPollFailures = 0;
     await refreshHealth();
     showSettingsToast("✓ Состояние ускорителей обновлено");
   });
