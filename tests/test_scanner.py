@@ -2623,6 +2623,122 @@ class TestUrlCheckerEngine(unittest.TestCase):
         self.assertEqual(bad_map["google_safe_browsing"].status, "skipped")
         self.assertIn("API-ключ", bad_map["google_safe_browsing"].detail)
 
+    # =========================================================================
+    # 27. Тесты управляемого установщика ускорителей (aiodns + Playwright Chromium) и Native RPC
+    # =========================================================================
+    def test_accelerators_paths_detection_installer_and_native_rpc(self) -> None:
+        import tempfile
+        from pathlib import Path
+        from backend import accelerators as acc_mod
+        from backend import storage as storage_mod
+        from backend.native_host import handle_native_request
+
+        with tempfile.TemporaryDirectory() as tmp:
+            tmp_data_dir = Path(tmp) / "data"
+            tmp_data_dir.mkdir(parents=True, exist_ok=True)
+            fake_default_cache = Path(tmp) / "empty-default-cache"
+
+            with patch.object(storage_mod, "DATA_DIR", tmp_data_dir), patch.object(
+                acc_mod, "_get_default_playwright_cache", return_value=fake_default_cache
+            ), patch.dict(os.environ, {"PLAYWRIGHT_BROWSERS_PATH": ""}, clear=False):
+                paths = acc_mod.get_accelerators_paths()
+                self.assertEqual(paths.root_dir, tmp_data_dir / "accelerators")
+                self.assertEqual(paths.site_packages_dir, tmp_data_dir / "accelerators" / "site-packages")
+                self.assertEqual(paths.browsers_dir, tmp_data_dir / "accelerators" / "browsers")
+
+                # Пока Chromium не установлен -> False и None
+                ok_chr, src_chr, loc_chr = acc_mod.has_chromium_binary()
+                self.assertFalse(ok_chr)
+                self.assertIsNone(src_chr)
+                self.assertIsNone(loc_chr)
+                self.assertIsNone(acc_mod.resolve_playwright_browsers_path())
+
+                # Создаём управляемый каталог chromium-1148 с файлом -> обнаруживается как managed
+                chr_dir = paths.browsers_dir / "chromium-1148"
+                chr_dir.mkdir(parents=True, exist_ok=True)
+                (chr_dir / "chrome").write_text("bin", encoding="utf-8")
+
+                ok_chr2, src_chr2, loc_chr2 = acc_mod.has_chromium_binary()
+                self.assertTrue(ok_chr2)
+                self.assertEqual(src_chr2, "managed")
+                self.assertEqual(loc_chr2, str(paths.browsers_dir))
+                self.assertEqual(acc_mod.resolve_playwright_browsers_path(), paths.browsers_dir)
+
+                # Проверка структуры статуса и ручных команд
+                st = acc_mod.get_accelerators_status()
+                self.assertIn("aiodns", st)
+                self.assertIn("playwright", st)
+                self.assertTrue(st["playwright"]["chromium_installed"])
+                self.assertEqual(st["paths"]["accelerators_dir"], str(paths.root_dir))
+                self.assertIn("pip install aiodns playwright", st["manual_commands"]["all"])
+                self.assertIn("playwright install chromium", st["manual_commands"]["playwright"])
+
+                # Проверка валидации недопустимой цели установки
+                inst = acc_mod.AcceleratorInstaller()
+                with self.assertRaises(ValueError):
+                    inst.start_install("rm -rf /")
+
+                # Проверка парсинга прогресса и ANSI-очистки в _run_subprocess
+                class _FakeProc:
+                    def __init__(self) -> None:
+                        self.stdout = iter([
+                            "\x1b[32mDownloading Chromium...\x1b[0m\n",
+                            "|█████     | 50% of 180.0 MiB\n",
+                            "|██████████| 100% of 180.0 MiB\n",
+                        ])
+
+                    def poll(self):
+                        return 0
+
+                    def wait(self, timeout=None):
+                        return 0
+
+                with patch.object(acc_mod.subprocess, "Popen", return_value=_FakeProc()):
+                    rc = inst._run_subprocess(
+                        ["python3", "-m", "playwright", "install", "chromium"],
+                        os.environ.copy(),
+                        percent_start=50,
+                        percent_end=90,
+                        progress_prefix="Загрузка Chromium",
+                    )
+                self.assertEqual(rc, 0)
+                st_after = inst.install_status()
+                self.assertEqual(st_after["percent"], 90)
+                self.assertEqual(st_after["stage_label"], "Загрузка Chromium (100%)")
+                self.assertTrue(any("Downloading Chromium..." in line for line in st_after["log_tail"]))
+                self.assertFalse(any("\x1b[" in line for line in st_after["log_tail"]))
+
+                # Проверка Native Messaging RPC: health + get_accelerators_status + cancel_accelerators_install
+                h_resp = asyncio.run(handle_native_request({"id": "acc-1", "action": "health"}))
+                self.assertTrue(h_resp["ok"])
+                self.assertIn("accelerators", h_resp["data"]["capabilities"])
+
+                st_resp = asyncio.run(handle_native_request({"id": "acc-2", "action": "get_accelerators_status"}))
+                self.assertTrue(st_resp["ok"])
+                self.assertIn("paths", st_resp["data"])
+                self.assertIn("manual_commands", st_resp["data"])
+
+                cancel_resp = asyncio.run(
+                    handle_native_request({"id": "acc-3", "action": "cancel_accelerators_install"})
+                )
+                self.assertTrue(cancel_resp["ok"])
+                self.assertFalse(cancel_resp["data"]["cancelled"])
+
+                # Проверка install_accelerators через RPC с замоканным start_install
+                with patch.object(
+                    acc_mod.accelerator_installer,
+                    "start_install",
+                    return_value=(True, st),
+                ) as mock_start:
+                    inst_resp = asyncio.run(
+                        handle_native_request(
+                            {"id": "acc-4", "action": "install_accelerators", "payload": {"target": "aiodns"}}
+                        )
+                    )
+                self.assertTrue(inst_resp["ok"])
+                self.assertTrue(inst_resp["data"]["started"])
+                mock_start.assert_called_once_with(target="aiodns")
+
 
 if __name__ == "__main__":
     unittest.main()

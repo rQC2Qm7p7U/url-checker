@@ -230,19 +230,24 @@ class AcceleratorInstaller:
         if clean_target not in ALLOWED_INSTALL_TARGETS:
             raise ValueError(f"Недопустимая цель установки: '{target}'. Допустимо: all, aiodns, playwright.")
 
+        already_running = False
         with self._lock:
             if self._in_progress:
-                return False, get_accelerators_status()
-            self._in_progress = True
-            self._target = clean_target
-            self._stage = "preparing"
-            self._stage_label = "Подготовка каталога установки..."
-            self._percent = 5
-            self._started_at = time.time()
-            self._finished_at = 0.0
-            self._error = None
-            self._log_tail.clear()
-            self._cancel_event.clear()
+                already_running = True
+            else:
+                self._in_progress = True
+                self._target = clean_target
+                self._stage = "preparing"
+                self._stage_label = "Подготовка каталога установки..."
+                self._percent = 5
+                self._started_at = time.time()
+                self._finished_at = 0.0
+                self._error = None
+                self._log_tail.clear()
+                self._cancel_event.clear()
+
+        if already_running:
+            return False, get_accelerators_status()
 
         thread = threading.Thread(
             target=self._run_install_worker,
@@ -254,13 +259,18 @@ class AcceleratorInstaller:
         return True, get_accelerators_status()
 
     def cancel_install(self) -> tuple[bool, dict[str, Any]]:
+        proc: Optional[subprocess.Popen[str]] = None
+        was_running = False
         with self._lock:
-            if not self._in_progress:
-                return False, get_accelerators_status()
-            self._cancel_event.set()
-            proc = self._active_proc
-            self._stage = "cancelling"
-            self._stage_label = "Отмена установки..."
+            if self._in_progress:
+                was_running = True
+                self._cancel_event.set()
+                proc = self._active_proc
+                self._stage = "cancelling"
+                self._stage_label = "Отмена установки..."
+
+        if not was_running:
+            return False, get_accelerators_status()
 
         if proc is not None and proc.poll() is None:
             try:
