@@ -584,7 +584,7 @@ async def _run_isolated_context_inspection(
 
         def _on_request(req) -> None:
             url_str = req.url or ""
-            if _TELEGRAM_BOT_RE.search(url_str) or _DISCORD_WEBHOOK_RE.search(url_str):
+            if _TELEGRAM_BOT_RE.search(url_str) or _DISCORD_WEBHOOK_RE.search(url_str) or _SLACK_WEBHOOK_RE.search(url_str):
                 if url_str not in res.runtime_exfil_urls:
                     res.runtime_exfil_urls.append(url_str)
 
