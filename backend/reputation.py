@@ -19,7 +19,7 @@ from typing import Optional
 from backend.analyzers.url_analyzer import get_registrable_domain, is_trusted_hostname
 from backend.fetcher import validate_and_resolve_url
 from backend.intel_feeds import intel_feeds
-from backend.models import Finding
+from backend.models import CheckItem, Finding
 from backend.secrets_store import api_secrets
 from backend.storage import DATA_DIR, ensure_private_data_dir
 from backend.version import APP_VERSION
@@ -361,6 +361,7 @@ _SAFE_URL_OPENER = urllib.request.build_opener(_SafeSSRFRedirectHandler())
 class ReputationResult:
     findings: list[Finding] = field(default_factory=list)
     domain_age_days: Optional[int] = None
+    checks: list[CheckItem] = field(default_factory=list)
 
 
 def is_safe_for_external_reputation_lookup(hostname: str) -> bool:
@@ -768,6 +769,7 @@ def _sync_check_google_safe_browsing(
             matches = data.get("matches", [])
             if matches:
                 return str(matches[0].get("threatType", "SOCIAL_ENGINEERING"))
+            return ""
     except Exception:
         pass
     return None
@@ -832,37 +834,100 @@ async def check_domain_reputation(
     intel_feeds.maybe_schedule_background_refresh()
 
     # Уровень 0 (0 мс, 100% локально и приватно): OpenPhish, URLhaus, MetaMask eth-phishing-detect
+    feed_counts = intel_feeds.get_loaded_counts()
     urls_to_check = [u for u in (target_url, final_url) if u]
-    threat_hit = intel_feeds.check_threat_feeds(urls_to_check)
-    if threat_hit:
-        source_name, matched_url = threat_hit
-        if source_name == "openphish":
-            res.findings.append(
-                Finding(
-                    id="REP_OPENPHISH_MATCH",
-                    category="phishing",
-                    severity="critical",
-                    score_impact=90,
-                    title="Подтверждённый фишинг по базе OpenPhish",
-                    description="Ссылка найдена в актуальном фиде активных фишинговых кампаний OpenPhish.",
-                    evidence=f"OpenPhish match: {matched_url[:200]}",
-                )
+    threat_hits = intel_feeds.check_threat_feeds_all(urls_to_check)
+    op_match = threat_hits.get("openphish")
+    uh_match = threat_hits.get("urlhaus")
+
+    if op_match:
+        res.findings.append(
+            Finding(
+                id="REP_OPENPHISH_MATCH",
+                category="phishing",
+                severity="critical",
+                score_impact=90,
+                title="Подтверждённый фишинг по базе OpenPhish",
+                description="Ссылка найдена в актуальном фиде активных фишинговых кампаний OpenPhish.",
+                evidence=f"OpenPhish match: {op_match[:200]}",
             )
-        elif source_name == "urlhaus":
-            res.findings.append(
-                Finding(
-                    id="REP_URLHAUS_MALWARE",
-                    category="exploit_js",
-                    severity="critical",
-                    score_impact=90,
-                    title="Подтверждённый источник малвари по базе URLhaus (abuse.ch)",
-                    description="Ссылка числится в актуальном фиде активного распространения вредоносного ПО URLhaus.",
-                    evidence=f"URLhaus match: {matched_url[:200]}",
-                )
+        )
+        openphish_check = CheckItem(
+            id="openphish",
+            label="OpenPhish",
+            status="fail",
+            group="reputation",
+            detail="Ссылка найдена в базе активного фишинга OpenPhish",
+        )
+    elif feed_counts["openphish"] > 0:
+        openphish_check = CheckItem(
+            id="openphish",
+            label="OpenPhish",
+            status="pass",
+            group="reputation",
+            detail=f"Угроз нет (локальная база: {feed_counts['openphish']} URL)",
+        )
+    else:
+        openphish_check = CheckItem(
+            id="openphish",
+            label="OpenPhish",
+            status="skipped",
+            group="reputation",
+            detail="Локальная база OpenPhish ещё не загружена",
+        )
+
+    if uh_match:
+        res.findings.append(
+            Finding(
+                id="REP_URLHAUS_MALWARE",
+                category="exploit_js",
+                severity="critical",
+                score_impact=90,
+                title="Подтверждённый источник малвари по базе URLhaus (abuse.ch)",
+                description="Ссылка числится в актуальном фиде активного распространения вредоносного ПО URLhaus.",
+                evidence=f"URLhaus match: {uh_match[:200]}",
             )
+        )
+        urlhaus_check = CheckItem(
+            id="urlhaus",
+            label="URLhaus",
+            status="fail",
+            group="reputation",
+            detail="Ссылка найдена в базе вредоносных URL URLhaus (abuse.ch)",
+        )
+    elif feed_counts["urlhaus"] > 0:
+        urlhaus_check = CheckItem(
+            id="urlhaus",
+            label="URLhaus",
+            status="pass",
+            group="reputation",
+            detail=f"Угроз нет (локальная база: {feed_counts['urlhaus']} URL)",
+        )
+    else:
+        has_uh_key = bool(api_secrets.get_key("urlhaus_auth_key"))
+        urlhaus_check = CheckItem(
+            id="urlhaus",
+            label="URLhaus",
+            status="skipped",
+            group="reputation",
+            detail=(
+                "Локальная база URLhaus ещё не загружена"
+                if has_uh_key
+                else "База URLhaus не загружена (нужен бесплатный Auth-Key в настройках)"
+            ),
+        )
 
     hostname = (urllib.parse.urlsplit(final_url).hostname or "").lower()
     if not hostname:
+        res.checks.extend([
+            CheckItem(id="google_safe_browsing", label="Google Safe Browsing", status="skipped", group="reputation", detail="Нет хоста для онлайн-проверки"),
+            CheckItem(id="virustotal", label="VirusTotal", status="skipped", group="reputation", detail="Нет хоста для онлайн-проверки"),
+            CheckItem(id="urlscan", label="URLScan", status="skipped", group="reputation", detail="Нет хоста для онлайн-проверки"),
+            urlhaus_check,
+            openphish_check,
+            CheckItem(id="metamask", label="MetaMask Web3", status="skipped", group="reputation", detail="Нет хоста для проверки"),
+            CheckItem(id="domain_age", label="Возраст домена", status="skipped", group="network", detail="Нет домена для проверки RDAP"),
+        ])
         return res
 
     reg_domain = get_registrable_domain(hostname)
@@ -884,10 +949,51 @@ async def check_domain_reputation(
                 evidence=f"MetaMask blacklist match: {mm_hit}",
             )
         )
+        metamask_check = CheckItem(
+            id="metamask",
+            label="MetaMask Web3",
+            status="fail",
+            group="reputation",
+            detail=f"Домен {mm_hit} в чёрном списке крипто-фишинга MetaMask",
+        )
+    elif feed_counts["metamask"] > 0:
+        metamask_check = CheckItem(
+            id="metamask",
+            label="MetaMask Web3",
+            status="pass",
+            group="reputation",
+            detail=f"Чисто (база MetaMask: {feed_counts['metamask']} доменов)",
+        )
+    else:
+        metamask_check = CheckItem(
+            id="metamask",
+            label="MetaMask Web3",
+            status="skipped",
+            group="reputation",
+            detail="Локальная база MetaMask ещё не загружена",
+        )
 
     if is_trusted_hostname(hostname):
+        res.checks.extend([
+            CheckItem(id="google_safe_browsing", label="Google Safe Browsing", status="skipped", group="reputation", detail="Пропущено для известного официального сайта"),
+            CheckItem(id="virustotal", label="VirusTotal", status="skipped", group="reputation", detail="Пропущено для известного официального сайта"),
+            CheckItem(id="urlscan", label="URLScan", status="skipped", group="reputation", detail="Пропущено для известного официального сайта"),
+            urlhaus_check,
+            openphish_check,
+            metamask_check,
+            CheckItem(id="domain_age", label="Возраст домена", status="skipped", group="network", detail="Пропущено для известного официального сайта"),
+        ])
         return res
     if hostname in {"127.0.0.1", "localhost"} and simulated_domain_age_days is None:
+        res.checks.extend([
+            CheckItem(id="google_safe_browsing", label="Google Safe Browsing", status="skipped", group="reputation", detail="Локальный адрес — внешние API не вызываются"),
+            CheckItem(id="virustotal", label="VirusTotal", status="skipped", group="reputation", detail="Локальный адрес — внешние API не вызываются"),
+            CheckItem(id="urlscan", label="URLScan", status="skipped", group="reputation", detail="Локальный адрес — внешние API не вызываются"),
+            urlhaus_check,
+            openphish_check,
+            metamask_check,
+            CheckItem(id="domain_age", label="Возраст домена", status="skipped", group="network", detail="Локальный адрес — RDAP не запрашивается"),
+        ])
         return res
 
     age_days = simulated_domain_age_days
@@ -897,6 +1003,10 @@ async def check_domain_reputation(
     urlscan_key = api_secrets.get_key("urlscan_api_key")
     gsb_key = api_secrets.get_key("google_safe_browsing_key")
 
+    gsb_check: CheckItem
+    vt_check: CheckItem
+    urlscan_check: CheckItem
+
     # Уровень 2: параллельные пассивные онлайн-проверки строго по домену (общий лимит 3.5с)
     if can_query_external:
         tasks: dict[str, asyncio.Task] = {}
@@ -904,7 +1014,8 @@ async def check_domain_reputation(
             tasks["rdap"] = asyncio.create_task(
                 asyncio.wait_for(asyncio.to_thread(_sync_query_rdap_domain_age, reg_domain), timeout=3.0)
             )
-        if os.environ.get("URL_CHECKER_DISABLE_URLSCAN") != "1":
+        urlscan_disabled = os.environ.get("URL_CHECKER_DISABLE_URLSCAN") == "1"
+        if not urlscan_disabled:
             tasks["urlscan"] = asyncio.create_task(
                 asyncio.wait_for(
                     asyncio.to_thread(_sync_check_urlscan_domain, reg_domain, urlscan_key),
@@ -926,78 +1037,188 @@ async def check_domain_reputation(
                 )
             )
 
+        res_map: dict[str, object] = {}
         if tasks:
             keys = list(tasks.keys())
             results = await asyncio.gather(*tasks.values(), return_exceptions=True)
             res_map = dict(zip(keys, results))
 
-            rdap_val = res_map.get("rdap")
-            if isinstance(rdap_val, int):
-                age_days = rdap_val
+        rdap_val = res_map.get("rdap")
+        if isinstance(rdap_val, int):
+            age_days = rdap_val
 
-            urlscan_val = res_map.get("urlscan")
-            if urlscan_val is True:
-                res.findings.append(
-                    Finding(
-                        id="REP_URLSCAN_MALICIOUS",
-                        category="phishing",
-                        severity="high",
-                        score_impact=65,
-                        title="Домен помечен как вредоносный в пассивной базе URLScan.io",
-                        description=(
-                            f"По результатам недавних проверок URLScan.io домен '{reg_domain}' "
-                            "получил вредоносный вердикт."
-                        ),
-                        evidence=f"URLScan passive domain match: {reg_domain}",
-                    )
+        urlscan_val = res_map.get("urlscan")
+        if urlscan_disabled:
+            urlscan_check = CheckItem(
+                id="urlscan",
+                label="URLScan",
+                status="skipped",
+                group="reputation",
+                detail="Отключено настройкой окружения",
+            )
+        elif urlscan_val is True:
+            res.findings.append(
+                Finding(
+                    id="REP_URLSCAN_MALICIOUS",
+                    category="phishing",
+                    severity="high",
+                    score_impact=65,
+                    title="Домен помечен как вредоносный в пассивной базе URLScan.io",
+                    description=(
+                        f"По результатам недавних проверок URLScan.io домен '{reg_domain}' "
+                        "получил вредоносный вердикт."
+                    ),
+                    evidence=f"URLScan passive domain match: {reg_domain}",
                 )
+            )
+            urlscan_check = CheckItem(
+                id="urlscan",
+                label="URLScan",
+                status="fail",
+                group="reputation",
+                detail=f"Домен {reg_domain} помечен как вредоносный в URLScan.io",
+            )
+        elif urlscan_val is False:
+            urlscan_check = CheckItem(
+                id="urlscan",
+                label="URLScan",
+                status="pass",
+                group="reputation",
+                detail=f"Вредоносных вердиктов для {reg_domain} нет",
+            )
+        else:
+            urlscan_check = CheckItem(
+                id="urlscan",
+                label="URLScan",
+                status="skipped",
+                group="reputation",
+                detail="Лимит квоты или сервис URLScan.io не ответил",
+            )
 
-            vt_val = res_map.get("vt")
-            if isinstance(vt_val, tuple) and len(vt_val) == 2:
-                mal_cnt, susp_cnt = vt_val
-                if mal_cnt >= 3:
-                    res.findings.append(
-                        Finding(
-                            id="REP_VIRUSTOTAL_MALICIOUS",
-                            category="phishing",
-                            severity="critical",
-                            score_impact=85,
-                            title=f"Вредоносный домен по данным VirusTotal ({mal_cnt} движков)",
-                            description=(
-                                f"Пассивная проверка VirusTotal v3 для '{reg_domain}' показала "
-                                f"{mal_cnt} срабатываний (malicious) и {susp_cnt} подозрительных (suspicious)."
-                            ),
-                            evidence=f"VirusTotal domain={reg_domain}: malicious={mal_cnt}, suspicious={susp_cnt}",
-                        )
-                    )
-                elif mal_cnt >= 1 or susp_cnt >= 3:
-                    res.findings.append(
-                        Finding(
-                            id="REP_VIRUSTOTAL_SUSPICIOUS",
-                            category="phishing",
-                            severity="high",
-                            score_impact=45,
-                            title=f"Подозрительный домен по данным VirusTotal (mal={mal_cnt}, susp={susp_cnt})",
-                            description=(
-                                f"Несколько движков VirusTotal отметили домен '{reg_domain}' как подозрительный."
-                            ),
-                            evidence=f"VirusTotal domain={reg_domain}: malicious={mal_cnt}, suspicious={susp_cnt}",
-                        )
-                    )
-
-            gsb_val = res_map.get("gsb")
-            if isinstance(gsb_val, str) and gsb_val:
+        vt_val = res_map.get("vt")
+        if not vt_key:
+            vt_check = CheckItem(
+                id="virustotal",
+                label="VirusTotal",
+                status="skipped",
+                group="reputation",
+                detail="Не задан API-ключ VirusTotal в настройках",
+            )
+        elif isinstance(vt_val, tuple) and len(vt_val) == 2:
+            mal_cnt, susp_cnt = vt_val
+            if mal_cnt >= 3:
                 res.findings.append(
                     Finding(
-                        id="REP_GOOGLE_SAFE_BROWSING",
+                        id="REP_VIRUSTOTAL_MALICIOUS",
                         category="phishing",
                         severity="critical",
-                        score_impact=90,
-                        title=f"Вредоносный URL по базе Google Safe Browsing ({gsb_val})",
-                        description="Ссылка числится в активном реестре угроз Google Safe Browsing.",
-                        evidence=f"Google Safe Browsing match: {gsb_val}",
+                        score_impact=85,
+                        title=f"Вредоносный домен по данным VirusTotal ({mal_cnt} движков)",
+                        description=(
+                            f"Пассивная проверка VirusTotal v3 для '{reg_domain}' показала "
+                            f"{mal_cnt} срабатываний (malicious) и {susp_cnt} подозрительных (suspicious)."
+                        ),
+                        evidence=f"VirusTotal domain={reg_domain}: malicious={mal_cnt}, suspicious={susp_cnt}",
                     )
                 )
+                vt_check = CheckItem(
+                    id="virustotal",
+                    label="VirusTotal",
+                    status="fail",
+                    group="reputation",
+                    detail=f"Обнаружены угрозы: {mal_cnt} вредоносных, {susp_cnt} подозрительных",
+                )
+            elif mal_cnt >= 1 or susp_cnt >= 3:
+                res.findings.append(
+                    Finding(
+                        id="REP_VIRUSTOTAL_SUSPICIOUS",
+                        category="phishing",
+                        severity="high",
+                        score_impact=45,
+                        title=f"Подозрительный домен по данным VirusTotal (mal={mal_cnt}, susp={susp_cnt})",
+                        description=(
+                            f"Несколько движков VirusTotal отметили домен '{reg_domain}' как подозрительный."
+                        ),
+                        evidence=f"VirusTotal domain={reg_domain}: malicious={mal_cnt}, suspicious={susp_cnt}",
+                    )
+                )
+                vt_check = CheckItem(
+                    id="virustotal",
+                    label="VirusTotal",
+                    status="warn",
+                    group="reputation",
+                    detail=f"Подозрительный: mal={mal_cnt}, susp={susp_cnt}",
+                )
+            else:
+                vt_check = CheckItem(
+                    id="virustotal",
+                    label="VirusTotal",
+                    status="pass",
+                    group="reputation",
+                    detail=f"Чисто (0 угроз для {reg_domain})",
+                )
+        else:
+            vt_check = CheckItem(
+                id="virustotal",
+                label="VirusTotal",
+                status="skipped",
+                group="reputation",
+                detail="Лимит квоты или сервис VirusTotal не ответил",
+            )
+
+        gsb_val = res_map.get("gsb")
+        if not gsb_key:
+            gsb_check = CheckItem(
+                id="google_safe_browsing",
+                label="Google Safe Browsing",
+                status="skipped",
+                group="reputation",
+                detail="Не задан API-ключ Google Safe Browsing в настройках",
+            )
+        elif isinstance(gsb_val, str) and gsb_val:
+            res.findings.append(
+                Finding(
+                    id="REP_GOOGLE_SAFE_BROWSING",
+                    category="phishing",
+                    severity="critical",
+                    score_impact=90,
+                    title=f"Вредоносный URL по базе Google Safe Browsing ({gsb_val})",
+                    description="Ссылка числится в активном реестре угроз Google Safe Browsing.",
+                    evidence=f"Google Safe Browsing match: {gsb_val}",
+                )
+            )
+            gsb_check = CheckItem(
+                id="google_safe_browsing",
+                label="Google Safe Browsing",
+                status="fail",
+                group="reputation",
+                detail=f"Угроза в реестре Google: {gsb_val}",
+            )
+        elif gsb_val == "":
+            gsb_check = CheckItem(
+                id="google_safe_browsing",
+                label="Google Safe Browsing",
+                status="pass",
+                group="reputation",
+                detail="Угроз в базе Google Safe Browsing не найдено",
+            )
+        else:
+            gsb_check = CheckItem(
+                id="google_safe_browsing",
+                label="Google Safe Browsing",
+                status="skipped",
+                group="reputation",
+                detail="Сервис Google Safe Browsing не ответил или таймаут",
+            )
+    else:
+        skip_reason = (
+            "Онлайн-проверка репутации отключена в настройках"
+            if not enable_network_reputation
+            else "Внутренний или IP-адрес — внешние API не вызываются"
+        )
+        gsb_check = CheckItem(id="google_safe_browsing", label="Google Safe Browsing", status="skipped", group="reputation", detail=skip_reason)
+        vt_check = CheckItem(id="virustotal", label="VirusTotal", status="skipped", group="reputation", detail=skip_reason)
+        urlscan_check = CheckItem(id="urlscan", label="URLScan", status="skipped", group="reputation", detail=skip_reason)
 
     res.domain_age_days = age_days
     if age_days is not None:
@@ -1016,6 +1237,13 @@ async def check_domain_reputation(
                     evidence=f"Domain: {reg_domain}, Age: {age_days} days",
                 )
             )
+            domain_age_check = CheckItem(
+                id="domain_age",
+                label="Возраст домена",
+                status="fail",
+                group="network",
+                detail=f"Свежий домен ({age_days} дн.) — высокий риск фишинга",
+            )
         elif age_days <= 30:
             res.findings.append(
                 Finding(
@@ -1028,5 +1256,47 @@ async def check_domain_reputation(
                     evidence=f"Domain: {reg_domain}, Age: {age_days} days",
                 )
             )
+            domain_age_check = CheckItem(
+                id="domain_age",
+                label="Возраст домена",
+                status="warn",
+                group="network",
+                detail=f"Молодой домен ({age_days} дн.)",
+            )
+        else:
+            domain_age_check = CheckItem(
+                id="domain_age",
+                label="Возраст домена",
+                status="pass",
+                group="network",
+                detail=f"Зрелый домен ({age_days} дн. по RDAP)",
+            )
+    else:
+        domain_age_detail = (
+            "RDAP не вернул дату регистрации"
+            if can_query_external
+            else (
+                "Онлайн-проверка репутации отключена в настройках"
+                if not enable_network_reputation
+                else "Адрес не подходит для RDAP-запроса"
+            )
+        )
+        domain_age_check = CheckItem(
+            id="domain_age",
+            label="Возраст домена",
+            status="skipped",
+            group="network",
+            detail=domain_age_detail,
+        )
+
+    res.checks.extend([
+        gsb_check,
+        vt_check,
+        urlscan_check,
+        urlhaus_check,
+        openphish_check,
+        metamask_check,
+        domain_age_check,
+    ])
 
     return res

@@ -7,6 +7,8 @@ from typing import Any, Literal, Optional
 SeverityLevel = Literal["low", "medium", "high", "critical"]
 VerdictLevel = Literal["SAFE", "UNVERIFIED", "UNKNOWN", "SUSPICIOUS", "DANGEROUS", "CRITICAL"]
 RecommendedAction = Literal["allow", "runtime_guard", "soft_warn", "hard_block"]
+CheckStatus = Literal["pass", "warn", "fail", "skipped"]
+CheckGroup = Literal["reputation", "network", "content"]
 CategoryType = Literal[
     "url_spoofing",
     "phishing",
@@ -70,6 +72,15 @@ class DomStats:
 
 
 @dataclass
+class CheckItem:
+    id: str
+    label: str
+    status: CheckStatus
+    group: CheckGroup = "content"
+    detail: str = ""
+
+
+@dataclass
 class ScanReport:
     scan_id: str
     target_url: str
@@ -84,6 +95,7 @@ class ScanReport:
     findings: list[Finding] = field(default_factory=list)
     dom_stats: DomStats = field(default_factory=DomStats)
     recommended_action: RecommendedAction = "allow"
+    checks: list[CheckItem] = field(default_factory=list)
 
     def model_dump(self) -> dict[str, Any]:
         return asdict(self)
@@ -108,6 +120,24 @@ class ScanReport:
         )
         stats = DomStats(**data.get("dom_stats", {}))
         findings = [Finding(**f) for f in data.get("findings", [])]
+        raw_checks = data.get("checks") or []
+        checks: list[CheckItem] = []
+        for c in raw_checks:
+            if not isinstance(c, dict) or not c.get("id"):
+                continue
+            raw_status = c.get("status", "skipped")
+            status: CheckStatus = raw_status if raw_status in {"pass", "warn", "fail", "skipped"} else "skipped"
+            raw_group = c.get("group", "content")
+            group: CheckGroup = raw_group if raw_group in {"reputation", "network", "content"} else "content"
+            checks.append(
+                CheckItem(
+                    id=str(c["id"]),
+                    label=str(c.get("label", c["id"])),
+                    status=status,
+                    group=group,
+                    detail=str(c.get("detail", "")),
+                )
+            )
         raw_action = data.get("recommended_action")
         if raw_action not in {"allow", "runtime_guard", "soft_warn", "hard_block"}:
             v = data.get("verdict", "SAFE")
@@ -133,6 +163,7 @@ class ScanReport:
             findings=findings,
             dom_stats=stats,
             recommended_action=raw_action,
+            checks=checks,
         )
 
 

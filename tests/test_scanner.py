@@ -2488,6 +2488,140 @@ class TestUrlCheckerEngine(unittest.TestCase):
         }
         restored = ScanReport.from_dict(legacy_dict)
         self.assertEqual(restored.recommended_action, "runtime_guard")
+        self.assertEqual(restored.checks, [])
+
+    def test_scan_report_checks_pass_fail_skipped_and_serialization(self) -> None:
+        from backend.intel_feeds import intel_feeds
+        from backend.reputation import api_secrets
+
+        def fake_clean_hop(url: str, max_bytes: int, timeout: float = 5.0):
+            return (
+                200,
+                {"content-type": "text/html; charset=utf-8"},
+                b"<html><head><title>Safe</title></head><body><h1>Hello</h1></body></html>",
+                "93.184.216.34",
+                True,
+                None,
+            )
+
+        with patch.object(
+            intel_feeds,
+            "get_loaded_counts",
+            return_value={"tranco": 1000, "openphish": 250, "urlhaus": 500, "metamask": 1200},
+        ), patch.object(
+            intel_feeds,
+            "check_threat_feeds_all",
+            return_value={"openphish": None, "urlhaus": None},
+        ), patch.object(
+            intel_feeds,
+            "check_web3_phishing_domain",
+            return_value=None,
+        ), patch.object(
+            api_secrets,
+            "get_key",
+            side_effect=lambda name: {
+                "virustotal_api_key": "vt-key",
+                "google_safe_browsing_key": "gsb-key",
+                "urlscan_api_key": "us-key",
+            }.get(name, ""),
+        ), patch(
+            "backend.reputation._sync_query_rdap_domain_age", return_value=2400
+        ), patch(
+            "backend.reputation._sync_check_virustotal_domain", return_value=(0, 0)
+        ), patch(
+            "backend.reputation._sync_check_urlscan_domain", return_value=False
+        ), patch(
+            "backend.reputation._sync_check_google_safe_browsing", return_value=""
+        ), patch(
+            "backend.fetcher.HAS_AIODNS", False
+        ), patch(
+            "backend.fetcher.socket.getaddrinfo",
+            return_value=[(2, 1, 6, "", ("93.184.216.34", 443))],
+        ):
+            clean_report = asyncio.run(
+                execute_scan(
+                    ScanRequest(
+                        url="https://clean-checks-test.example/",
+                        enable_reputation=True,
+                        force_rescan=True,
+                    ),
+                    hop_fetcher=fake_clean_hop,
+                )
+            )
+
+        clean_map = {c.id: c for c in clean_report.checks}
+        for cid in (
+            "google_safe_browsing",
+            "virustotal",
+            "urlscan",
+            "urlhaus",
+            "openphish",
+            "metamask",
+            "ssl_tls",
+            "domain_age",
+            "ssrf_redirects",
+            "url_heuristics",
+            "dom_phishing",
+            "js_exploit",
+            "web3_drainer",
+        ):
+            self.assertIn(cid, clean_map)
+            self.assertEqual(clean_map[cid].status, "pass", f"Expected {cid} to pass, got {clean_map[cid]}")
+        self.assertEqual(clean_map["headless_sandbox"].status, "skipped")
+
+        # Round-trip serialization via model_dump / from_dict
+        reloaded = ScanReport.from_dict(clean_report.model_dump())
+        self.assertEqual(len(reloaded.checks), len(clean_report.checks))
+        self.assertEqual(reloaded.checks[0].id, clean_report.checks[0].id)
+
+        # Failing reputation checks + missing API keys -> fail / skipped accurately reported
+        with patch.object(
+            intel_feeds,
+            "get_loaded_counts",
+            return_value={"tranco": 1000, "openphish": 250, "urlhaus": 500, "metamask": 1200},
+        ), patch.object(
+            intel_feeds,
+            "check_threat_feeds_all",
+            return_value={"openphish": None, "urlhaus": "https://evil-checks.example/drop.exe"},
+        ), patch.object(
+            intel_feeds,
+            "check_web3_phishing_domain",
+            return_value=None,
+        ), patch.object(
+            api_secrets,
+            "get_key",
+            side_effect=lambda name: {"virustotal_api_key": "vt-key"}.get(name, ""),
+        ), patch(
+            "backend.reputation._sync_query_rdap_domain_age", return_value=5
+        ), patch(
+            "backend.reputation._sync_check_virustotal_domain", return_value=(6, 2)
+        ), patch(
+            "backend.reputation._sync_check_urlscan_domain", return_value=True
+        ), patch(
+            "backend.fetcher.HAS_AIODNS", False
+        ), patch(
+            "backend.fetcher.socket.getaddrinfo",
+            return_value=[(2, 1, 6, "", ("93.184.216.34", 443))],
+        ):
+            bad_report = asyncio.run(
+                execute_scan(
+                    ScanRequest(
+                        url="https://evil-checks.example/drop.exe",
+                        enable_reputation=True,
+                        force_rescan=True,
+                    ),
+                    hop_fetcher=fake_clean_hop,
+                )
+            )
+
+        bad_map = {c.id: c for c in bad_report.checks}
+        self.assertEqual(bad_map["virustotal"].status, "fail")
+        self.assertEqual(bad_map["urlscan"].status, "fail")
+        self.assertEqual(bad_map["urlhaus"].status, "fail")
+        self.assertEqual(bad_map["domain_age"].status, "fail")
+        self.assertEqual(bad_map["openphish"].status, "pass")
+        self.assertEqual(bad_map["google_safe_browsing"].status, "skipped")
+        self.assertIn("API-ключ", bad_map["google_safe_browsing"].detail)
 
 
 if __name__ == "__main__":

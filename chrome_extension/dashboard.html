@@ -125,6 +125,25 @@
 
         <div id="fetchErrorBanner" class="fetch-error-banner" hidden></div>
 
+        <section id="checksSection" class="checks-section" aria-label="Проведённые проверки" hidden>
+          <div class="checks-header">
+            <h3 class="section-heading checks-heading">Проведённые проверки</h3>
+            <div id="checksSummaryBadges" class="checks-summary-badges"></div>
+          </div>
+          <div id="checksActiveGrid" class="checks-chip-list" role="list"></div>
+          <details id="checksSkippedDetails" class="checks-skipped-details" hidden>
+            <summary id="checksSkippedSummary" class="checks-skipped-summary"></summary>
+            <div class="checks-skipped-body">
+              <div id="checksSkippedList" class="checks-skipped-list" role="list"></div>
+              <div id="checksConfigHint" class="checks-config-hint" hidden>
+                <button type="button" id="checksOpenApiKeysBtn" class="btn-link">
+                  🔑 Настроить API-ключи в настройках →
+                </button>
+              </div>
+            </div>
+          </details>
+        </section>
+
         <div id="findingsBlock">
           <h3 class="section-heading" id="findingsHeading">На что обратить внимание</h3>
           <div id="findingsList" class="findings-list"></div>

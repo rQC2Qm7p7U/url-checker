@@ -26,6 +26,12 @@
   const metricIframes = document.getElementById("metricIframes");
   const metricScripts = document.getElementById("metricScripts");
   const fetchErrorBanner = document.getElementById("fetchErrorBanner");
+  const checksSection = document.getElementById("checksSection");
+  const checksSummaryBadges = document.getElementById("checksSummaryBadges");
+  const checksActiveGrid = document.getElementById("checksActiveGrid");
+  const checksSkippedDetails = document.getElementById("checksSkippedDetails");
+  const checksSkippedSummary = document.getElementById("checksSkippedSummary");
+  const checksSkippedList = document.getElementById("checksSkippedList");
 
   const findingsCount = document.getElementById("findingsCount");
   const findingsList = document.getElementById("findingsList");
@@ -148,6 +154,83 @@
     return fetch(path, { ...options, credentials: "same-origin", headers });
   }
 
+  function renderChecksSection(report) {
+    if (!checksSection) return;
+    const rawChecks = Array.isArray(report.checks) ? report.checks : [];
+    if (!rawChecks.length) {
+      checksSection.hidden = true;
+      return;
+    }
+
+    checksSection.hidden = false;
+    checksSummaryBadges.replaceChildren();
+    checksActiveGrid.replaceChildren();
+    checksSkippedList.replaceChildren();
+    checksSkippedDetails.open = false;
+
+    const failed = rawChecks.filter((c) => c.status === "fail");
+    const warned = rawChecks.filter((c) => c.status === "warn");
+    const passed = rawChecks.filter((c) => c.status === "pass");
+    const skipped = rawChecks.filter((c) => c.status === "skipped");
+
+    const addCounter = (status, text) => {
+      const badge = document.createElement("span");
+      badge.className = "checks-counter";
+      badge.dataset.status = status;
+      badge.textContent = text;
+      checksSummaryBadges.appendChild(badge);
+    };
+    if (failed.length > 0) addCounter("fail", `✕ ${failed.length} не пройдено`);
+    if (warned.length > 0) addCounter("warn", `! ${warned.length} внимание`);
+    if (passed.length > 0) addCounter("pass", `✓ ${passed.length} пройдено`);
+
+    const iconByStatus = { pass: "✓", warn: "!", fail: "✕" };
+    const statusLabelRu = { pass: "пройдено", warn: "внимание", fail: "не пройдено" };
+
+    for (const item of [...failed, ...warned, ...passed]) {
+      const chip = document.createElement("span");
+      chip.className = "check-chip";
+      chip.dataset.status = item.status;
+      chip.setAttribute("role", "listitem");
+      chip.title = item.detail ? `${item.label} — ${item.detail}` : item.label;
+      chip.setAttribute("aria-label", `${item.label}: ${statusLabelRu[item.status] || item.status}${item.detail ? ` — ${item.detail}` : ""}`);
+
+      const icon = document.createElement("span");
+      icon.className = "check-chip-icon";
+      icon.setAttribute("aria-hidden", "true");
+      icon.textContent = iconByStatus[item.status] || "•";
+
+      const label = document.createElement("span");
+      label.textContent = item.label;
+
+      chip.append(icon, label);
+      checksActiveGrid.appendChild(chip);
+    }
+
+    if (skipped.length > 0) {
+      checksSkippedDetails.hidden = false;
+      checksSkippedSummary.textContent = `Не выполнялись (${skipped.length}): ${skipped.map((c) => c.label).join(", ")}`;
+      for (const item of skipped) {
+        const row = document.createElement("div");
+        row.className = "check-skipped-row";
+        row.setAttribute("role", "listitem");
+
+        const nameEl = document.createElement("span");
+        nameEl.className = "check-skipped-name";
+        nameEl.textContent = `— ${item.label}`;
+
+        const reasonEl = document.createElement("span");
+        reasonEl.className = "check-skipped-reason";
+        reasonEl.textContent = item.detail || "Не выполнялась";
+
+        row.append(nameEl, reasonEl);
+        checksSkippedList.appendChild(row);
+      }
+    } else {
+      checksSkippedDetails.hidden = true;
+    }
+  }
+
   function renderReport(report) {
     loadingState.hidden = true;
     reportContainer.hidden = false;
@@ -188,6 +271,8 @@
     } else {
       fetchErrorBanner.hidden = true;
     }
+
+    renderChecksSection(report);
 
     findingsCount.textContent = String(report.findings.length);
     findingsList.replaceChildren();

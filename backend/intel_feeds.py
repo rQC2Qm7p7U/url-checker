@@ -440,22 +440,44 @@ class IntelFeedsManager:
         with self._lock:
             return reg in self._tranco_domains
 
-    def check_threat_feeds(self, urls: list[str]) -> Optional[tuple[str, str]]:
-        """O(1) локальная проверка URL по автообновляемым базам OpenPhish и URLhaus."""
+    def get_loaded_counts(self) -> dict[str, int]:
+        """Возвращает количество записей в каждой загруженной локальной базе угроз."""
+        with self._lock:
+            return {
+                "tranco": len(self._tranco_domains),
+                "openphish": len(self._openphish_urls),
+                "urlhaus": len(self._urlhaus_urls),
+                "metamask": len(self._metamask_domains),
+            }
+
+    def check_threat_feeds_all(self, urls: list[str]) -> dict[str, Optional[str]]:
+        """O(1) независимая локальная проверка URL по OpenPhish и URLhaus."""
         with self._lock:
             op = self._openphish_urls
             uh = self._urlhaus_urls
+        hits: dict[str, Optional[str]] = {"openphish": None, "urlhaus": None}
         if not op and not uh:
-            return None
+            return hits
 
         for raw_u in urls:
             if not raw_u or not raw_u.lower().startswith(("http://", "https://")):
                 continue
             canon = canonicalize_url(raw_u)
-            if canon in op:
-                return "openphish", raw_u
-            if canon in uh:
-                return "urlhaus", raw_u
+            if hits["openphish"] is None and canon in op:
+                hits["openphish"] = raw_u
+            if hits["urlhaus"] is None and canon in uh:
+                hits["urlhaus"] = raw_u
+            if hits["openphish"] is not None and hits["urlhaus"] is not None:
+                break
+        return hits
+
+    def check_threat_feeds(self, urls: list[str]) -> Optional[tuple[str, str]]:
+        """O(1) локальная проверка URL по автообновляемым базам OpenPhish и URLhaus."""
+        hits = self.check_threat_feeds_all(urls)
+        if hits["openphish"] is not None:
+            return "openphish", hits["openphish"]
+        if hits["urlhaus"] is not None:
+            return "urlhaus", hits["urlhaus"]
         return None
 
     def _needs_refresh_locked(self, now: float) -> tuple[bool, bool, bool, bool]:

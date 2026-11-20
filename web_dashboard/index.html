@@ -132,6 +132,20 @@
 
         <div id="fetchErrorBanner" class="fetch-error-banner" hidden></div>
 
+        <section id="checksSection" class="checks-section" aria-label="Проведённые проверки" hidden>
+          <div class="checks-header">
+            <h3 class="section-heading checks-heading">Проведённые проверки</h3>
+            <div id="checksSummaryBadges" class="checks-summary-badges"></div>
+          </div>
+          <div id="checksActiveGrid" class="checks-chip-list" role="list"></div>
+          <details id="checksSkippedDetails" class="checks-skipped-details" hidden>
+            <summary id="checksSkippedSummary" class="checks-skipped-summary"></summary>
+            <div class="checks-skipped-body">
+              <div id="checksSkippedList" class="checks-skipped-list" role="list"></div>
+            </div>
+          </details>
+        </section>
+
         <div class="findings-section">
           <h3 class="section-heading">
             Обнаруженные индикаторы угроз и улики (<span id="findingsCount">0</span>)

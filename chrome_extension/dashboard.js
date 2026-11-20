@@ -35,6 +35,14 @@
   const copyReportBtn = document.getElementById("copyReportBtn");
 
   const fetchErrorBanner = document.getElementById("fetchErrorBanner");
+  const checksSection = document.getElementById("checksSection");
+  const checksSummaryBadges = document.getElementById("checksSummaryBadges");
+  const checksActiveGrid = document.getElementById("checksActiveGrid");
+  const checksSkippedDetails = document.getElementById("checksSkippedDetails");
+  const checksSkippedSummary = document.getElementById("checksSkippedSummary");
+  const checksSkippedList = document.getElementById("checksSkippedList");
+  const checksConfigHint = document.getElementById("checksConfigHint");
+  const checksOpenApiKeysBtn = document.getElementById("checksOpenApiKeysBtn");
   const findingsHeading = document.getElementById("findingsHeading");
   const findingsList = document.getElementById("findingsList");
 
@@ -400,6 +408,133 @@
     trustFacts.appendChild(pill);
   }
 
+  function deriveFallbackChecks(report) {
+    const items = [];
+    const findings = Array.isArray(report.findings) ? report.findings : [];
+    const hasCat = (cat) => findings.filter((f) => f.category === cat);
+    const statusOf = (list) => {
+      if (!list.length) return "pass";
+      return list.some((f) => f.severity === "critical" || f.severity === "high") ? "fail" : "warn";
+    };
+
+    if (report.network?.ssl_valid === true) {
+      items.push({ id: "ssl_tls", label: "SSL / HTTPS", status: "pass", group: "network", detail: "Действительный HTTPS-сертификат" });
+    } else if (report.network?.ssl_valid === false) {
+      items.push({ id: "ssl_tls", label: "SSL / HTTPS", status: "fail", group: "network", detail: report.network.ssl_error || "Ошибка SSL" });
+    }
+    if (report.network?.domain_age_days != null) {
+      const days = report.network.domain_age_days;
+      items.push({
+        id: "domain_age",
+        label: "Возраст домена",
+        status: days <= 14 ? "fail" : days <= 30 ? "warn" : "pass",
+        group: "network",
+        detail: `Возраст домена: ${days} дн.`,
+      });
+    }
+    const urlF = hasCat("url_spoofing");
+    items.push({ id: "url_heuristics", label: "Структура URL", status: statusOf(urlF), group: "content", detail: urlF[0]?.title || "Признаков спуфинга нет" });
+    const domF = hasCat("phishing");
+    items.push({ id: "dom_phishing", label: "DOM и формы", status: statusOf(domF), group: "content", detail: domF[0]?.title || "Фишинговых форм нет" });
+    const jsF = hasCat("exploit_js");
+    items.push({ id: "js_exploit", label: "JS и скрипты", status: statusOf(jsF), group: "content", detail: jsF[0]?.title || "Опасных скриптов нет" });
+    const w3F = hasCat("web3_drainer");
+    items.push({ id: "web3_drainer", label: "Web3-дрейнеры", status: statusOf(w3F), group: "content", detail: w3F[0]?.title || "Признаков дрейнеров нет" });
+    return items;
+  }
+
+  function renderChecksSection(report) {
+    if (!checksSection) return;
+    const rawChecks = Array.isArray(report.checks) && report.checks.length > 0
+      ? report.checks
+      : deriveFallbackChecks(report);
+
+    if (!rawChecks.length) {
+      checksSection.hidden = true;
+      return;
+    }
+
+    checksSection.hidden = false;
+    checksSummaryBadges.replaceChildren();
+    checksActiveGrid.replaceChildren();
+    checksSkippedList.replaceChildren();
+    checksSkippedDetails.open = false;
+
+    const failed = rawChecks.filter((c) => c.status === "fail");
+    const warned = rawChecks.filter((c) => c.status === "warn");
+    const passed = rawChecks.filter((c) => c.status === "pass");
+    const skipped = rawChecks.filter((c) => c.status === "skipped");
+
+    const addCounter = (status, text) => {
+      const badge = document.createElement("span");
+      badge.className = "checks-counter";
+      badge.dataset.status = status;
+      badge.textContent = text;
+      checksSummaryBadges.appendChild(badge);
+    };
+
+    if (failed.length > 0) addCounter("fail", `✕ ${failed.length} не пройдено`);
+    if (warned.length > 0) addCounter("warn", `! ${warned.length} внимание`);
+    if (passed.length > 0) addCounter("pass", `✓ ${passed.length} пройдено`);
+
+    const orderedActive = [...failed, ...warned, ...passed];
+    const iconByStatus = { pass: "✓", warn: "!", fail: "✕" };
+    const statusLabelRu = { pass: "пройдено", warn: "внимание", fail: "не пройдено" };
+
+    for (const item of orderedActive) {
+      const chip = document.createElement("span");
+      chip.className = "check-chip";
+      chip.dataset.status = item.status;
+      chip.setAttribute("role", "listitem");
+      const detailText = item.detail ? `${item.label} — ${item.detail}` : item.label;
+      chip.title = detailText;
+      chip.setAttribute("aria-label", `${item.label}: ${statusLabelRu[item.status] || item.status}${item.detail ? ` — ${item.detail}` : ""}`);
+
+      const icon = document.createElement("span");
+      icon.className = "check-chip-icon";
+      icon.setAttribute("aria-hidden", "true");
+      icon.textContent = iconByStatus[item.status] || "•";
+
+      const label = document.createElement("span");
+      label.textContent = item.label;
+
+      chip.append(icon, label);
+      checksActiveGrid.appendChild(chip);
+    }
+
+    if (skipped.length > 0) {
+      checksSkippedDetails.hidden = false;
+      const previewNames = skipped.map((c) => c.label).join(", ");
+      checksSkippedSummary.textContent = `Не выполнялись (${skipped.length}): ${previewNames}`;
+
+      let needsApiKey = false;
+      for (const item of skipped) {
+        const row = document.createElement("div");
+        row.className = "check-skipped-row";
+        row.setAttribute("role", "listitem");
+
+        const nameEl = document.createElement("span");
+        nameEl.className = "check-skipped-name";
+        nameEl.textContent = `— ${item.label}`;
+
+        const reasonEl = document.createElement("span");
+        reasonEl.className = "check-skipped-reason";
+        reasonEl.textContent = item.detail || "Не выполнялась";
+
+        row.append(nameEl, reasonEl);
+        checksSkippedList.appendChild(row);
+
+        if (item.detail && /API-ключ|Auth-Key/i.test(item.detail)) {
+          needsApiKey = true;
+        }
+      }
+      checksConfigHint.hidden = !needsApiKey;
+    } else {
+      checksSkippedDetails.hidden = true;
+      checksConfigHint.hidden = true;
+    }
+  }
+
   function renderReport(report) {
     currentReport = report;
     welcomeState.hidden = true;
@@ -457,6 +592,8 @@
     } else {
       fetchErrorBanner.hidden = true;
     }
+
+    renderChecksSection(report);
 
     findingsList.replaceChildren();
     if (!report.findings || report.findings.length === 0) {
@@ -897,6 +1034,12 @@
   });
   backToDashboardBtn.addEventListener("click", () => showView("scanner"));
   brandHomeBtn.addEventListener("click", () => showView("scanner"));
+  if (checksOpenApiKeysBtn) {
+    checksOpenApiKeysBtn.addEventListener("click", () => {
+      showView("settings");
+      switchSettingsSection("apikeys");
+    });
+  }
 
   window.addEventListener("hashchange", () => {
     showView(window.location.hash === "#settings" ? "settings" : "scanner", false);

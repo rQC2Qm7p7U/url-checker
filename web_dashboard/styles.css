@@ -673,6 +673,193 @@
     flex-direction: column;
     gap: 0.45rem;
   }
+
+  .checks-section {
+    background: color-mix(in srgb, var(--bg-surface) 75%, transparent);
+    border: 1px solid var(--border-subtle);
+    border-radius: 10px;
+    padding: 0.85rem 1rem;
+    display: flex;
+    flex-direction: column;
+    gap: 0.65rem;
+  }
+
+  .checks-header {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 0.6rem;
+    flex-wrap: wrap;
+  }
+
+  .checks-heading {
+    margin-block-end: 0;
+  }
+
+  .checks-summary-badges {
+    display: flex;
+    align-items: center;
+    flex-wrap: wrap;
+    gap: 0.35rem;
+  }
+
+  .checks-counter {
+    display: inline-flex;
+    align-items: center;
+    gap: 0.25rem;
+    font-size: 0.72rem;
+    font-weight: 700;
+    padding: 0.15rem 0.55rem;
+    border-radius: 999px;
+  }
+
+  .checks-counter[data-status="pass"] {
+    background: color-mix(in srgb, var(--color-safe) 15%, transparent);
+    color: #86efac;
+    border: 1px solid color-mix(in srgb, var(--color-safe) 35%, transparent);
+  }
+
+  .checks-counter[data-status="warn"] {
+    background: color-mix(in srgb, var(--color-suspicious) 15%, transparent);
+    color: #fde68a;
+    border: 1px solid color-mix(in srgb, var(--color-suspicious) 38%, transparent);
+  }
+
+  .checks-counter[data-status="fail"] {
+    background: color-mix(in srgb, var(--color-critical) 18%, transparent);
+    color: #fca5a5;
+    border: 1px solid color-mix(in srgb, var(--color-critical) 45%, transparent);
+  }
+
+  .checks-chip-list {
+    display: flex;
+    flex-wrap: wrap;
+    gap: 0.45rem;
+  }
+
+  .check-chip {
+    display: inline-flex;
+    align-items: center;
+    gap: 0.35rem;
+    padding: 0.25rem 0.65rem;
+    border-radius: 999px;
+    font-size: 0.76rem;
+    font-weight: 600;
+    border: 1px solid var(--border-subtle);
+    background: var(--bg-base);
+    color: var(--text-primary);
+    cursor: default;
+  }
+
+  .check-chip-icon {
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+    inline-size: 14px;
+    block-size: 14px;
+    border-radius: 50%;
+    font-size: 0.62rem;
+    font-weight: 800;
+    line-height: 1;
+    flex-shrink: 0;
+  }
+
+  .check-chip[data-status="pass"] {
+    background: color-mix(in srgb, var(--color-safe) 11%, var(--bg-base));
+    border-color: color-mix(in srgb, var(--color-safe) 38%, transparent);
+    color: #bbf7d0;
+  }
+
+  .check-chip[data-status="pass"] .check-chip-icon {
+    background: color-mix(in srgb, var(--color-safe) 26%, transparent);
+    color: #4ade80;
+  }
+
+  .check-chip[data-status="fail"] {
+    background: color-mix(in srgb, var(--color-critical) 16%, var(--bg-base));
+    border-color: color-mix(in srgb, var(--color-critical) 55%, transparent);
+    color: #fecaca;
+    font-weight: 700;
+  }
+
+  .check-chip[data-status="fail"] .check-chip-icon {
+    background: color-mix(in srgb, var(--color-critical) 30%, transparent);
+    color: #f87171;
+  }
+
+  .check-chip[data-status="warn"] {
+    background: color-mix(in srgb, var(--color-suspicious) 14%, var(--bg-base));
+    border-color: color-mix(in srgb, var(--color-suspicious) 46%, transparent);
+    color: #fde68a;
+  }
+
+  .check-chip[data-status="warn"] .check-chip-icon {
+    background: color-mix(in srgb, var(--color-suspicious) 26%, transparent);
+    color: #fbbf24;
+  }
+
+  .checks-skipped-details {
+    border-block-start: 1px solid var(--border-subtle);
+    padding-block-start: 0.5rem;
+  }
+
+  .checks-skipped-summary {
+    font-size: 0.76rem;
+    color: var(--text-secondary);
+    cursor: pointer;
+    list-style: none;
+    display: flex;
+    align-items: center;
+    gap: 0.35rem;
+  }
+
+  .checks-skipped-summary::-webkit-details-marker {
+    display: none;
+  }
+
+  .checks-skipped-summary::before {
+    content: "▸";
+    display: inline-block;
+    font-size: 0.7rem;
+    transition: transform 0.15s ease;
+  }
+
+  .checks-skipped-details[open] .checks-skipped-summary::before {
+    transform: rotate(90deg);
+  }
+
+  .checks-skipped-body {
+    margin-block-start: 0.55rem;
+  }
+
+  .checks-skipped-list {
+    display: flex;
+    flex-direction: column;
+    gap: 0.3rem;
+  }
+
+  .check-skipped-row {
+    display: flex;
+    align-items: baseline;
+    justify-content: space-between;
+    gap: 0.6rem;
+    flex-wrap: wrap;
+    font-size: 0.75rem;
+    padding: 0.3rem 0.55rem;
+    border-radius: 6px;
+    background: color-mix(in srgb, var(--bg-base) 65%, transparent);
+    border: 1px dashed var(--border-subtle);
+  }
+
+  .check-skipped-name {
+    color: var(--text-primary);
+    font-weight: 600;
+  }
+
+  .check-skipped-reason {
+    color: var(--text-secondary);
+    font-size: 0.72rem;
+  }
 }
 
 @layer utilities {

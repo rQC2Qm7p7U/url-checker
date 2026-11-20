@@ -33,7 +33,7 @@ from backend.headless import (
 from backend.html_dom import parse_html_document
 from backend.intel_feeds import intel_feeds
 from backend.metrics import metrics_registry
-from backend.models import DemoScenario, Finding, NetworkInfo, ScanReport, ScanRequest
+from backend.models import CheckItem, CheckStatus, DemoScenario, Finding, NetworkInfo, ScanReport, ScanRequest
 from backend.reputation import check_domain_reputation
 from backend.storage import DATA_DIR, ScanStorage, build_cache_key, ensure_private_data_dir
 from backend.unpacker import unpack_content
@@ -670,6 +670,235 @@ def _run_content_analyzers(normalized_target: str, fetch_res, url_res):
     return all_scripts, unpack_res, dom_res, js_res, web3_res
 
 
+def _status_from_findings(items: list[Finding]) -> tuple[CheckStatus, str]:
+    if not items:
+        return "pass", ""
+    severities = {f.severity for f in items}
+    top_title = items[0].title
+    if severities & {"critical", "high"}:
+        return "fail", top_title
+    return "warn", top_title
+
+
+def _build_scan_checks(
+    *,
+    req: ScanRequest,
+    fetch_res,
+    rep_res,
+    url_res,
+    dom_res,
+    js_res,
+    web3_res,
+    unpack_res,
+    all_scripts: list[str],
+    headless_executed: bool,
+    headless_findings: list[Finding],
+    is_non_web_action_scheme: bool,
+) -> list[CheckItem]:
+    checks: list[CheckItem] = []
+
+    # 1. Онлайн-сервисы и базы угроз (из reputation.py)
+    rep_checks = [c for c in rep_res.checks if c.group == "reputation"]
+    checks.extend(rep_checks)
+
+    # 2. Сеть и домен: SSL/HTTPS, Возраст домена (RDAP), Редиректы и SSRF
+    final_scheme = urllib.parse.urlsplit(fetch_res.final_url or req.url).scheme.lower()
+    if fetch_res.ssl_valid is True:
+        ssl_detail = (
+            f"Действительный HTTPS-сертификат (возраст: {fetch_res.ssl_cert_age_hours} ч.)"
+            if fetch_res.ssl_cert_age_hours is not None
+            else "Действительный HTTPS-сертификат"
+        )
+        checks.append(CheckItem(id="ssl_tls", label="SSL / HTTPS", status="pass", group="network", detail=ssl_detail))
+    elif fetch_res.ssl_valid is False:
+        checks.append(
+            CheckItem(
+                id="ssl_tls",
+                label="SSL / HTTPS",
+                status="fail",
+                group="network",
+                detail=fetch_res.ssl_error or "Ошибка проверки SSL-сертификата",
+            )
+        )
+    elif final_scheme == "http":
+        checks.append(
+            CheckItem(
+                id="ssl_tls",
+                label="SSL / HTTPS",
+                status="warn",
+                group="network",
+                detail="Незашифрованное соединение HTTP",
+            )
+        )
+    else:
+        checks.append(
+            CheckItem(
+                id="ssl_tls",
+                label="SSL / HTTPS",
+                status="skipped",
+                group="network",
+                detail="SSL не применим или соединение не устанавливалось",
+            )
+        )
+
+    for c in rep_res.checks:
+        if c.group == "network":
+            checks.append(c)
+
+    network_url_findings = [f for f in url_res.findings if f.category == "network"]
+    if fetch_res.ssrf_redirect_blocked:
+        checks.append(
+            CheckItem(
+                id="ssrf_redirects",
+                label="Редиректы и SSRF",
+                status="fail",
+                group="network",
+                detail="Заблокирован опасный редирект во внутреннюю сеть (SSRF)",
+            )
+        )
+    elif fetch_res.direct_malware_download:
+        checks.append(
+            CheckItem(
+                id="ssrf_redirects",
+                label="Редиректы и SSRF",
+                status="fail",
+                group="network",
+                detail="Прямая загрузка потенциально опасного файла",
+            )
+        )
+    elif network_url_findings:
+        st, title = _status_from_findings(network_url_findings)
+        checks.append(CheckItem(id="ssrf_redirects", label="Редиректы и SSRF", status=st, group="network", detail=title))
+    elif req.skip_network_fetch or is_non_web_action_scheme:
+        checks.append(
+            CheckItem(
+                id="ssrf_redirects",
+                label="Редиректы и SSRF",
+                status="skipped",
+                group="network",
+                detail="Сетевой переход не выполнялся",
+            )
+        )
+    elif fetch_res.error:
+        checks.append(
+            CheckItem(
+                id="ssrf_redirects",
+                label="Редиректы и SSRF",
+                status="skipped",
+                group="network",
+                detail=f"Загрузка не завершена: {fetch_res.error[:80]}",
+            )
+        )
+    else:
+        hops = max(0, len(fetch_res.redirect_chain) - 1)
+        checks.append(
+            CheckItem(
+                id="ssrf_redirects",
+                label="Редиректы и SSRF",
+                status="pass",
+                group="network",
+                detail=f"Безопасный маршрут (переходов: {hops})",
+            )
+        )
+
+    # 3. Эвристика URL и анализ содержимого
+    url_spoof_findings = [f for f in url_res.findings if f.category != "network"]
+    if url_spoof_findings:
+        st, title = _status_from_findings(url_spoof_findings)
+        checks.append(CheckItem(id="url_heuristics", label="Структура URL", status=st, group="content", detail=title))
+    else:
+        checks.append(
+            CheckItem(
+                id="url_heuristics",
+                label="Структура URL",
+                status="pass",
+                group="content",
+                detail="Признаков подмены домена и спуфинга нет",
+            )
+        )
+
+    content_inspected = bool(fetch_res.html_text.strip() or unpack_res.unpacked_fragments or all_scripts)
+
+    if not content_inspected and (fetch_res.error or req.skip_network_fetch or is_non_web_action_scheme):
+        skip_msg = (
+            "Одноразовая ссылка — содержимое не загружалось"
+            if req.skip_network_fetch
+            else ("Не веб-страница" if is_non_web_action_scheme else "HTML-содержимое страницы не получено")
+        )
+        checks.append(CheckItem(id="dom_phishing", label="DOM и формы", status="skipped", group="content", detail=skip_msg))
+        checks.append(CheckItem(id="js_exploit", label="JS и скрипты", status="skipped", group="content", detail=skip_msg))
+        checks.append(CheckItem(id="web3_drainer", label="Web3-дрейнеры", status="skipped", group="content", detail=skip_msg))
+    else:
+        if dom_res.findings:
+            st, title = _status_from_findings(dom_res.findings)
+            checks.append(CheckItem(id="dom_phishing", label="DOM и формы", status=st, group="content", detail=title))
+        else:
+            checks.append(
+                CheckItem(
+                    id="dom_phishing",
+                    label="DOM и формы",
+                    status="pass",
+                    group="content",
+                    detail="Фишинговых форм и скрытых фреймов нет",
+                )
+            )
+
+        if js_res.findings:
+            st, title = _status_from_findings(js_res.findings)
+            checks.append(CheckItem(id="js_exploit", label="JS и скрипты", status=st, group="content", detail=title))
+        else:
+            checks.append(
+                CheckItem(
+                    id="js_exploit",
+                    label="JS и скрипты",
+                    status="pass",
+                    group="content",
+                    detail=f"Проверено скриптов: {len(all_scripts)}, угроз нет",
+                )
+            )
+
+        if web3_res.findings:
+            st, title = _status_from_findings(web3_res.findings)
+            checks.append(CheckItem(id="web3_drainer", label="Web3-дрейнеры", status=st, group="content", detail=title))
+        else:
+            checks.append(
+                CheckItem(
+                    id="web3_drainer",
+                    label="Web3-дрейнеры",
+                    status="pass",
+                    group="content",
+                    detail="Признаков крипто-дрейнеров не найдено",
+                )
+            )
+
+    if headless_executed:
+        if headless_findings:
+            st, title = _status_from_findings(headless_findings)
+            checks.append(CheckItem(id="headless_sandbox", label="Песочница Chromium", status=st, group="content", detail=title))
+        else:
+            checks.append(
+                CheckItem(
+                    id="headless_sandbox",
+                    label="Песочница Chromium",
+                    status="pass",
+                    group="content",
+                    detail="Динамический рендеринг в Chromium без угроз",
+                )
+            )
+    else:
+        checks.append(
+            CheckItem(
+                id="headless_sandbox",
+                label="Песочница Chromium",
+                status="skipped",
+                group="content",
+                detail="Запускается в глубоком режиме или при обфускации JS",
+            )
+        )
+
+    return checks
+
+
 async def execute_scan(req: ScanRequest, hop_fetcher=None) -> ScanReport:
     started = time.perf_counter()
     normalized_target = _normalize_url(req.url)
@@ -699,12 +928,16 @@ async def execute_scan(req: ScanRequest, hop_fetcher=None) -> ScanReport:
 
     extra_findings: list[Finding] = []
     headless_already_ran = False
+    headless_executed = False
+    headless_findings: list[Finding] = []
 
     # Опциональный 2-й этап: запуск Headless-песочницы (Playwright), если явно запрошен enable_headless
     if req.enable_headless and not fetch_res.error:
         headless_res = await inspect_with_headless_browser(fetch_res.final_url)
         headless_already_ran = True
         if headless_res.executed:
+            headless_executed = True
+            headless_findings.extend(headless_res.findings)
             _merge_headless_result(fetch_res, headless_res, extra_findings)
 
     # Проверка автообновляемых баз угроз (OpenPhish / URLhaus), возраста домена (RDAP) и GSB
@@ -743,6 +976,8 @@ async def execute_scan(req: ScanRequest, hop_fetcher=None) -> ScanReport:
         if is_empty_spa_shell or js_res.has_obfuscation:
             auto_hl = await inspect_with_headless_browser(fetch_res.final_url)
             if auto_hl.executed:
+                headless_executed = True
+                headless_findings.extend(auto_hl.findings)
                 _merge_headless_result(fetch_res, auto_hl, extra_findings)
                 all_scripts, unpack_res, dom_res, js_res, web3_res = _run_content_analyzers(
                     normalized_target,
@@ -778,6 +1013,20 @@ async def execute_scan(req: ScanRequest, hop_fetcher=None) -> ScanReport:
     )
 
     recommended_action = compute_recommended_action(verdict, risk_score, sorted_findings)
+    scan_checks = _build_scan_checks(
+        req=req,
+        fetch_res=fetch_res,
+        rep_res=rep_res,
+        url_res=url_res,
+        dom_res=dom_res,
+        js_res=js_res,
+        web3_res=web3_res,
+        unpack_res=unpack_res,
+        all_scripts=all_scripts,
+        headless_executed=headless_executed,
+        headless_findings=headless_findings,
+        is_non_web_action_scheme=is_non_web_action_scheme,
+    )
     duration_ms = int((time.perf_counter() - started) * 1000)
     now_iso = datetime.datetime.now(datetime.timezone.utc).isoformat()
 
@@ -806,6 +1055,7 @@ async def execute_scan(req: ScanRequest, hop_fetcher=None) -> ScanReport:
         ),
         findings=sorted_findings,
         dom_stats=dom_res.stats,
+        checks=scan_checks,
     )
 
     storage.save_report(cache_key, report)
