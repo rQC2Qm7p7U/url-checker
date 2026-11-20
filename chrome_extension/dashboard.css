@@ -1405,6 +1405,22 @@ body {
   font-weight: 800;
 }
 
+.feed-stat-card[data-kind="online"][data-state="active"] {
+  border-color: rgba(34, 197, 94, 0.35);
+}
+
+.feed-stat-card[data-kind="online"][data-state="active"] strong {
+  color: #86efac;
+}
+
+.feed-stat-card[data-kind="online"][data-state="paused"] {
+  border-color: rgba(245, 158, 11, 0.38);
+}
+
+.feed-stat-card[data-kind="online"][data-state="paused"] strong {
+  color: #fde68a;
+}
+
 .feed-stat-sub {
   font-size: 11.5px;
   color: var(--text-soft);

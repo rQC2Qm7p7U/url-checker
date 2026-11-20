@@ -480,3 +480,100 @@ test("background.js: tiered reactions (soft_warn without DNR, runtime_guard with
   assert.equal(forbiddenTrust.ok, false);
   assert.equal(forbiddenTrust.error, "Forbidden sender");
 });
+
+test("buildFeedCards dynamically includes configured online threat DBs (URLScan, VT, GSB) and respects enableReputation", () => {
+  const sampleFeeds = {
+    tranco_count: 10000,
+    tranco_updated_at: 1700000000,
+    openphish_count: 300,
+    openphish_updated_at: 1700000000,
+    urlhaus_count: 23301,
+    urlhaus_updated_at: 1700000000,
+    metamask_count: 121552,
+    metamask_updated_at: 1700000000,
+    last_errors: {}
+  };
+  const fmt = () => "только что";
+
+  // 1) Без онлайн-ключей — только 4 локальные базы
+  const baseCards = utils.buildFeedCards({
+    feeds: sampleFeeds,
+    apiKeysStatus: {},
+    enableReputation: true,
+    formatRelativeTime: fmt
+  });
+  assert.deepEqual(
+    baseCards.map((c) => c.key),
+    ["tranco", "openphish", "urlhaus", "metamask"]
+  );
+  assert.ok(baseCards.every((c) => c.kind === "local"));
+
+  // 2) С подключённым ключом URLScan.io (с квотой) — динамически добавляется карточка URLScan.io
+  const withUrlscan = utils.buildFeedCards({
+    feeds: sampleFeeds,
+    apiKeysStatus: {
+      urlscan_api_key: {
+        configured: true,
+        quota: { day_used: 4, day_limit: 1000, cooldown_remaining_sec: 0 }
+      }
+    },
+    enableReputation: true,
+    formatRelativeTime: fmt
+  });
+  assert.deepEqual(
+    withUrlscan.map((c) => c.key),
+    ["tranco", "openphish", "urlhaus", "metamask", "urlscan"]
+  );
+  const urlscanCard = withUrlscan.find((c) => c.key === "urlscan");
+  assert.equal(urlscanCard.title, "Онлайн-база (URLScan.io)");
+  assert.equal(urlscanCard.valueText, "Онлайн API");
+  assert.equal(urlscanCard.kind, "online");
+  assert.equal(urlscanCard.state, "active");
+  assert.equal(urlscanCard.subText, "Ключ активен · сегодня 4/1000 · кэш 6 ч");
+
+  // 3) Все три онлайн-ключа при включённой и выключенной онлайн-репутации
+  const allOnlineKeys = {
+    urlscan_api_key: {
+      configured: true,
+      quota: { day_used: 12, day_limit: 1000, cooldown_remaining_sec: 30 }
+    },
+    virustotal_api_key: {
+      configured: true,
+      quota: { day_used: 2, day_limit: 500, cooldown_remaining_sec: 0 }
+    },
+    google_safe_browsing_key: { configured: true }
+  };
+
+  const activeAll = utils.buildFeedCards({
+    feeds: sampleFeeds,
+    apiKeysStatus: allOnlineKeys,
+    enableReputation: true,
+    formatRelativeTime: fmt
+  });
+  assert.deepEqual(
+    activeAll.map((c) => c.key),
+    ["tranco", "openphish", "urlhaus", "metamask", "urlscan", "virustotal", "gsb"]
+  );
+  assert.ok(activeAll.find((c) => c.key === "urlscan").subText.includes("пауза 30с"));
+  assert.equal(
+    activeAll.find((c) => c.key === "virustotal").subText,
+    "Ключ активен · сегодня 2/500 · кэш 6 ч"
+  );
+  assert.equal(
+    activeAll.find((c) => c.key === "gsb").subText,
+    "Ключ активен · проверка в реальном времени"
+  );
+
+  const pausedAll = utils.buildFeedCards({
+    feeds: sampleFeeds,
+    apiKeysStatus: allOnlineKeys,
+    enableReputation: false,
+    formatRelativeTime: fmt
+  });
+  for (const k of ["urlscan", "virustotal", "gsb"]) {
+    const card = pausedAll.find((c) => c.key === k);
+    assert.equal(card.state, "paused");
+    assert.equal(card.valueText, "Приостановлена");
+    assert.equal(card.subText, "Онлайн-репутация выключена в настройках");
+  }
+});

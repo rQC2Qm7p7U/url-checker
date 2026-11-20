@@ -218,6 +218,9 @@
     for (const panel of settingsSections) {
       panel.hidden = panel.dataset.sectionPanel !== sectionName;
     }
+    if (sectionName === "feeds") {
+      refreshApiKeysStatus();
+    }
   }
 
   function formatDomainAge(days) {
@@ -317,58 +320,50 @@
     }
   }
 
+  async function refreshApiKeysStatus() {
+    try {
+      const statusMap = await callNative("get_api_keys_status");
+      if (statusMap && typeof statusMap === "object") {
+        lastApiKeysStatus = statusMap;
+      }
+    } catch (_err) {
+      // Keep last known status
+    }
+    renderSettingsFeedsAndSystem();
+  }
+
   function renderSettingsFeedsAndSystem() {
     const caps = lastHealthInfo?.capabilities || {};
     const feeds = caps.feeds || {};
-    const lastErrors = feeds.last_errors || {};
-    const hasUrlhausKey = Boolean(lastApiKeysStatus?.urlhaus_auth_key?.configured);
+    const buildFeedCardsFn = globalThis.UrlCheckerUtils?.buildFeedCards;
 
     settingsFeedsGrid.replaceChildren();
-    const cards = [
-      {
-        key: "tranco",
-        title: "Известные сайты (Tranco)",
-        count: feeds.tranco_count || 0,
-        updated: formatRelativeTime(feeds.tranco_updated_at || 0),
-      },
-      {
-        key: "openphish",
-        title: "Фишинг (OpenPhish)",
-        count: feeds.openphish_count || 0,
-        updated: formatRelativeTime(feeds.openphish_updated_at || 0),
-      },
-      {
-        key: "urlhaus",
-        title: "Малварь (URLhaus)",
-        count: feeds.urlhaus_count || 0,
-        updated: feeds.urlhaus_updated_at
-          ? formatRelativeTime(feeds.urlhaus_updated_at)
-          : hasUrlhausKey
-            ? "ожидает обновления"
-            : "требует Auth-Key",
-      },
-      {
-        key: "metamask",
-        title: "Web3-дрейнеры (MetaMask)",
-        count: feeds.metamask_count || 0,
-        updated: formatRelativeTime(feeds.metamask_updated_at || 0),
-      },
-    ];
+    const cards = typeof buildFeedCardsFn === "function"
+      ? buildFeedCardsFn({
+          feeds,
+          apiKeysStatus: lastApiKeysStatus,
+          enableReputation: Boolean(appSettings.enableReputation),
+          formatRelativeTime,
+        })
+      : [];
+
     for (const c of cards) {
       const card = document.createElement("div");
       card.className = "feed-stat-card";
+      if (c.kind) card.dataset.kind = c.kind;
+      if (c.state) card.dataset.state = c.state;
       const label = document.createElement("span");
       label.textContent = c.title;
       const val = document.createElement("strong");
-      val.textContent = Number(c.count).toLocaleString("ru-RU");
+      val.textContent = c.valueText;
       const sub = document.createElement("div");
       sub.className = "feed-stat-sub";
-      sub.textContent = `Обновлено: ${c.updated}`;
+      sub.textContent = c.subText;
       card.append(label, val, sub);
-      if (lastErrors[c.key]) {
+      if (c.error) {
         const errEl = document.createElement("div");
         errEl.className = "feed-stat-err";
-        errEl.textContent = `Ошибка: ${lastErrors[c.key]}`;
+        errEl.textContent = `Ошибка: ${c.error}`;
         card.appendChild(errEl);
       }
       settingsFeedsGrid.appendChild(card);
@@ -983,11 +978,23 @@
       const errMap = feeds.last_errors || {};
       const errEntries = Object.entries(errMap).map(([k, v]) => `${k}: ${v}`);
 
+      const onlineNames = [];
+      if (lastApiKeysStatus?.urlscan_api_key?.configured) onlineNames.push("URLScan.io");
+      if (lastApiKeysStatus?.virustotal_api_key?.configured) onlineNames.push("VirusTotal");
+      if (lastApiKeysStatus?.google_safe_browsing_key?.configured) onlineNames.push("Safe Browsing");
+
       const rows = [
         `Проверок за сессию: ${m.total_scans} (из кэша: ${m.cached_hits})`,
         `Среднее время ответа: ${m.avg_duration_ms} мс`,
         `База известных сайтов (Tranco): ${feeds.tranco_count || 0}`,
         `Базы угроз (OpenPhish: ${feeds.openphish_count || 0} • URLhaus: ${feeds.urlhaus_count || 0} • MetaMask: ${feeds.metamask_count || 0})`,
+        ...(onlineNames.length
+          ? [
+              appSettings.enableReputation
+                ? `Онлайн-базы (API): ${onlineNames.join(" • ")} ✓`
+                : `Онлайн-базы (API): ${onlineNames.join(" • ")} (отключены в настройках)`,
+            ]
+          : []),
         feeds.refresh_in_progress
           ? "⏳ Идёт фоновое обновление баз..."
           : staleList.length
@@ -1216,6 +1223,7 @@
             await callNative("delete_api_key", { key_id: item.id });
             showSettingsToast(`Ключ ${item.title} удалён`);
             await renderApiKeys();
+            await loadMetrics();
           } catch (err) {
             showSetupHint(err.message);
           }
@@ -1233,6 +1241,7 @@
           showSettingsToast(`✓ Ключ ${item.title} сохранён (0600)`);
           await renderApiKeys();
           await refreshHealth();
+          await loadMetrics();
         } catch (err) {
           showSetupHint(err.message);
         }
@@ -1295,6 +1304,8 @@
       apiKeysReputationHint.hidden = setEnableReputation.checked;
     }
     saveSettingsPatch({ enableReputation: setEnableReputation.checked });
+    renderSettingsFeedsAndSystem();
+    loadMetrics();
   });
 
   if (chrome.storage?.onChanged) {
@@ -1306,6 +1317,8 @@
           if (apiKeysReputationHint) {
             apiKeysReputationHint.hidden = Boolean(appSettings.enableReputation);
           }
+          renderSettingsFeedsAndSystem();
+          loadMetrics();
         });
       }
       if ("userAllowlistDomains" in changes) {
@@ -1337,6 +1350,7 @@
       await callNative("refresh_feeds");
       showSettingsToast("⏳ Обновление баз запущено");
       await refreshHealth();
+      await refreshApiKeysStatus();
       await loadMetrics();
     } catch (err) {
       showSetupHint(err.message);
@@ -1503,6 +1517,7 @@
   (async () => {
     await loadSettings();
     await refreshHealth();
+    await refreshApiKeysStatus();
     await loadDemos();
     await loadHistory();
     await loadMetrics();

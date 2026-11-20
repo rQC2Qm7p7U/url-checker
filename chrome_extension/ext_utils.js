@@ -80,13 +80,132 @@
     return "";
   }
 
+  function buildFeedCards({
+    feeds = {},
+    apiKeysStatus = {},
+    enableReputation = true,
+    formatRelativeTime = (ts) => (ts ? String(ts) : "не обновлялась")
+  } = {}) {
+    const f = feeds && typeof feeds === "object" ? feeds : {};
+    const keys = apiKeysStatus && typeof apiKeysStatus === "object" ? apiKeysStatus : {};
+    const lastErrors = f.last_errors && typeof f.last_errors === "object" ? f.last_errors : {};
+    const hasUrlhausKey = Boolean(keys.urlhaus_auth_key?.configured);
+
+    const cards = [
+      {
+        key: "tranco",
+        title: "Известные сайты (Tranco)",
+        valueText: Number(f.tranco_count || 0).toLocaleString("ru-RU"),
+        subText: `Обновлено: ${formatRelativeTime(f.tranco_updated_at || 0)}`,
+        kind: "local",
+        state: "local",
+        error: lastErrors.tranco || null
+      },
+      {
+        key: "openphish",
+        title: "Фишинг (OpenPhish)",
+        valueText: Number(f.openphish_count || 0).toLocaleString("ru-RU"),
+        subText: `Обновлено: ${formatRelativeTime(f.openphish_updated_at || 0)}`,
+        kind: "local",
+        state: "local",
+        error: lastErrors.openphish || null
+      },
+      {
+        key: "urlhaus",
+        title: "Малварь (URLhaus)",
+        valueText: Number(f.urlhaus_count || 0).toLocaleString("ru-RU"),
+        subText: `Обновлено: ${
+          f.urlhaus_updated_at
+            ? formatRelativeTime(f.urlhaus_updated_at)
+            : hasUrlhausKey
+              ? "ожидает обновления"
+              : "требует Auth-Key"
+        }`,
+        kind: "local",
+        state: "local",
+        error: lastErrors.urlhaus || null
+      },
+      {
+        key: "metamask",
+        title: "Web3-дрейнеры (MetaMask)",
+        valueText: Number(f.metamask_count || 0).toLocaleString("ru-RU"),
+        subText: `Обновлено: ${formatRelativeTime(f.metamask_updated_at || 0)}`,
+        kind: "local",
+        state: "local",
+        error: lastErrors.metamask || null
+      }
+    ];
+
+    const onlineSources = [
+      {
+        keyId: "urlscan_api_key",
+        key: "urlscan",
+        title: "Онлайн-база (URLScan.io)",
+        defaultActiveSub: "Ключ активен · кэш 6 ч",
+        hasQuota: true
+      },
+      {
+        keyId: "virustotal_api_key",
+        key: "virustotal",
+        title: "Антивирусы (VirusTotal)",
+        defaultActiveSub: "Ключ активен · кэш 6 ч",
+        hasQuota: true
+      },
+      {
+        keyId: "google_safe_browsing_key",
+        key: "gsb",
+        title: "Безопасный просмотр (Google)",
+        defaultActiveSub: "Ключ активен · проверка в реальном времени",
+        hasQuota: false
+      }
+    ];
+
+    for (const src of onlineSources) {
+      const st = keys[src.keyId];
+      if (!st?.configured) continue;
+
+      if (!enableReputation) {
+        cards.push({
+          key: src.key,
+          title: src.title,
+          valueText: "Приостановлена",
+          subText: "Онлайн-репутация выключена в настройках",
+          kind: "online",
+          state: "paused",
+          error: null
+        });
+        continue;
+      }
+
+      let subText = src.defaultActiveSub;
+      const q = src.hasQuota && st.quota && typeof st.quota === "object" ? st.quota : null;
+      if (q && q.day_used != null && q.day_limit != null) {
+        const cdNote = q.cooldown_remaining_sec > 0 ? ` · пауза ${q.cooldown_remaining_sec}с` : "";
+        subText = `Ключ активен · сегодня ${q.day_used}/${q.day_limit} · кэш 6 ч${cdNote}`;
+      }
+
+      cards.push({
+        key: src.key,
+        title: src.title,
+        valueText: "Онлайн API",
+        subText,
+        kind: "online",
+        state: "active",
+        error: null
+      });
+    }
+
+    return cards;
+  }
+
   const exported = {
     stableRuleIdForUrl,
     buildDnrUrlFilter,
     isOneTimeOrSensitiveUrl,
     isDomainAllowlisted,
     isValidScanId,
-    sanitizeHttpNavUrl
+    sanitizeHttpNavUrl,
+    buildFeedCards
   };
 
   globalThis.UrlCheckerUtils = exported;
