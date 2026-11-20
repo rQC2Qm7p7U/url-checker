@@ -6,6 +6,7 @@ from typing import Any, Literal, Optional
 
 SeverityLevel = Literal["low", "medium", "high", "critical"]
 VerdictLevel = Literal["SAFE", "UNVERIFIED", "UNKNOWN", "SUSPICIOUS", "DANGEROUS", "CRITICAL"]
+RecommendedAction = Literal["allow", "runtime_guard", "soft_warn", "hard_block"]
 CategoryType = Literal[
     "url_spoofing",
     "phishing",
@@ -82,6 +83,7 @@ class ScanReport:
     duration_ms: int = 0
     findings: list[Finding] = field(default_factory=list)
     dom_stats: DomStats = field(default_factory=DomStats)
+    recommended_action: RecommendedAction = "allow"
 
     def model_dump(self) -> dict[str, Any]:
         return asdict(self)
@@ -106,6 +108,17 @@ class ScanReport:
         )
         stats = DomStats(**data.get("dom_stats", {}))
         findings = [Finding(**f) for f in data.get("findings", [])]
+        raw_action = data.get("recommended_action")
+        if raw_action not in {"allow", "runtime_guard", "soft_warn", "hard_block"}:
+            v = data.get("verdict", "SAFE")
+            if v == "CRITICAL":
+                raw_action = "hard_block"
+            elif v == "DANGEROUS":
+                raw_action = "soft_warn"
+            elif v == "SUSPICIOUS":
+                raw_action = "runtime_guard"
+            else:
+                raw_action = "allow"
         return cls(
             scan_id=data["scan_id"],
             target_url=data["target_url"],
@@ -119,6 +132,7 @@ class ScanReport:
             network=net,
             findings=findings,
             dom_stats=stats,
+            recommended_action=raw_action,
         )
 
 

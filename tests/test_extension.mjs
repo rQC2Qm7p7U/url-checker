@@ -28,6 +28,7 @@ function createBackgroundHarness({ nativeHandler, failNative = false, initialLoc
   const badgeState = { text: "", color: "", title: "" };
   const tabUpdates = [];
   const tabsCreated = [];
+  const tabMessages = [];
   const nativeCalls = [];
 
   const EXT_ID = "abcdefghijklmnopabcdefghijklmnop";
@@ -132,7 +133,8 @@ function createBackgroundHarness({ nativeHandler, failNative = false, initialLoc
       async create(props) {
         tabsCreated.push(props);
       },
-      async sendMessage() {
+      async sendMessage(tabId, payload) {
+        tabMessages.push({ tabId, payload });
         return {};
       },
       onRemoved: { addListener: (fn) => listeners.onTabRemoved.push(fn) }
@@ -170,6 +172,7 @@ function createBackgroundHarness({ nativeHandler, failNative = false, initialLoc
     badgeState,
     tabUpdates,
     tabsCreated,
+    tabMessages,
     nativeCalls
   };
 }
@@ -392,4 +395,88 @@ test("background.js: respects protectOneTimeLinks setting in URL_CHECKER_RUN_SCA
   );
   const ctxCall = h.nativeCalls[h.nativeCalls.length - 1];
   assert.equal(ctxCall.payload.skip_network_fetch, true);
+});
+
+test("background.js: tiered reactions (soft_warn without DNR, runtime_guard without blocking, and TRUST_DOMAIN)", async () => {
+  const h = createBackgroundHarness({
+    initialLocal: { autoGuardEnabled: true, userAllowlistDomains: [] },
+    nativeHandler: (msg) => {
+      if (msg.action === "scan") {
+        const u = msg.payload.url;
+        if (u.includes("heuristic-warn.example")) {
+          return {
+            id: msg.id,
+            ok: true,
+            data: {
+              scan_id: "scan-soft-1",
+              target_url: u,
+              final_url: u,
+              verdict: "DANGEROUS",
+              risk_score: 55,
+              recommended_action: "soft_warn",
+              summary: "Heuristic warning",
+              findings: [{ title: "High-risk TLD" }]
+            }
+          };
+        }
+        if (u.includes("suspicious-blog.example")) {
+          return {
+            id: msg.id,
+            ok: true,
+            data: {
+              scan_id: "scan-guard-1",
+              target_url: u,
+              final_url: u,
+              verdict: "SUSPICIOUS",
+              risk_score: 30,
+              recommended_action: "runtime_guard",
+              summary: "Suspicious",
+              findings: [{ title: "Young domain" }]
+            }
+          };
+        }
+      }
+      return { id: msg.id, ok: true, data: {} };
+    }
+  });
+
+  // 1) soft_warn -> открывает warning.html с action_mode=soft_warn, но НЕ ставит DNR-правило
+  const softUrl = "https://heuristic-warn.example/app";
+  await h.listeners.onBeforeNavigate[0]({ frameId: 0, tabId: 21, url: softUrl });
+  assert.equal(h.tabUpdates.length, 1);
+  assert.match(h.tabUpdates[0].url, /warning\.html\?id=/);
+  assert.equal(h.dynamicRules.has(utils.stableRuleIdForUrl(softUrl)), false);
+  const softPayload = Object.values(h.sessionStore.warningPayloads)[0];
+  assert.equal(softPayload.action_mode, "soft_warn");
+
+  // 2) runtime_guard -> НЕ блокирует вкладку, но включает Runtime Guard в content.js
+  const guardUrl = "https://suspicious-blog.example/post";
+  await h.listeners.onBeforeNavigate[0]({ frameId: 0, tabId: 22, url: guardUrl });
+  assert.equal(h.tabUpdates.length, 1); // не изменилось!
+  assert.equal(h.sessionStore.tabRuntimeGuards["22"].url, guardUrl);
+  const guardMsg = h.tabMessages.find((m) => m.tabId === 22 && m.payload.type === "URL_CHECKER_ENABLE_RUNTIME_GUARD");
+  assert.ok(guardMsg, "Expected URL_CHECKER_ENABLE_RUNTIME_GUARD message");
+
+  // 3) URL_CHECKER_TRUST_DOMAIN от warning.html добавляет домен в userAllowlistDomains
+  const trustResp = await new Promise((resolve) => {
+    h.listeners.onMessage[0](
+      { type: "URL_CHECKER_TRUST_DOMAIN", url: softUrl },
+      { id: h.EXT_ID, url: `chrome-extension://${h.EXT_ID}/warning.html?id=1` },
+      resolve
+    );
+  });
+  assert.equal(trustResp.ok, true);
+  assert.equal(trustResp.domain, "heuristic-warn.example");
+  assert.ok(h.localStore.userAllowlistDomains.includes("heuristic-warn.example"));
+
+  // 4) Разделение привилегий: обычный сайт не может вызвать URL_CHECKER_TRUST_DOMAIN
+  const forbiddenTrust = await new Promise((resolve) => {
+    h.listeners.onMessage[0](
+      { type: "URL_CHECKER_TRUST_DOMAIN", url: softUrl },
+      { id: h.EXT_ID, url: "https://heuristic-warn.example/app" },
+      resolve
+    );
+  });
+  assert.equal(forbiddenTrust.ok, false);
+  assert.equal(forbiddenTrust.error, "Forbidden sender");
 });

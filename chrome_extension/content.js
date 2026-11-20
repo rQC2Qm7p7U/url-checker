@@ -296,6 +296,150 @@
     return html.length > MAX_SNAPSHOT_CHARS ? html.slice(0, MAX_SNAPSHOT_CHARS) : html;
   }
 
+  const RUNTIME_SHELL_CMD_RE =
+    /\b(?:powershell(?:\.exe)?|pwsh(?:\.exe)?|mshta(?:\.exe)?|cmd(?:\.exe)?\s+\/c|Invoke-WebRequest|Invoke-Expression|iex\s*\(|-EncodedCommand|certutil(?:\.exe)?\s+-urlcache|curl\s+-[A-Za-z]+\s+https?:\/\/\S+\s*\|\s*(?:ba)?sh|wget\s+[^\n|]+\|\s*(?:ba)?sh)/i;
+  const RUNTIME_SEED_HINT_RE =
+    /\b(?:seed|mnemonic|recovery\s*phrase|12[\s-]*words|24[\s-]*words|private\s*key|сид|мнемоник)/i;
+
+  let runtimeGuardConfig = null;
+  let runtimeGuardInstalled = false;
+  let passwordAlertShown = false;
+
+  function renderRuntimeGuardAlert({ title, badgeText, badgeClass, detailText, scanId, topFindings = [] }) {
+    const root = ensureClosedShadowContainer();
+    root.replaceChildren();
+
+    const style = document.createElement("style");
+    style.textContent = getBaseStyles();
+
+    const card = document.createElement("div");
+    card.className = "toast-card";
+
+    const header = document.createElement("div");
+    header.className = "header";
+    const brand = document.createElement("span");
+    brand.className = "brand";
+    brand.textContent = title;
+    const closeBtn = document.createElement("button");
+    closeBtn.className = "close-btn";
+    closeBtn.textContent = "✕";
+    closeBtn.addEventListener("click", removeWidget);
+    header.append(brand, closeBtn);
+
+    const verdictRow = document.createElement("div");
+    verdictRow.className = "verdict-row";
+    const badge = document.createElement("span");
+    badge.className = `badge ${badgeClass}`;
+    badge.textContent = badgeText;
+    verdictRow.appendChild(badge);
+
+    const summary = document.createElement("div");
+    summary.className = "summary";
+    summary.textContent = detailText;
+
+    card.append(header, verdictRow, summary);
+
+    if (Array.isArray(topFindings) && topFindings.length > 0) {
+      const ul = document.createElement("ul");
+      ul.className = "findings";
+      for (const fTitle of topFindings.slice(0, 3)) {
+        const li = document.createElement("li");
+        li.textContent = String(fTitle);
+        ul.appendChild(li);
+      }
+      card.appendChild(ul);
+    }
+
+    const actions = document.createElement("div");
+    actions.className = "actions";
+    const openBtn = document.createElement("button");
+    openBtn.type = "button";
+    openBtn.className = "link-btn";
+    openBtn.textContent = "Открыть отчет →";
+    openBtn.addEventListener("click", () => {
+      chrome.runtime.sendMessage({
+        type: "URL_CHECKER_OPEN_DASHBOARD",
+        scanId: scanId || ""
+      });
+    });
+    actions.appendChild(openBtn);
+    card.appendChild(actions);
+    root.append(style, card);
+  }
+
+  function isSensitiveCredentialField(el) {
+    if (!el || !(el instanceof HTMLElement)) return false;
+    const tag = el.tagName.toLowerCase();
+    if (tag !== "input" && tag !== "textarea") return false;
+    if (tag === "input" && (el.type || "").toLowerCase() === "password") {
+      return true;
+    }
+    try {
+      const cs = window.getComputedStyle(el);
+      const textSec = cs.getPropertyValue("-webkit-text-security") || "";
+      if (textSec && textSec !== "none") {
+        return true;
+      }
+    } catch (_e) {
+      // Ignore computedStyle errors
+    }
+    const attrs = `${el.getAttribute("name") || ""} ${el.getAttribute("id") || ""} ${el.getAttribute("placeholder") || ""} ${el.getAttribute("aria-label") || ""}`;
+    return RUNTIME_SEED_HINT_RE.test(attrs);
+  }
+
+  function installRuntimeGuardListeners() {
+    if (runtimeGuardInstalled) return;
+    runtimeGuardInstalled = true;
+
+    document.addEventListener(
+      "focusin",
+      (ev) => {
+        if (!runtimeGuardConfig || passwordAlertShown) return;
+        if (isSensitiveCredentialField(ev.target)) {
+          passwordAlertShown = true;
+          renderRuntimeGuardAlert({
+            title: "🛡️ URL Checker — Защита ввода данных",
+            badgeText: `${runtimeGuardConfig.verdict || "SUSPICIOUS"} • Риск ${runtimeGuardConfig.risk_score ?? 0}/100`,
+            badgeClass: "badge-SUSPICIOUS",
+            detailText:
+              "Вы перешли к полю ввода пароля или секретной фразы на подозрительном сайте. Убедитесь, что адрес в адресной строке подлинный.",
+            scanId: runtimeGuardConfig.scan_id,
+            topFindings: runtimeGuardConfig.top_findings || []
+          });
+        }
+      },
+      true
+    );
+
+    document.addEventListener(
+      "copy",
+      (ev) => {
+        if (!runtimeGuardConfig) return;
+        let copiedText = "";
+        try {
+          copiedText = ev.clipboardData?.getData("text/plain") || "";
+        } catch (_e) {
+          copiedText = "";
+        }
+        if (!copiedText && window.getSelection) {
+          copiedText = String(window.getSelection() || "");
+        }
+        if (copiedText && RUNTIME_SHELL_CMD_RE.test(copiedText)) {
+          renderRuntimeGuardAlert({
+            title: "🚨 URL Checker — Обнаружен ClickFix / Pastejacking",
+            badgeText: "CRITICAL • Буфер обмена",
+            badgeClass: "badge-CRITICAL",
+            detailText:
+              "В буфер обмена скопирована команда системного терминала (PowerShell / mshta / cURL). Не вставляйте её в Win+R или терминал!",
+            scanId: runtimeGuardConfig.scan_id,
+            topFindings: [copiedText.slice(0, 120)]
+          });
+        }
+      },
+      true
+    );
+  }
+
   chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
     if (sender.id !== chrome.runtime.id) {
       return false;
@@ -304,6 +448,13 @@
       sendResponse({
         html: captureSanitizedDomSnapshot()
       });
+      return false;
+    }
+
+    if (message?.type === "URL_CHECKER_ENABLE_RUNTIME_GUARD" && message.guard) {
+      runtimeGuardConfig = message.guard;
+      passwordAlertShown = false;
+      installRuntimeGuardListeners();
       return false;
     }
 

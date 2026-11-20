@@ -2443,6 +2443,52 @@ class TestUrlCheckerEngine(unittest.TestCase):
         self.assertIn(verdict_rd, {"DANGEROUS", "CRITICAL"})
         self.assertGreaterEqual(score_rd, 70)
 
+    # =========================================================================
+    # 29. Этап 3: многоуровневая реакция recommended_action (hard_block / soft_warn / runtime_guard / allow)
+    # =========================================================================
+    def test_stage3_recommended_action_tiers_and_backcompat(self) -> None:
+        from backend.analyzers.scorer import compute_recommended_action
+        from backend.models import Finding
+
+        # 1) SAFE / UNKNOWN -> allow
+        self.assertEqual(compute_recommended_action("SAFE", 10, []), "allow")
+        self.assertEqual(compute_recommended_action("UNKNOWN", 0, []), "allow")
+
+        # 2) SUSPICIOUS -> runtime_guard (без блокировки загрузки сайта)
+        self.assertEqual(compute_recommended_action("SUSPICIOUS", 32, []), "runtime_guard")
+
+        # 3) DANGEROUS (50-79) только по эвристикам -> soft_warn
+        heuristic_findings = [
+            Finding(id="URL_HIGH_RISK_TLD", category="url_spoofing", severity="medium", score_impact=18, title="TLD", description=""),
+            Finding(id="JS_OBFUSCATION_PACKER", category="exploit_js", severity="high", score_impact=32, title="Obf", description=""),
+        ]
+        self.assertEqual(compute_recommended_action("DANGEROUS", 50, heuristic_findings), "soft_warn")
+
+        # 4) DANGEROUS с высокоуверенным индикатором (например, JS_HTML_SMUGGLING или DOM_EXFIL_SLACK_WEBHOOK) -> hard_block
+        high_conf_finding = [
+            Finding(id="JS_HTML_SMUGGLING", category="exploit_js", severity="high", score_impact=55, title="Smuggling", description=""),
+        ]
+        self.assertEqual(compute_recommended_action("DANGEROUS", 55, high_conf_finding), "hard_block")
+
+        # 5) CRITICAL -> hard_block всегда
+        self.assertEqual(compute_recommended_action("CRITICAL", 85, heuristic_findings), "hard_block")
+
+        # 6) Обратная совместимость ScanReport.from_dict (старые записи SQLite без поля recommended_action)
+        legacy_dict = {
+            "scan_id": "legacy-1",
+            "target_url": "https://example.org",
+            "final_url": "https://example.org",
+            "timestamp": "2026-01-01T00:00:00Z",
+            "risk_score": 30,
+            "verdict": "SUSPICIOUS",
+            "summary": "Suspicious",
+            "network": {},
+            "findings": [],
+            "dom_stats": {},
+        }
+        restored = ScanReport.from_dict(legacy_dict)
+        self.assertEqual(restored.recommended_action, "runtime_guard")
+
 
 if __name__ == "__main__":
     unittest.main()

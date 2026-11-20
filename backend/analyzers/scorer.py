@@ -6,7 +6,7 @@ from backend.analyzers.dom_analyzer import DomAnalysisResult
 from backend.analyzers.js_analyzer import JsAnalysisResult
 from backend.analyzers.url_analyzer import UrlAnalysisResult
 from backend.analyzers.web3_analyzer import Web3AnalysisResult
-from backend.models import Finding, VerdictLevel
+from backend.models import Finding, RecommendedAction, VerdictLevel
 from backend.unpacker import UnpackResult
 
 SEVERITY_ORDER = {"critical": 0, "high": 1, "medium": 2, "low": 3}
@@ -22,6 +22,63 @@ _ESTABLISHED_DOMAIN_NOISY_IDS = {
     "JS_SERVICE_WORKER_REGISTER",
     "URL_MULTI_HOP_REDIRECT",
 }
+
+# Высокоуверенные индикаторы подтверждённой атаки (фиды угроз, эксфильтрация, AiTM, ClickFix, Drainer, BitB, SSRF)
+HIGH_CONFIDENCE_FINDING_IDS = frozenset(
+    {
+        "REP_OPENPHISH_MATCH",
+        "REP_URLHAUS_MALWARE",
+        "REP_METAMASK_WEB3_PHISHING",
+        "REP_GOOGLE_SAFE_BROWSING",
+        "REP_VIRUSTOTAL_MALICIOUS",
+        "NET_SSRF_REDIRECT_BLOCKED",
+        "NET_DIRECT_MALWARE_DOWNLOAD",
+        "DOM_EXFIL_TELEGRAM_BOT",
+        "DOM_EXFIL_DISCORD_WEBHOOK",
+        "DOM_EXFIL_SLACK_WEBHOOK",
+        "DOM_EXFIL_THIRD_PARTY_WEBHOOK",
+        "DOM_SEED_PHRASE_HARVEST",
+        "DOM_BITB_FAKE_WINDOW",
+        "DOM_AITM_BRAND_CANONICAL_MISMATCH",
+        "DOM_HOMOGLYPH_BRAND_SPOOF",
+        "DOM_CLICKFIX_TEXT_LURE",
+        "JS_CLICKFIX_PASTEJACKING",
+        "JS_DRIVE_BY_DOWNLOAD",
+        "JS_HTML_SMUGGLING",
+        "WEB3_DRAINER_APPROVAL",
+        "WEB3_PERMIT_BLIND_SIGN",
+        "HEADLESS_CLIPBOARD_HIJACK",
+        "HEADLESS_RUNTIME_EXFIL",
+        "HEADLESS_WEB3_DRAINER_CALL",
+        "COMPOUND_CREDENTIAL_PHISHING",
+        "COMPOUND_WEB3_DRAINER",
+        "URL_DANGEROUS_SCHEME",
+        "URL_USERINFO_SPOOF",
+    }
+)
+
+
+def compute_recommended_action(
+    verdict: VerdictLevel,
+    risk_score: int,
+    findings: list[Finding],
+) -> RecommendedAction:
+    """
+    Определяет многоуровневую реакцию расширения:
+    - hard_block: CRITICAL (>= 80) или DANGEROUS с высокоуверенным индикатором атаки/фида;
+    - soft_warn: DANGEROUS (50–79), набранный только суммой эвристик (без жёсткого DNR-блока);
+    - runtime_guard: SUSPICIOUS (20–49) — сайт открывается свободно, защита срабатывает только при опасном действии;
+    - allow: SAFE / UNKNOWN / UNVERIFIED.
+    """
+    if verdict == "CRITICAL" or risk_score >= 80:
+        return "hard_block"
+    if verdict == "DANGEROUS":
+        if any(f.id in HIGH_CONFIDENCE_FINDING_IDS for f in findings):
+            return "hard_block"
+        return "soft_warn"
+    if verdict == "SUSPICIOUS":
+        return "runtime_guard"
+    return "allow"
 
 
 def compute_contextual_risk(

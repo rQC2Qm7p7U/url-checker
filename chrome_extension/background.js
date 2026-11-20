@@ -316,15 +316,31 @@ async function performBackendScan(
   return report;
 }
 
-async function createWarningEntry(targetUrl, report) {
+function resolveRecommendedAction(report) {
+  const valid = new Set(["allow", "runtime_guard", "soft_warn", "hard_block"]);
+  if (report?.recommended_action && valid.has(report.recommended_action)) {
+    return report.recommended_action;
+  }
+  if (report?.verdict === "CRITICAL") return "hard_block";
+  if (report?.verdict === "DANGEROUS") return "soft_warn";
+  if (report?.verdict === "SUSPICIOUS") return "runtime_guard";
+  return "allow";
+}
+
+async function createWarningEntry(targetUrl, report, actionMode = "hard_block") {
   const warningId = crypto.randomUUID();
   const { warningPayloads = {} } = await chrome.storage.session.get("warningPayloads");
+  const topFindings = Array.isArray(report?.findings)
+    ? report.findings.slice(0, 3).map((f) => String(f?.title || "").slice(0, 140)).filter(Boolean)
+    : [];
   warningPayloads[warningId] = {
     url: targetUrl,
     verdict: report.verdict,
     score: report.risk_score,
     summary: String(report.summary || "").slice(0, 400),
     scan_id: report.scan_id,
+    action_mode: actionMode,
+    top_findings: topFindings,
     createdAt: Date.now()
   };
   const keys = Object.keys(warningPayloads);
@@ -333,6 +349,29 @@ async function createWarningEntry(targetUrl, report) {
   }
   await chrome.storage.session.set({ warningPayloads });
   return warningId;
+}
+
+async function armRuntimeGuardForTab(tabId, targetUrl, report) {
+  if (!tabId) return;
+  const topFindings = Array.isArray(report?.findings)
+    ? report.findings.slice(0, 3).map((f) => String(f?.title || "").slice(0, 140)).filter(Boolean)
+    : [];
+  const guardPayload = {
+    url: targetUrl,
+    verdict: report.verdict,
+    risk_score: report.risk_score,
+    summary: String(report.summary || "").slice(0, 300),
+    scan_id: report.scan_id || "",
+    top_findings: topFindings
+  };
+  const { tabRuntimeGuards = {} } = await chrome.storage.session.get("tabRuntimeGuards");
+  tabRuntimeGuards[String(tabId)] = guardPayload;
+  await chrome.storage.session.set({ tabRuntimeGuards });
+
+  await sendToastToTab(tabId, {
+    type: "URL_CHECKER_ENABLE_RUNTIME_GUARD",
+    guard: guardPayload
+  });
 }
 
 async function registerSyncBlockRule(targetUrl) {
@@ -426,9 +465,13 @@ chrome.webNavigation.onBeforeNavigate.addListener(async (details) => {
 
   try {
     const report = await performBackendScan(targetUrl, null, false, details.tabId, skipNetwork);
-    if (report.verdict === "DANGEROUS" || report.verdict === "CRITICAL") {
-      const warningId = await createWarningEntry(targetUrl, report);
-      await registerSyncBlockRule(targetUrl);
+    const action = resolveRecommendedAction(report);
+
+    if (action === "hard_block" || action === "soft_warn") {
+      const warningId = await createWarningEntry(targetUrl, report, action);
+      if (action === "hard_block") {
+        await registerSyncBlockRule(targetUrl);
+      }
 
       const { tabLatestNavUrl: latestMap = {} } = await chrome.storage.session.get("tabLatestNavUrl");
       if (latestMap[String(details.tabId)] !== targetUrl) {
@@ -437,12 +480,28 @@ chrome.webNavigation.onBeforeNavigate.addListener(async (details) => {
 
       const warnPage = chrome.runtime.getURL(`warning.html?id=${encodeURIComponent(warningId)}`);
       await chrome.tabs.update(details.tabId, { url: warnPage });
+    } else if (action === "runtime_guard") {
+      // Мягкая защита без блокировки загрузки: включаем Runtime Guard в content.js
+      await armRuntimeGuardForTab(details.tabId, targetUrl, report);
     }
   } catch (err) {
     // Явно показываем красный значок '!' на иконке расширения при отказе Native Host
     await setProtectionErrorBadge(err?.message);
   }
 });
+
+if (chrome.webNavigation?.onCompleted?.addListener) {
+  chrome.webNavigation.onCompleted.addListener(async (details) => {
+    if (details.frameId !== 0) return;
+    const { tabRuntimeGuards = {} } = await chrome.storage.session.get("tabRuntimeGuards");
+    const guard = tabRuntimeGuards[String(details.tabId)];
+    if (!guard || guard.url !== details.url) return;
+    await sendToastToTab(details.tabId, {
+      type: "URL_CHECKER_ENABLE_RUNTIME_GUARD",
+      guard
+    });
+  });
+}
 
 chrome.contextMenus.onClicked.addListener(async (info, tab) => {
   const tabId = tab?.id || null;
@@ -505,6 +564,11 @@ chrome.tabs.onRemoved.addListener(async (tabId) => {
     delete tabLatestNavUrl[key];
     await chrome.storage.session.set({ tabLatestNavUrl });
   }
+  const { tabRuntimeGuards = {} } = await chrome.storage.session.get("tabRuntimeGuards");
+  if (key in tabRuntimeGuards) {
+    delete tabRuntimeGuards[key];
+    await chrome.storage.session.set({ tabRuntimeGuards });
+  }
 });
 
 chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
@@ -526,6 +590,33 @@ chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
     (async () => {
       await removeSyncBlockRule(message.url);
       sendResponse({ ok: true });
+    })();
+    return true;
+  }
+
+  if (message?.type === "URL_CHECKER_TRUST_DOMAIN" && message.url) {
+    if (!senderUrl.startsWith(warningPagePrefix)) {
+      sendResponse({ ok: false, error: "Forbidden sender" });
+      return false;
+    }
+    (async () => {
+      try {
+        const host = new URL(message.url).hostname.toLowerCase().replace(/\.+$/, "");
+        if (!host) {
+          sendResponse({ ok: false, error: "Invalid URL host" });
+          return;
+        }
+        const { userAllowlistDomains = [] } = await chrome.storage.local.get("userAllowlistDomains");
+        if (!userAllowlistDomains.includes(host)) {
+          await chrome.storage.local.set({
+            userAllowlistDomains: [...userAllowlistDomains, host]
+          });
+        }
+        await removeSyncBlockRule(message.url);
+        sendResponse({ ok: true, domain: host });
+      } catch (_err) {
+        sendResponse({ ok: false, error: "Failed to trust domain" });
+      }
     })();
     return true;
   }

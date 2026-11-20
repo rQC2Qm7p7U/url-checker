@@ -23,6 +23,9 @@
       padding: 28px;
       box-shadow: 0 25px 50px -12px rgba(0, 0, 0, 0.7);
     }
+    .warn-box.soft-warn {
+      border-color: #f59e0b;
+    }
     .badge {
       display: inline-block;
       background: rgba(239, 68, 68, 0.25);
@@ -31,6 +34,20 @@
       padding: 4px 12px;
       border-radius: 8px;
       margin-bottom: 12px;
+    }
+    .warn-box.soft-warn .badge {
+      background: rgba(245, 158, 11, 0.22);
+      color: #fcd34d;
+    }
+    .reasons-list {
+      margin: 8px 0 14px 0;
+      padding-left: 20px;
+      color: #cbd5e1;
+      font-size: 13.5px;
+      line-height: 1.5;
+    }
+    .reasons-list:empty {
+      display: none;
     }
     h1 {
       font-size: 22px;
@@ -79,18 +96,25 @@
       color: #94a3b8;
       border-color: #334155;
     }
+    .btn-trust {
+      background: rgba(245, 158, 11, 0.14);
+      color: #fcd34d;
+      border-color: #b45309;
+    }
   </style>
 </head>
 <body>
-  <div class="warn-box">
+  <div id="warnBox" class="warn-box">
     <span id="verdictBadge" class="badge">CRITICAL RISK</span>
-    <h1>🛑 Опасная ссылка заблокирована URL Checker</h1>
+    <h1 id="warnTitle">🛑 Опасная ссылка заблокирована URL Checker</h1>
     <code id="blockedUrl" class="url-code"></code>
     <p id="summaryText"></p>
+    <ul id="reasonsList" class="reasons-list"></ul>
     <div class="actions">
       <button id="goBackBtn" type="button" class="btn-safe">← Вернуться в безопасность</button>
       <a id="openReportLink" class="btn btn-report" target="_blank" rel="noopener">Открыть полный отчет</a>
       <button id="proceedAnywayBtn" type="button" class="btn-proceed">Все равно перейти (на свой риск)</button>
+      <button id="trustDomainBtn" type="button" class="btn-trust">Доверять этому домену</button>
     </div>
   </div>
   <script src="warning.js"></script>

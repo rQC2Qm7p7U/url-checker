@@ -7,11 +7,15 @@
   const { warningPayloads = {} } = await chrome.storage.session.get("warningPayloads");
   const entry = warningId ? warningPayloads[warningId] : null;
 
+  const warnBox = document.getElementById("warnBox");
+  const warnTitle = document.getElementById("warnTitle");
   const verdictBadge = document.getElementById("verdictBadge");
   const blockedUrlEl = document.getElementById("blockedUrl");
   const summaryTextEl = document.getElementById("summaryText");
+  const reasonsListEl = document.getElementById("reasonsList");
   const openReportLink = document.getElementById("openReportLink");
   const proceedBtn = document.getElementById("proceedAnywayBtn");
+  const trustBtn = document.getElementById("trustDomainBtn");
 
   if (!entry) {
     verdictBadge.textContent = "НЕДЕЙСТВИТЕЛЬНОЕ ПРЕДУПРЕЖДЕНИЕ";
@@ -20,7 +24,17 @@
       "Страница предупреждения открыта без валидного идентификатора сессии URL Checker.";
     openReportLink.href = chrome.runtime.getURL("dashboard.html");
     proceedBtn.disabled = true;
+    if (trustBtn) trustBtn.disabled = true;
     return;
+  }
+
+  const isSoftWarn = entry.action_mode === "soft_warn";
+  if (isSoftWarn) {
+    warnBox?.classList.add("soft-warn");
+    if (warnTitle) {
+      warnTitle.textContent = "⚠️ Подозрительная страница — требуется подтверждение";
+    }
+    proceedBtn.textContent = "Открыть один раз";
   }
 
   let safeHttpUrl = "";
@@ -33,9 +47,17 @@
     safeHttpUrl = "";
   }
 
-  verdictBadge.textContent = `${entry.verdict} • Риск ${entry.score}/100`;
+  verdictBadge.textContent = `${entry.verdict} • Риск ${entry.score}/100${isSoftWarn ? " • Эвристика" : ""}`;
   blockedUrlEl.textContent = safeHttpUrl || "(недопустимый или заблокированный URL)";
   summaryTextEl.textContent = entry.summary || "Обнаружены признаки фишинга или вредоносного кода.";
+  if (reasonsListEl && Array.isArray(entry.top_findings)) {
+    reasonsListEl.replaceChildren();
+    for (const title of entry.top_findings.slice(0, 3)) {
+      const li = document.createElement("li");
+      li.textContent = String(title);
+      reasonsListEl.appendChild(li);
+    }
+  }
   openReportLink.href = entry.scan_id
     ? chrome.runtime.getURL(`dashboard.html?scan_id=${encodeURIComponent(entry.scan_id)}`)
     : chrome.runtime.getURL("dashboard.html");
@@ -43,6 +65,7 @@
   if (!safeHttpUrl) {
     proceedBtn.disabled = true;
     proceedBtn.textContent = "Переход заблокирован (недопустимая схема)";
+    if (trustBtn) trustBtn.disabled = true;
   }
 
   document.getElementById("goBackBtn").addEventListener("click", () => {
@@ -67,5 +90,20 @@
       // Ignore
     }
     window.location.href = safeHttpUrl;
+  });
+
+  trustBtn?.addEventListener("click", async () => {
+    if (!safeHttpUrl) return;
+    try {
+      const resp = await chrome.runtime.sendMessage({
+        type: "URL_CHECKER_TRUST_DOMAIN",
+        url: safeHttpUrl
+      });
+      if (resp?.ok) {
+        window.location.href = safeHttpUrl;
+      }
+    } catch (_e) {
+      // Ignore
+    }
   });
 })();

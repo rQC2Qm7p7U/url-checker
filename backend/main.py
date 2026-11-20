@@ -20,7 +20,7 @@ from typing import Optional
 
 from backend.analyzers.dom_analyzer import analyze_dom
 from backend.analyzers.js_analyzer import analyze_js
-from backend.analyzers.scorer import compute_contextual_risk
+from backend.analyzers.scorer import compute_contextual_risk, compute_recommended_action
 from backend.analyzers.url_analyzer import analyze_url
 from backend.analyzers.web3_analyzer import analyze_web3
 from backend.fetcher import is_aiodns_available, safe_fetch_page
@@ -777,6 +777,7 @@ async def execute_scan(req: ScanRequest, hop_fetcher=None) -> ScanReport:
         ssl_cert_age_hours=fetch_res.ssl_cert_age_hours,
     )
 
+    recommended_action = compute_recommended_action(verdict, risk_score, sorted_findings)
     duration_ms = int((time.perf_counter() - started) * 1000)
     now_iso = datetime.datetime.now(datetime.timezone.utc).isoformat()
 
@@ -790,6 +791,7 @@ async def execute_scan(req: ScanRequest, hop_fetcher=None) -> ScanReport:
         risk_score=risk_score,
         verdict=verdict,
         summary=summary,
+        recommended_action=recommended_action,
         network=NetworkInfo(
             status_code=fetch_res.status_code,
             content_type=fetch_res.content_type,
