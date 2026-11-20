@@ -97,6 +97,20 @@ EXCLUDED_UGC_AND_SHORTENERS: set[str] = {
     "pastebin.com",
     "telegraph.ph",
     "telegra.ph",
+    "duckdns.org",
+    "ddns.net",
+    "hopto.org",
+    "no-ip.org",
+    "zapto.org",
+    "r2.dev",
+    "ipfs.io",
+    "dweb.link",
+    "cloudflare-ipfs.com",
+    "b-cdn.net",
+    "backblazeb2.com",
+    "digitaloceanspaces.com",
+    "blob.core.windows.net",
+    "storage.yandexcloud.net",
 }
 
 

@@ -156,6 +156,25 @@ USER_CONTENT_AND_TUNNEL_HOSTS = (
     "wixsite.com",
 )
 
+# Бесплатные DDNS, публичные объектные бакеты и IPFS-шлюзы:
+# в одиночку дают низкий риск (SAFE, 12 баллов), но служат усилителем в связке с формой входа или Web3.
+DDNS_AND_CLOUD_BUCKET_HOSTS = (
+    "duckdns.org",
+    "ddns.net",
+    "hopto.org",
+    "no-ip.org",
+    "zapto.org",
+    "r2.dev",
+    "ipfs.io",
+    "dweb.link",
+    "cloudflare-ipfs.com",
+    "b-cdn.net",
+    "backblazeb2.com",
+    "digitaloceanspaces.com",
+    "blob.core.windows.net",
+    "storage.yandexcloud.net",
+)
+
 REDIRECT_PARAM_NAMES = {
     "redirect",
     "redirect_uri",
@@ -226,6 +245,7 @@ class UrlAnalysisResult:
     is_trusted_domain: bool = False
     impersonated_brand: str = ""
     has_suspicious_tld_or_host: bool = False
+    has_cross_domain_redirect: bool = False
 
 
 def get_public_suffix(hostname: str) -> str:
@@ -278,7 +298,7 @@ def is_trusted_hostname(hostname: str) -> bool:
     host = (hostname or "").lower().strip(".")
     if not host:
         return False
-    for ugc_host in USER_CONTENT_AND_TUNNEL_HOSTS:
+    for ugc_host in (*USER_CONTENT_AND_TUNNEL_HOSTS, *DDNS_AND_CLOUD_BUCKET_HOSTS):
         if host == ugc_host or host.endswith("." + ugc_host):
             return False
     if host in EXACT_TRUSTED_HOSTS:
@@ -615,8 +635,10 @@ def analyze_url(target_url: str, final_url: str, redirect_chain: list[str]) -> U
             )
         )
 
+    matched_ugc_tunnel = False
     for ugc_host in USER_CONTENT_AND_TUNNEL_HOSTS:
         if hostname == ugc_host or hostname.endswith("." + ugc_host):
+            matched_ugc_tunnel = True
             res.has_suspicious_tld_or_host = True
             res.findings.append(
                 Finding(
@@ -633,6 +655,26 @@ def analyze_url(target_url: str, final_url: str, redirect_chain: list[str]) -> U
                 )
             )
             break
+
+    if not matched_ugc_tunnel:
+        for ddns_host in DDNS_AND_CLOUD_BUCKET_HOSTS:
+            if hostname == ddns_host or hostname.endswith("." + ddns_host):
+                res.has_suspicious_tld_or_host = True
+                res.findings.append(
+                    Finding(
+                        id="URL_DDNS_OR_CLOUD_BUCKET",
+                        category="network",
+                        severity="low",
+                        score_impact=12,
+                        title=f"Динамический DNS / облачный бакет или IPFS-шлюз ({ddns_host})",
+                        description=(
+                            f"Хост '{hostname}' использует бесплатный DDNS, облачное хранилище или IPFS-шлюз ({ddns_host}). "
+                            "Сам по себе ресурс может быть легитимным, но в сочетании с формой входа или Web3 это высокий риск."
+                        ),
+                        evidence=hostname,
+                    )
+                )
+                break
 
     if not res.is_trusted_domain and not is_ip_host:
         reg_domain = get_registrable_domain(decoded_hostname)
@@ -719,6 +761,14 @@ def analyze_url(target_url: str, final_url: str, redirect_chain: list[str]) -> U
 
     if open_redirect_finding is not None:
         res.findings.append(open_redirect_finding)
+
+    # Проверяем, произошёл ли кросс-доменный HTTP-редирект (исходный eTLD+1 != конечный eTLD+1)
+    start_host = (parsed_target.hostname or "").lower()
+    if start_host and hostname:
+        start_reg = get_registrable_domain(start_host)
+        final_reg = get_registrable_domain(hostname)
+        if start_reg and final_reg and start_reg != final_reg:
+            res.has_cross_domain_redirect = True
 
     if len(redirect_chain) >= 3:
         res.findings.append(

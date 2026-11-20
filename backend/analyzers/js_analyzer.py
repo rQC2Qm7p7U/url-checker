@@ -28,6 +28,28 @@ _AUTO_DOWNLOAD_TRIGGER_RE = re.compile(
     re.IGNORECASE,
 )
 
+# 2.5. HTML Smuggling: сборка бинарного файла/архива в памяти из Base64 (atob + Uint8Array + Blob + createObjectURL)
+_SMUGGLING_DECODE_RE = re.compile(
+    r"""(?:atob\s*\([\s\S]{0,400}(?:Uint8Array|charCodeAt|ArrayBuffer)|(?:Uint8Array|charCodeAt|ArrayBuffer)[\s\S]{0,400}atob\s*\()""",
+    re.IGNORECASE,
+)
+_SMUGGLING_BLOB_URL_RE = re.compile(
+    r"""new\s+Blob\s*\([\s\S]{0,300}(?:createObjectURL\s*\(|msSaveOrOpenBlob)""",
+    re.IGNORECASE,
+)
+_SMUGGLING_DANGEROUS_MIME_RE = re.compile(
+    r"""['"](?:application/(?:octet-stream|zip|x-zip-compressed|x-msdownload|x-iso9660-image|x-rar-compressed|x-7z-compressed|hta|x-sh|vnd\.microsoft\.portable-executable))['"]""",
+    re.IGNORECASE,
+)
+_SMUGGLING_ARCHIVE_DOWNLOAD_RE = re.compile(
+    r"""\.download\s*=\s*['"`][^'"`\s]{1,120}\.(?:iso|img|zip|rar|7z|exe|msi|dmg|pkg|lnk|hta|vbs|js|svg|html|htm)['"`]""",
+    re.IGNORECASE,
+)
+_SMUGGLING_AUTO_CLICK_RE = re.compile(
+    r"""(?:\.click\s*\(\s*\)|msSaveOrOpenBlob\s*\()""",
+    re.IGNORECASE,
+)
+
 # 3. Сигнатуры обфускаторов: различаем простой массив _0x (12 баллов low) и ротатор/декодер javascript-obfuscator (32 балла high)
 _OBFUSCATOR_HEX_ARRAY_RE = re.compile(
     r"""(?:var|let|const|function)\s+_0x[a-f0-9]{2,8}\s*=\s*\[(?:\s*['"][^'"]+['"]\s*,?){3,}""",
@@ -165,10 +187,32 @@ def analyze_js(
             )
         )
 
-    # Остальные эвристики (обфускация, eval, serviceWorker) пропускаются для доверенных доменов,
+    # Остальные эвристики (обфускация, eval, serviceWorker, HTML Smuggling) пропускаются для доверенных доменов,
     # чтобы не шуметь на сложных бандлах github.com / google.com
     if is_trusted_domain:
         return res
+
+    # 2.5. HTML Smuggling (сборка бинарника/архива в памяти через atob + Uint8Array + Blob + createObjectURL)
+    if _SMUGGLING_DECODE_RE.search(combined_js) and _SMUGGLING_BLOB_URL_RE.search(combined_js):
+        smug_mime = _SMUGGLING_DANGEROUS_MIME_RE.search(combined_js)
+        smug_dl = _SMUGGLING_ARCHIVE_DOWNLOAD_RE.search(combined_js)
+        smug_click = _SMUGGLING_AUTO_CLICK_RE.search(combined_js)
+        if (smug_mime and smug_click) or (smug_dl and smug_click):
+            evidence_part = (smug_dl or smug_mime).group(0)[:160]  # type: ignore[union-attr]
+            res.findings.append(
+                Finding(
+                    id="JS_HTML_SMUGGLING",
+                    category="exploit_js",
+                    severity="high",
+                    score_impact=55,
+                    title="Атака HTML Smuggling (скрытая сборка и выгрузка файла из памяти браузера)",
+                    description=(
+                        "Скрипт декодирует встроенный бинарный буфер (Base64 -> Uint8Array -> Blob) и программно "
+                        "инициирует скачивание архива или исполняемого файла в обход сетевых фильтров."
+                    ),
+                    evidence=f"atob+Uint8Array+Blob+createObjectURL | {evidence_part}",
+                )
+            )
 
     # 3. Сигнатуры обфускаторов (_0x, Packer, JSFuck)
     hex_arr = _OBFUSCATOR_HEX_ARRAY_RE.search(combined_js)

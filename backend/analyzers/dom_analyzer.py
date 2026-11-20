@@ -25,6 +25,42 @@ _DISCORD_WEBHOOK_RE = re.compile(
     re.IGNORECASE,
 )
 
+_SLACK_WEBHOOK_RE = re.compile(
+    r"""(?:https?://)?hooks\.slack\.com/services/T[A-Z0-9]{7,}/B[A-Z0-9]{7,}/[A-Za-z0-9]{18,}""",
+    re.IGNORECASE,
+)
+
+# Сторонние конструкторы форм и webhook-приёмники — легитимны для контактных форм,
+# но в паре с полем пароля или seed-фразой являются гарантированной эксфильтрацией.
+_THIRD_PARTY_EXFIL_WEBHOOK_RE = re.compile(
+    r"""(?:https?://(?:docs\.google\.com/forms/(?:u/\d+/)?d/e/[^'"`\s]+/formResponse|webhook\.site/[A-Za-z0-9-]+|[a-z0-9-]+\.m\.pipedream\.net|api\.emailjs\.com/api/v1\.0/email/send|api\.web3forms\.com/submit|getform\.io/f/[A-Za-z0-9_-]+|usebasin\.com/f/[A-Za-z0-9_-]+|submit-form\.com/[A-Za-z0-9_-]+|formsubmit\.co/[^'"`\s]+|formspree\.io/f/[A-Za-z0-9_-]+))""",
+    re.IGNORECASE,
+)
+
+_LOGIN_INTENT_RE = re.compile(
+    r"""\b(?:sign\s*in|log\s*in|login|signin|verify\s+(?:your\s+)?(?:account|identity)|account\s+verification|two[\s-]*factor|2fa|one[\s-]*time\s*code|\botp\b|sms\s*code|войти|вход\s+в\s+(?:аккаунт|личный\s+кабинет|систему)|авторизац|код\s+подтверждения|подтвердите\s+(?:вход|аккаунт))\b""",
+    re.IGNORECASE,
+)
+
+_NEWSLETTER_INTENT_RE = re.compile(
+    r"""\b(?:newsletter|subscribe|subscription|mailing\s*list|подписаться\s+на|рассылк|новости\s+на\s+почту)\b""",
+    re.IGNORECASE,
+)
+
+_FIRST_STEP_INPUT_HINT_RE = re.compile(
+    r"""(?:email|e-mail|login|user(?:name)?|account|phone|tel|mobile|otp|code|verification|sms|passcode|token)""",
+    re.IGNORECASE,
+)
+
+# Эксклюзивные CDN/ассеты страниц входа крупных брендов (используются AiTM / Evilginx и клонами)
+_EXCLUSIVE_BRAND_LOGIN_ASSET_DOMAINS: dict[str, str] = {
+    "aadcdn.msftauth.net": "microsoft",
+    "logincdn.msauth.net": "microsoft",
+    "aadcdn.msauth.net": "microsoft",
+    "paypalobjects.com": "paypal",
+    "esia.gosuslugi.ru": "gosuslugi",
+}
+
 _SEED_KEYWORDS_RE = re.compile(
     r"""\b(?:seed\s*phrase|recovery\s*phrase|secret\s*recovery|mnemonic|12[\s-]*words|24[\s-]*words|private\s*key|сид[\s-]*фраз|мнемоническ|секретн[а-я]+\s*фраз)\b""",
     re.IGNORECASE,
@@ -217,6 +253,35 @@ def _is_uniform_seed_grid(inputs_list: list) -> bool:
     return all_same_name or (uniform_slot_hits >= int(n * 0.6))
 
 
+def _match_official_brand_for_url(raw_url: str, page_reg_domain: str, include_exclusive_cdn: bool = False) -> tuple[str, str]:
+    """
+    Возвращает (brand, host), если URL указывает на официальный домен защищаемого бренда
+    (или эксклюзивный login-CDN бренда), не совпадающий с текущим page_reg_domain.
+    """
+    s = (raw_url or "").strip()
+    if not s or not s.lower().startswith(("http://", "https://", "//")):
+        return "", ""
+    if s.startswith("//"):
+        s = "https:" + s
+    parsed = urllib.parse.urlsplit(s)
+    host = (parsed.hostname or "").lower().strip(".")
+    if not host:
+        return "", ""
+    reg = get_registrable_domain(host)
+    if not reg or (page_reg_domain and reg == page_reg_domain):
+        return "", ""
+    if include_exclusive_cdn:
+        for cdn_host, cdn_brand in _EXCLUSIVE_BRAND_LOGIN_ASSET_DOMAINS.items():
+            if host == cdn_host or host.endswith("." + cdn_host):
+                official_set = BRAND_OFFICIAL_DOMAINS.get(cdn_brand, set())
+                if page_reg_domain not in official_set:
+                    return cdn_brand, host
+    for brand, official_set in BRAND_OFFICIAL_DOMAINS.items():
+        if reg in official_set and page_reg_domain not in official_set:
+            return brand, host
+    return "", ""
+
+
 def _is_benign_hidden_iframe_src(raw_src: str, final_url: str, page_reg_domain: str) -> bool:
     """Возвращает True для пустых/служебных, same-site или доверенных инфраструктурных <iframe>."""
     s = (raw_src or "").strip()
@@ -251,6 +316,8 @@ class DomAnalysisResult:
     stats: DomStats = field(default_factory=DomStats)
     claimed_brand_in_title: str = ""
     has_suspicious_password_mechanic: bool = False
+    has_first_step_login_form: bool = False
+    has_aitm_indicator: bool = False
 
 
 def _extract_css_rules_metadata(doc) -> tuple[set[str], set[str], bool, set[str], set[str], bool]:
@@ -400,6 +467,20 @@ def analyze_dom(
                 title="Эксфильтрация данных через Discord Webhook",
                 description="Страница отправляет собранные данные напрямую во внешний Discord-канал через вебхук.",
                 evidence=discord_match.group(0)[:200],
+            )
+        )
+
+    slack_match = _SLACK_WEBHOOK_RE.search(normalized_full_source)
+    if slack_match:
+        res.findings.append(
+            Finding(
+                id="DOM_EXFIL_SLACK_WEBHOOK",
+                category="phishing",
+                severity="critical",
+                score_impact=60,
+                title="Эксфильтрация данных через Slack Incoming Webhook",
+                description="В клиентском коде страницы обнаружен секретный URL входящего Slack Webhook для отправки данных.",
+                evidence=slack_match.group(0)[:200],
             )
         )
 
@@ -613,6 +694,128 @@ def analyze_dom(
                 )
             )
 
+    # 2.5. Сторонние webhook-приёмники / конструкторы форм (Google Forms, Webhook.site, Pipedream, EmailJS, Web3Forms)
+    # строго в паре с полем пароля или seed-фразой (обычные контактные формы дают 0 баллов!)
+    if not is_trusted_domain and (res.stats.password_inputs > 0 or res.stats.seed_phrase_inputs > 0):
+        tp_exfil = _THIRD_PARTY_EXFIL_WEBHOOK_RE.search(normalized_full_source)
+        if tp_exfil:
+            res.has_suspicious_password_mechanic = True
+            res.findings.append(
+                Finding(
+                    id="DOM_EXFIL_THIRD_PARTY_WEBHOOK",
+                    category="phishing",
+                    severity="critical",
+                    score_impact=55,
+                    title="Отправка учетных данных через внешний webhook / конструктор форм",
+                    description=(
+                        "На странице с полем пароля или seed-фразой обнаружена отправка данных в сторонний "
+                        "сервис сбора форм или вебхуков (Google Forms, Webhook.site, Pipedream, EmailJS и др.)."
+                    ),
+                    evidence=tp_exfil.group(0)[:200],
+                )
+            )
+
+    # 2.6. Контекстная детекция 1-го шага входа (email / tel / OTP без поля пароля):
+    # сама по себе даёт 0 баллов, но активирует проверки бренда и AiTM (отсекает рассылки newsletter/subscribe)
+    if res.stats.password_inputs == 0 and not is_trusted_domain:
+        has_first_step_input = False
+        for inp in all_inputs:
+            if inp.tag != "input":
+                continue
+            itype = inp.get("type", "text").lower()
+            ac = inp.get("autocomplete", "").lower()
+            hints = " ".join(inp.get(a, "") for a in ("name", "id", "placeholder", "aria-label"))
+            if (
+                itype in {"email", "tel"}
+                or ac in {"username", "email", "tel", "one-time-code"}
+                or (itype in {"text", ""} and _FIRST_STEP_INPUT_HINT_RE.search(hints))
+            ):
+                has_first_step_input = True
+                break
+        if has_first_step_input:
+            title_el = doc.find("title")
+            t_txt = title_el.get_text(" ", strip=True) if title_el else ""
+            ctl_txt = " ".join(
+                el.get_text(" ", strip=True) for el in doc.find_all(["h1", "h2", "h3", "button", "label"])
+            )
+            intent_blob = f"{t_txt} {ctl_txt}"
+            if _LOGIN_INTENT_RE.search(intent_blob) and not _NEWSLETTER_INTENT_RE.search(intent_blob):
+                res.has_first_step_login_form = True
+
+    # 2.7. Детекция AiTM / Evilginx (прокси-фишинг): несоответствие canonical / og:url / base href
+    # или эксклюзивных login-CDN брендов текущему домену при наличии формы входа
+    has_any_login_form = (
+        res.stats.password_inputs > 0
+        or res.stats.seed_phrase_inputs > 0
+        or res.has_first_step_login_form
+    )
+    if not is_trusted_domain and has_any_login_form:
+        aitm_brand = ""
+        aitm_evidence = ""
+
+        for link in doc.find_all("link"):
+            rel_val = link.get("rel", "").lower()
+            href_val = link.get("href", "").strip()
+            if not href_val:
+                continue
+            if "canonical" in rel_val:
+                b, h = _match_official_brand_for_url(href_val, page_reg_domain, include_exclusive_cdn=False)
+                if b:
+                    aitm_brand, aitm_evidence = b, f'<link rel="canonical" href="{href_val[:140]}">'
+                    break
+            elif "icon" in rel_val or "stylesheet" in rel_val:
+                b, h = _match_official_brand_for_url(href_val, page_reg_domain, include_exclusive_cdn=True)
+                if b and h and any(h == c or h.endswith("." + c) for c in _EXCLUSIVE_BRAND_LOGIN_ASSET_DOMAINS):
+                    aitm_brand, aitm_evidence = b, f'<link rel="{rel_val}" href="{href_val[:140]}">'
+                    break
+
+        if not aitm_brand:
+            for base_node in doc.find_all("base"):
+                b_href = base_node.get("href", "").strip()
+                b, _h = _match_official_brand_for_url(b_href, page_reg_domain, include_exclusive_cdn=False)
+                if b:
+                    aitm_brand, aitm_evidence = b, f'<base href="{b_href[:140]}">'
+                    break
+
+        if not aitm_brand:
+            for meta in doc.find_all("meta"):
+                if meta.get("property", "").strip().lower() == "og:url":
+                    og_val = meta.get("content", "").strip()
+                    b, _h = _match_official_brand_for_url(og_val, page_reg_domain, include_exclusive_cdn=False)
+                    if b:
+                        aitm_brand, aitm_evidence = b, f'<meta property="og:url" content="{og_val[:140]}">'
+                        break
+
+        if not aitm_brand:
+            for asset_node in doc.find_all(["img", "script"]):
+                src_val = asset_node.get("src", "").strip()
+                if not src_val:
+                    continue
+                b, h = _match_official_brand_for_url(src_val, page_reg_domain, include_exclusive_cdn=True)
+                if b and h and any(h == c or h.endswith("." + c) for c in _EXCLUSIVE_BRAND_LOGIN_ASSET_DOMAINS):
+                    aitm_brand, aitm_evidence = b, f'<{asset_node.tag} src="{src_val[:140]}">'
+                    break
+
+        if aitm_brand:
+            res.has_aitm_indicator = True
+            res.has_suspicious_password_mechanic = True
+            if not res.claimed_brand_in_title:
+                res.claimed_brand_in_title = aitm_brand
+            res.findings.append(
+                Finding(
+                    id="DOM_AITM_BRAND_CANONICAL_MISMATCH",
+                    category="phishing",
+                    severity="critical",
+                    score_impact=55,
+                    title=f"Признак AiTM / прокси-фишинга бренда '{aitm_brand.upper()}' (несоответствие canonical/ассетов)",
+                    description=(
+                        f"Страница входа открыта на чужом домене '{page_host}', но её метаданные "
+                        f"(canonical / og:url / base href или login-CDN) указывают на официальный сервис '{aitm_brand.upper()}'."
+                    ),
+                    evidence=aitm_evidence,
+                )
+            )
+
     # 3. Детекция Browser-in-the-Browser (BitB) атак
     has_bitb = False
     if not is_trusted_domain:
@@ -718,6 +921,7 @@ def analyze_dom(
     has_credential_context = (
         res.stats.password_inputs > 0
         or res.stats.seed_phrase_inputs > 0
+        or res.has_first_step_login_form
         or has_bitb
     )
     if not is_trusted_domain:

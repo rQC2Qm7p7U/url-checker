@@ -124,6 +124,7 @@ def compute_contextual_risk(
 
     # Контекстные комбинированные правила (Compound Multipliers)
     has_password_or_seed = dom_res.stats.password_inputs > 0 or dom_res.stats.seed_phrase_inputs > 0
+    has_first_step_login = dom_res.has_first_step_login_form
     has_brand_spoof = bool(url_res.impersonated_brand or dom_res.claimed_brand_in_title)
     is_young_domain = domain_age_days is not None and domain_age_days <= 30
     is_fresh_tls_cert = ssl_cert_age_hours is not None and ssl_cert_age_hours <= 48
@@ -133,6 +134,7 @@ def compute_contextual_risk(
         and ssl_valid is True
         and not url_res.has_suspicious_tld_or_host
         and not has_brand_spoof
+        and not dom_res.has_aitm_indicator
     )
 
     # Свежий TLS-сертификат (<= 48 ч) — вспомогательный сигнал риска на недоверенном незрелом сайте
@@ -158,16 +160,23 @@ def compute_contextual_risk(
             )
         )
 
-    # Комбинация 1: Форма ввода учетных данных на недоверенном домене + любой признак подделки/обфускации/эксфильтрации
-    if has_password_or_seed and not url_res.is_trusted_domain and (
+    # Комбинация 1: Форма ввода учетных данных (или 1-й шаг логина с признаком подделки/AiTM) на недоверенном домене
+    is_password_phish = has_password_or_seed and (
         has_brand_spoof
         or dom_res.has_suspicious_password_mechanic
+        or dom_res.has_aitm_indicator
         or url_res.has_suspicious_tld_or_host
         or ssl_valid is False
         or is_young_domain
         or (is_fresh_tls_cert and domain_age_days is None)
         or (bool(unpack_res.unpacked_fragments) and not is_established_domain)
-    ):
+    )
+    is_first_step_phish = has_first_step_login and (
+        has_brand_spoof
+        or dom_res.has_aitm_indicator
+        or dom_res.has_suspicious_password_mechanic
+    )
+    if not url_res.is_trusted_domain and (is_password_phish or is_first_step_phish):
         brand_label = (url_res.impersonated_brand or dom_res.claimed_brand_in_title or "целевого сервиса").upper()
         all_findings.append(
             Finding(
@@ -177,10 +186,35 @@ def compute_contextual_risk(
                 score_impact=40,
                 title=f"Подтвержденная фишинговая атака (сбор учетных данных + признаки подделки {brand_label})",
                 description=(
-                    "Наличие формы ввода секретных данных (пароля / seed-фразы) в сочетании с имитацией бренда, "
-                    "маскировкой поля, отправкой на чужой хост или обфускацией указывает на фишинг."
+                    "Наличие формы входа (пароля / seed-фразы / 1-го шага авторизации) в сочетании с имитацией бренда, "
+                    "признаками AiTM, маскировкой поля, отправкой на чужой хост или обфускацией указывает на фишинг."
                 ),
-                evidence=f"Полей пароля: {dom_res.stats.password_inputs}, Seed-полей: {dom_res.stats.seed_phrase_inputs}",
+                evidence=(
+                    f"Полей пароля: {dom_res.stats.password_inputs}, Seed-полей: {dom_res.stats.seed_phrase_inputs}"
+                    + (", 1-й шаг входа" if has_first_step_login else "")
+                ),
+            )
+        )
+
+    # Комбинация 1.5: Кросс-доменный редирект на молодой домен (<= 30 дн.) с формой входа
+    if (
+        url_res.has_cross_domain_redirect
+        and is_young_domain
+        and not url_res.is_trusted_domain
+        and (has_password_or_seed or has_first_step_login)
+    ):
+        all_findings.append(
+            Finding(
+                id="COMPOUND_REDIRECT_TO_YOUNG_LOGIN",
+                category="compound",
+                severity="high",
+                score_impact=30,
+                title=f"Редирект со стороннего домена на молодой сайт ({domain_age_days} дн.) с формой входа",
+                description=(
+                    "Переход по ссылке перенаправил пользователя на другой свежезарегистрированный домен, "
+                    "запрашивающий учетные данные — типичная схема обхода фильтров через сокращатели и прокладки."
+                ),
+                evidence=f"Cross-domain redirect -> domain age {domain_age_days}d + login form",
             )
         )
 
