@@ -21,7 +21,26 @@ _ESTABLISHED_DOMAIN_NOISY_IDS = {
     "JS_FULLSCREEN_SPOOFING",
     "JS_SERVICE_WORKER_REGISTER",
     "URL_MULTI_HOP_REDIRECT",
+    "DOM_ANTI_INSPECTION",
 }
+
+# Индикаторы, которые НЕ подлежат мягкому потолку (soft-cap) даже на зрелом домене
+_MATURE_SOFT_CAP_BLOCKERS = frozenset(
+    {
+        "URL_PUNYCODE_HOMOGRAPH",
+        "URL_BRAND_TYPOSQUATTING",
+        "URL_OPEN_REDIRECT",
+        "DOM_HIDDEN_IFRAME",
+        "DOM_SVG_EMBEDDED_SCRIPT",
+        "DOM_DISGUISED_PASSWORD_INPUT",
+        "JS_DYNAMIC_PASSWORD_INPUT",
+        "DOM_CROSS_ORIGIN_PASSWORD",
+        "DOM_JS_CREDENTIAL_EXFIL",
+        "DOM_SUSPICIOUS_FORM_ACTION",
+        "DOM_CLICKFIX_USER_INSTRUCTION",
+        "DOM_TITLE_BRAND_MISMATCH",
+    }
+)
 
 # Высокоуверенные индикаторы подтверждённой атаки (фиды угроз, эксфильтрация, AiTM, ClickFix, Drainer, BitB, SSRF)
 HIGH_CONFIDENCE_FINDING_IDS = frozenset(
@@ -182,15 +201,79 @@ def compute_contextual_risk(
     # Контекстные комбинированные правила (Compound Multipliers)
     has_password_or_seed = dom_res.stats.password_inputs > 0 or dom_res.stats.seed_phrase_inputs > 0
     has_first_step_login = dom_res.has_first_step_login_form
-    has_brand_spoof = bool(url_res.impersonated_brand or dom_res.claimed_brand_in_title)
     is_young_domain = domain_age_days is not None and domain_age_days <= 30
     is_fresh_tls_cert = ssl_cert_age_hours is not None and ssl_cert_age_hours <= 48
-    is_established_domain = (
-        domain_age_days is not None
-        and domain_age_days >= 365
+
+    has_hard_attack_signal = (
+        any(f.id in HIGH_CONFIDENCE_FINDING_IDS for f in all_findings)
+        or has_password_or_seed
+        or has_first_step_login
+        or dom_res.has_suspicious_password_mechanic
+        or dom_res.has_aitm_indicator
+        or web3_res.touches_wallet_provider
+        or bool(ssrf_redirect_blocked)
+        or bool(direct_malware_download)
+        or bool(dom_res.claimed_brand_in_title)
+    )
+
+    is_reputable_mature_base = (
+        ((domain_age_days is not None and domain_age_days >= 365) or url_res.is_soft_reputable_domain)
         and ssl_valid is True
         and not url_res.has_suspicious_tld_or_host
-        and not has_brand_spoof
+    )
+
+    # Контекстное смягчение комбосквоттинга на зрелом/репутационном чистом домене:
+    # официальные продуктовые домены (whatsappbusiness.com, sberdevices.ru, googleblog.com и т.д.)
+    # имеют возраст >= 1 года, валидный TLS и не содержат форм кражи данных или вредоносного кода.
+    downgraded_combosquat = False
+    if is_reputable_mature_base and not has_hard_attack_signal:
+        has_typo_or_idn = any(f.id in {"URL_BRAND_TYPOSQUATTING", "URL_PUNYCODE_HOMOGRAPH"} for f in all_findings)
+        if not has_typo_or_idn:
+            for idx, finding in enumerate(all_findings):
+                if finding.id == "URL_BRAND_COMBOSQUATTING":
+                    all_findings[idx] = Finding(
+                        id=finding.id,
+                        category=finding.category,
+                        severity="low",
+                        score_impact=10,
+                        title=finding.title,
+                        description=(
+                            f"{finding.description} Домен зрелый/репутационный с валидным TLS и без признаков "
+                            "атаки на странице — риск снижен до информационного уровня."
+                        ),
+                        evidence=finding.evidence,
+                    )
+                    downgraded_combosquat = True
+
+    # Контекстный Quishing на молодом (<= 90 дн.) или подозрительном домене, даже если текста > 220 символов
+    if (
+        dom_res.has_qr_code_mention
+        and not url_res.is_trusted_domain
+        and not any(f.id == "DOM_QUISHING_OR_IMAGE_LURE" for f in all_findings)
+        and ((domain_age_days is not None and domain_age_days <= 90) or url_res.has_suspicious_tld_or_host)
+    ):
+        all_findings.append(
+            Finding(
+                id="DOM_QUISHING_OR_IMAGE_LURE",
+                category="phishing",
+                severity="medium",
+                score_impact=32,
+                title="Подозрение на Quishing (QR-код на молодом или подозрительном домене)",
+                description=(
+                    "На молодом домене или подозрительном хостинге обнаружено упоминание QR-кода — "
+                    "характерная техника Quishing для обхода почтовых и веб-фильтров."
+                ),
+                evidence=dom_res.qr_code_evidence or "QR code on young/suspicious host",
+            )
+        )
+
+    effective_brand_spoof = bool(
+        (url_res.impersonated_brand and not downgraded_combosquat) or dom_res.claimed_brand_in_title
+    )
+    has_brand_spoof = effective_brand_spoof
+    is_established_domain = (
+        is_reputable_mature_base
+        and not effective_brand_spoof
         and not dom_res.has_aitm_indicator
     )
 
@@ -308,11 +391,22 @@ def compute_contextual_risk(
     low_sum = min(25, sum(f.score_impact for f in sorted_findings if f.severity == "low"))
     total_score = min(100, high_med_sum + low_sum)
 
-    # Динамическое доверие по возрасту домена (RDAP >= 365 дней + валидный SSL):
-    # если на зрелом сайте нет НИ ОДНОГО высокоуверенного признака атаки (ClickFix, Exfil, Drainer, BitB,
-    # OpenPhish/URLhaus, подмены бренда и т.д.), шумные SPA-эвристики смягчаются до SAFE (<= 15).
-    if is_established_domain and sorted_findings and all(f.id in _ESTABLISHED_DOMAIN_NOISY_IDS for f in sorted_findings):
-        total_score = min(total_score, 15)
+    # Динамическое доверие по возрасту/репутации домена (RDAP >= 365 дн. или Tranco Top-100k + валидный SSL):
+    # 1) Если на зрелом чистом сайте есть только шумные SPA-эвристики или смягчённый комбосквоттинг -> SAFE (<= 15).
+    # 2) Если нет ни одного жёсткого поведенческого/репутационного индикатора атаки -> мягкий потолок (<= 35,
+    #    не выше SUSPICIOUS), чтобы случайная сумма косвенных эвристик не давала ложный DANGEROUS.
+    if is_established_domain and sorted_findings:
+        only_noisy_or_downgraded = all(
+            (f.id in _ESTABLISHED_DOMAIN_NOISY_IDS) or (f.id == "URL_BRAND_COMBOSQUATTING" and downgraded_combosquat)
+            for f in sorted_findings
+        )
+        if only_noisy_or_downgraded:
+            total_score = min(total_score, 15)
+        elif not has_hard_attack_signal and not any(
+            (f.id in HIGH_CONFIDENCE_FINDING_IDS or f.id in _MATURE_SOFT_CAP_BLOCKERS)
+            for f in sorted_findings
+        ):
+            total_score = min(total_score, 35)
 
     if total_score >= 80:
         verdict: VerdictLevel = "CRITICAL"

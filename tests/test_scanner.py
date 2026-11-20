@@ -2749,6 +2749,182 @@ class TestUrlCheckerEngine(unittest.TestCase):
                 self.assertTrue(poll_resp["ok"])
                 mock_reload.assert_not_called()
 
+    # =========================================================================
+    # 28. Системное подавление ложных срабатываний (SAN, контекстный комбосквоттинг,
+    #     контекстный Quishing, soft-cap для зрелых чистых доменов, Tranco Top-100k)
+    # =========================================================================
+    def test_systemic_fp_reduction_san_combosquat_quishing_softcap_and_tranco100k(self) -> None:
+        from backend.intel_feeds import IntelFeedsManager, intel_feeds
+
+        # 1) TLS SAN доказывает владение брендом (например, *.whatsapp.com + whatsappbusiness.com)
+        san_ok = analyze_url(
+            "https://click.messaging.metamail.com/?qs=123",
+            "https://whatsappbusiness.com/app",
+            ["https://click.messaging.metamail.com/?qs=123", "https://whatsappbusiness.com/app"],
+            tls_san_domains=["*.whatsapp.com", "whatsappbusiness.com"],
+        )
+        self.assertNotIn("URL_BRAND_COMBOSQUATTING", {f.id for f in san_ok.findings})
+        self.assertEqual(san_ok.impersonated_brand, "")
+
+        # Слишком широкий мультиарендный SAN (> 25 разных доменов) и UGC-хосты НЕ дают обход
+        wide_san = [f"tenant{i}.example{i}.com" for i in range(26)] + ["whatsapp.com", "whatsappbusiness.com"]
+        san_too_wide = analyze_url(
+            "https://whatsappbusiness.com/",
+            "https://whatsappbusiness.com/",
+            ["https://whatsappbusiness.com/"],
+            tls_san_domains=wide_san,
+        )
+        self.assertIn("URL_BRAND_COMBOSQUATTING", {f.id for f in san_too_wide.findings})
+
+        san_ugc = analyze_url(
+            "https://whatsapp-official.github.io/",
+            "https://whatsapp-official.github.io/",
+            ["https://whatsapp-official.github.io/"],
+            tls_san_domains=["whatsapp.com", "whatsapp-official.github.io"],
+        )
+        self.assertIn("URL_BRAND_COMBOSQUATTING", {f.id for f in san_ugc.findings})
+
+        # 2) Контекстный Quishing: богатый лендинг с "QR code" без приманки входа -> 0 баллов,
+        #    а страница с приманкой верификации / мало текста / молодой домен -> DOM_QUISHING_OR_IMAGE_LURE
+        rich_landing_html = (
+            "<html><body><h1>WhatsApp Business App</h1>"
+            "<p>Connect with customers easily using official business tools, product catalogs, "
+            "automated greeting messages, away messages, and quick replies designed for small and medium "
+            "companies around the world. Learn more about features and download the app.</p>"
+            '<img src="/img/download.png" alt="QR code"><p>Scan QR code to download on mobile.</p>'
+            "</body></html>"
+        )
+        dom_rich = analyze_dom("https://whatsappbusiness.com/", rich_landing_html, [], [], False)
+        self.assertNotIn("DOM_QUISHING_OR_IMAGE_LURE", {f.id for f in dom_rich.findings})
+        self.assertTrue(dom_rich.has_qr_code_mention)
+
+        quishing_lure_html = (
+            "<html><body><h1>Security Alert</h1>"
+            "<p>Your corporate account has been temporarily locked due to unusual activity. "
+            "To avoid permanent deactivation and restore access immediately, please scan the QR code below "
+            "to verify your account and complete two-factor authentication right now.</p>"
+            '<img src="/img/auth.png" alt="QR code">'
+            "</body></html>"
+        )
+        dom_lure = analyze_dom("https://example-portal.org/", quishing_lure_html, [], [], False)
+        self.assertIn("DOM_QUISHING_OR_IMAGE_LURE", {f.id for f in dom_lure.findings})
+
+        # 3) Реальный кейс whatsappbusiness.com (9 лет, валидный TLS, нет SAN-совпадения, есть "QR code",
+        #    нет форм входа и вредоносного JS) -> SAFE (<= 15), комбосквоттинг понижен до low
+        url_wa = analyze_url(
+            "https://click.messaging.metamail.com/?qs=abc",
+            "https://whatsappbusiness.com/",
+            ["https://click.messaging.metamail.com/?qs=abc", "https://whatsappbusiness.com/"],
+        )
+        js_wa = analyze_js(rich_landing_html, [], [], False)
+        web3_wa = analyze_web3(rich_landing_html, [], [], False)
+        unpack_wa = unpack_content("https://whatsappbusiness.com/", rich_landing_html, [])
+        score_wa, verdict_wa, _, findings_wa = compute_contextual_risk(
+            url_res=url_wa,
+            dom_res=dom_rich,
+            js_res=js_wa,
+            web3_res=web3_wa,
+            unpack_res=unpack_wa,
+            ssl_valid=True,
+            domain_age_days=3285,
+        )
+        self.assertEqual(verdict_wa, "SAFE")
+        self.assertLessEqual(score_wa, 15)
+        cs_finding = next((f for f in findings_wa if f.id == "URL_BRAND_COMBOSQUATTING"), None)
+        self.assertIsNotNone(cs_finding)
+        self.assertEqual(cs_finding.severity, "low")
+
+        # 4) Взломанный старый домен с комбосквоттингом + формой пароля -> CRITICAL (>= 80), не смягчается!
+        hacked_html = rich_landing_html.replace("</body>", '<form><input type="password" name="pw"></form></body>')
+        dom_hacked = analyze_dom("https://whatsappbusiness.com/", hacked_html, [], [], False)
+        score_hacked, verdict_hacked, _, findings_hacked = compute_contextual_risk(
+            url_res=url_wa,
+            dom_res=dom_hacked,
+            js_res=js_wa,
+            web3_res=web3_wa,
+            unpack_res=unpack_wa,
+            ssl_valid=True,
+            domain_age_days=3285,
+        )
+        self.assertEqual(verdict_hacked, "CRITICAL")
+        self.assertGreaterEqual(score_hacked, 80)
+        self.assertIn("COMPOUND_CREDENTIAL_PHISHING", {f.id for f in findings_hacked})
+
+        # 5) Молодой комбосквоттинг-домен (5 дн.) с "QR code" даже на длинном тексте -> DANGEROUS (>= 70)
+        score_young, verdict_young, _, findings_young = compute_contextual_risk(
+            url_res=url_wa,
+            dom_res=dom_rich,
+            js_res=js_wa,
+            web3_res=web3_wa,
+            unpack_res=unpack_wa,
+            ssl_valid=True,
+            domain_age_days=5,
+        )
+        self.assertIn("DOM_QUISHING_OR_IMAGE_LURE", {f.id for f in findings_young})
+        self.assertEqual(verdict_young, "DANGEROUS")
+        self.assertGreaterEqual(score_young, 70)
+
+        # 6) Soft-cap на зрелом чистом домене: сумма косвенных эвристик без жёстких индикаторов атаки <= 35 (не DANGEROUS)
+        meta_refresh_html = (
+            '<html><head><meta http-equiv="refresh" content="0; url=https://other-clean.example/page"></head>'
+            '<body oncontextmenu="return false"><h1>Redirecting...</h1></body></html>'
+        )
+        url_mature = analyze_url("https://mature-site.example/", "https://mature-site.example/", ["https://mature-site.example/"])
+        dom_mature = analyze_dom("https://mature-site.example/", meta_refresh_html, [], [], False)
+        score_cap, verdict_cap, _, _ = compute_contextual_risk(
+            url_res=url_mature,
+            dom_res=dom_mature,
+            js_res=analyze_js(meta_refresh_html, [], [], False),
+            web3_res=analyze_web3(meta_refresh_html, [], [], False),
+            unpack_res=unpack_content("https://mature-site.example/", meta_refresh_html, []),
+            ssl_valid=True,
+            domain_age_days=1500,
+        )
+        self.assertLessEqual(score_cap, 35)
+        self.assertNotEqual(verdict_cap, "DANGEROUS")
+        self.assertNotEqual(verdict_cap, "CRITICAL")
+
+        # 7) Tranco Top-100k мягкий репутационный буфер (отдельно от Top-10k полного доверия)
+        with tempfile.TemporaryDirectory() as tmpdir:
+            mgr = IntelFeedsManager(data_dir=Path(tmpdir))
+            mgr.set_in_memory_feeds(
+                tranco_domains={"top10k-site.com"},
+                tranco_soft_domains={"top100k-partner.com", "github.io"},
+            )
+            self.assertTrue(mgr.is_tranco_reputable_host("top10k-site.com", "top10k-site.com"))
+            self.assertFalse(mgr.is_tranco_reputable_host("top100k-partner.com", "top100k-partner.com"))
+            self.assertTrue(mgr.is_tranco_soft_reputable_domain("top100k-partner.com", "top100k-partner.com"))
+            self.assertFalse(mgr.is_tranco_soft_reputable_domain("evil.github.io", "github.io"))
+
+        orig_t = intel_feeds._tranco_domains
+        orig_ts = intel_feeds._tranco_soft_domains
+        try:
+            intel_feeds.set_in_memory_feeds(
+                tranco_domains={"google.com"},
+                tranco_soft_domains={"whatsappbusiness.com"},
+            )
+            url_soft = analyze_url(
+                "https://whatsappbusiness.com/",
+                "https://whatsappbusiness.com/",
+                ["https://whatsappbusiness.com/"],
+            )
+            self.assertFalse(url_soft.is_trusted_domain)
+            self.assertTrue(url_soft.is_soft_reputable_domain)
+            score_soft, verdict_soft, _, _ = compute_contextual_risk(
+                url_res=url_soft,
+                dom_res=dom_rich,
+                js_res=js_wa,
+                web3_res=web3_wa,
+                unpack_res=unpack_wa,
+                ssl_valid=True,
+                domain_age_days=None,
+            )
+            self.assertEqual(verdict_soft, "SAFE")
+            self.assertLessEqual(score_soft, 15)
+        finally:
+            intel_feeds._tranco_domains = orig_t
+            intel_feeds._tranco_soft_domains = orig_ts
+
 
 if __name__ == "__main__":
     unittest.main()

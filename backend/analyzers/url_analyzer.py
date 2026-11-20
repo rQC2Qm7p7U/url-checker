@@ -243,6 +243,7 @@ HOMOGLYPH_MAP = str.maketrans(
 class UrlAnalysisResult:
     findings: list[Finding] = field(default_factory=list)
     is_trusted_domain: bool = False
+    is_soft_reputable_domain: bool = False
     impersonated_brand: str = ""
     has_suspicious_tld_or_host: bool = False
     has_cross_domain_redirect: bool = False
@@ -294,18 +295,68 @@ def get_sld_label(hostname: str) -> str:
     return reg.split(".")[0]
 
 
+def _is_ugc_or_ddns_host(hostname: str) -> bool:
+    host = (hostname or "").lower().strip(".")
+    if not host:
+        return False
+    return any(
+        host == ugc_host or host.endswith("." + ugc_host)
+        for ugc_host in (*USER_CONTENT_AND_TUNNEL_HOSTS, *DDNS_AND_CLOUD_BUCKET_HOSTS)
+    )
+
+
+def _cert_san_proves_brand_ownership(
+    page_reg_domain: str,
+    official_set: set[str],
+    tls_san_domains: list[str] | None,
+) -> bool:
+    """
+    Криптографическая проверка родства доменов через CA-валидированный TLS-сертификат (SAN):
+    если один и тот же валидный сертификат одновременно выдан и на текущий домен, и на официальный
+    домен бренда (например, *.whatsapp.com + whatsappbusiness.com), оба домена принадлежат одному владельцу.
+    Ограничение <= 25 уникальных eTLD+1 защищает от гипотетических мультиарендных CDN-сертификатов.
+    """
+    if not page_reg_domain or not official_set or not tls_san_domains:
+        return False
+    if _is_ugc_or_ddns_host(page_reg_domain):
+        return False
+
+    san_reg_domains: set[str] = set()
+    for raw_san in tls_san_domains:
+        h = (raw_san or "").strip().lower().lstrip("*.").rstrip(".")
+        if not h or "." not in h or _is_ugc_or_ddns_host(h):
+            continue
+        reg = get_registrable_domain(h)
+        if reg:
+            san_reg_domains.add(reg)
+            if len(san_reg_domains) > 25:
+                return False
+
+    return page_reg_domain in san_reg_domains and bool(san_reg_domains & official_set)
+
+
 def is_trusted_hostname(hostname: str) -> bool:
     host = (hostname or "").lower().strip(".")
     if not host:
         return False
-    for ugc_host in (*USER_CONTENT_AND_TUNNEL_HOSTS, *DDNS_AND_CLOUD_BUCKET_HOSTS):
-        if host == ugc_host or host.endswith("." + ugc_host):
-            return False
+    if _is_ugc_or_ddns_host(host):
+        return False
     if host in EXACT_TRUSTED_HOSTS:
         return True
     from backend.intel_feeds import intel_feeds
 
     return intel_feeds.is_tranco_reputable_host(host, get_registrable_domain(host))
+
+
+def is_soft_reputable_hostname(hostname: str) -> bool:
+    host = (hostname or "").lower().strip(".")
+    if not host or _is_ugc_or_ddns_host(host):
+        return False
+    if host in EXACT_TRUSTED_HOSTS:
+        return True
+    from backend.intel_feeds import intel_feeds
+
+    return intel_feeds.is_tranco_soft_reputable_domain(host, get_registrable_domain(host))
 
 
 def _levenshtein(s1: str, s2: str) -> int:
@@ -474,7 +525,12 @@ def _normalize_skeleton(label: str) -> str:
     return s.translate(HOMOGLYPH_MAP)
 
 
-def analyze_url(target_url: str, final_url: str, redirect_chain: list[str]) -> UrlAnalysisResult:
+def analyze_url(
+    target_url: str,
+    final_url: str,
+    redirect_chain: list[str],
+    tls_san_domains: list[str] | None = None,
+) -> UrlAnalysisResult:
     res = UrlAnalysisResult()
     raw_stripped = target_url.strip()
     parsed_target = urllib.parse.urlsplit(raw_stripped)
@@ -584,6 +640,11 @@ def analyze_url(target_url: str, final_url: str, redirect_chain: list[str]) -> U
                             break
 
     res.is_trusted_domain = is_trusted_hostname(hostname) and (open_redirect_finding is None)
+    res.is_soft_reputable_domain = (
+        (res.is_trusted_domain or is_soft_reputable_hostname(hostname))
+        and (open_redirect_finding is None)
+        and not is_ip_host
+    )
 
     if is_ip_host and hostname not in {"127.0.0.1"}:
         res.has_suspicious_tld_or_host = True
@@ -689,6 +750,9 @@ def analyze_url(target_url: str, final_url: str, redirect_chain: list[str]) -> U
         tokens = [t for t in re.split(r"[-_.]", full_host_clean) if t]
 
         for brand, official_set in BRAND_OFFICIAL_DOMAINS.items():
+            if _cert_san_proves_brand_ownership(reg_domain, official_set, tls_san_domains):
+                continue
+
             if len(brand) >= 4 and reg_domain not in official_set and _matches_brand_combosquat(
                 brand, full_host_clean, tokens
             ):

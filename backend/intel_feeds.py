@@ -30,7 +30,8 @@ ALLOWED_FEED_URLS = {
     METAMASK_PHISHING_URL,
 }
 
-TRANCO_MAX_DOMAINS = 10_000
+TRANCO_TRUSTED_LIMIT = 10_000
+TRANCO_MAX_DOMAINS = 100_000
 THREAT_FEED_MAX_URLS = 50_000
 METAMASK_MAX_DOMAINS = 150_000
 MIN_TRANCO_DOMAINS = 500
@@ -312,6 +313,7 @@ class IntelFeedsManager:
         self._last_errors: dict[str, str] = {}
 
         self._tranco_domains: frozenset[str] = frozenset()
+        self._tranco_soft_domains: frozenset[str] = frozenset()
         self._openphish_urls: frozenset[str] = frozenset()
         self._urlhaus_urls: frozenset[str] = frozenset()
         self._metamask_domains: frozenset[str] = frozenset()
@@ -324,7 +326,8 @@ class IntelFeedsManager:
         self.load_from_disk()
 
     def load_from_disk(self) -> None:
-        tranco_set: set[str] = set()
+        tranco_trusted_set: set[str] = set()
+        tranco_soft_set: set[str] = set()
         openphish_set: set[str] = set()
         urlhaus_set: set[str] = set()
         metamask_set: set[str] = set()
@@ -350,7 +353,10 @@ class IntelFeedsManager:
                 for line in self.tranco_path.read_text(encoding="utf-8", errors="ignore").splitlines():
                     d = line.strip().lower()
                     if d and not _is_excluded_ugc_domain(d):
-                        tranco_set.add(d)
+                        if d not in tranco_soft_set:
+                            tranco_soft_set.add(d)
+                            if len(tranco_trusted_set) < TRANCO_TRUSTED_LIMIT:
+                                tranco_trusted_set.add(d)
             except Exception:
                 pass
 
@@ -382,7 +388,8 @@ class IntelFeedsManager:
                 pass
 
         with self._lock:
-            self._tranco_domains = frozenset(tranco_set)
+            self._tranco_domains = frozenset(tranco_trusted_set)
+            self._tranco_soft_domains = frozenset(tranco_soft_set)
             self._openphish_urls = frozenset(openphish_set)
             self._urlhaus_urls = frozenset(urlhaus_set)
             self._metamask_domains = frozenset(metamask_set)
@@ -394,12 +401,20 @@ class IntelFeedsManager:
         openphish_urls: Optional[set[str] | frozenset[str]] = None,
         urlhaus_urls: Optional[set[str] | frozenset[str]] = None,
         metamask_domains: Optional[set[str] | frozenset[str]] = None,
+        tranco_soft_domains: Optional[set[str] | frozenset[str]] = None,
     ) -> None:
         with self._lock:
             if tranco_domains is not None:
-                self._tranco_domains = frozenset(
+                cleaned = frozenset(
                     d.strip().lower() for d in tranco_domains if d and not _is_excluded_ugc_domain(d)
                 )
+                self._tranco_domains = cleaned
+                if tranco_soft_domains is None:
+                    self._tranco_soft_domains = cleaned
+            if tranco_soft_domains is not None:
+                self._tranco_soft_domains = frozenset(
+                    d.strip().lower() for d in tranco_soft_domains if d and not _is_excluded_ugc_domain(d)
+                ) | self._tranco_domains
             if openphish_urls is not None:
                 self._openphish_urls = frozenset(canonicalize_url(u) for u in openphish_urls if u)
             if urlhaus_urls is not None:
@@ -440,11 +455,26 @@ class IntelFeedsManager:
         with self._lock:
             return reg in self._tranco_domains
 
+    def is_tranco_soft_reputable_domain(self, hostname: str, registrable_domain: str) -> bool:
+        """
+        Мягкий репутационный буфер (Tranco Top-100k): НЕ отключает проверки атак,
+        но служит фактором репутации для подавления шумных косвенных эвристик.
+        Строго исключает все UGC / PaaS / сокращатели.
+        """
+        h = (hostname or "").strip().lower().rstrip(".")
+        reg = (registrable_domain or "").strip().lower().rstrip(".")
+        if not h or not reg:
+            return False
+        if _is_excluded_ugc_domain(h) or _is_excluded_ugc_domain(reg):
+            return False
+        with self._lock:
+            return reg in self._tranco_soft_domains
+
     def get_loaded_counts(self) -> dict[str, int]:
         """Возвращает количество записей в каждой загруженной локальной базе угроз."""
         with self._lock:
             return {
-                "tranco": len(self._tranco_domains),
+                "tranco": len(self._tranco_soft_domains) or len(self._tranco_domains),
                 "openphish": len(self._openphish_urls),
                 "urlhaus": len(self._urlhaus_urls),
                 "metamask": len(self._metamask_domains),
@@ -538,7 +568,8 @@ class IntelFeedsManager:
                     if len(domains) >= MIN_TRANCO_DOMAINS:
                         _write_text_atomic_0600(self.tranco_path, "\n".join(domains) + "\n")
                         with self._lock:
-                            self._tranco_domains = frozenset(domains)
+                            self._tranco_domains = frozenset(domains[:TRANCO_TRUSTED_LIMIT])
+                            self._tranco_soft_domains = frozenset(domains)
                             self._last_errors.pop("tranco", None)
                         new_meta["tranco_updated_at"] = now
                         meta_changed = True
@@ -716,7 +747,7 @@ class IntelFeedsManager:
                 stale_feeds.append("metamask")
 
             return {
-                "tranco_count": len(self._tranco_domains),
+                "tranco_count": len(self._tranco_soft_domains) or len(self._tranco_domains),
                 "openphish_count": len(self._openphish_urls),
                 "urlhaus_count": len(self._urlhaus_urls),
                 "metamask_count": len(self._metamask_domains),

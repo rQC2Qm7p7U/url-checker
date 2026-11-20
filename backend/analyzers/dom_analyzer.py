@@ -104,6 +104,16 @@ _QR_CODE_INDICATOR_RE = re.compile(
     re.IGNORECASE,
 )
 
+_QR_LOGIN_STRICT_RE = re.compile(
+    r"""(?:\bquish|qr[-_]?login|login[-_]?qr|auth[-_]?qr|verify[-_]?qr)""",
+    re.IGNORECASE,
+)
+
+_QUISHING_LURE_CONTEXT_RE = re.compile(
+    r"""\b(?:sign\s*in|log\s*in|verify\s+(?:your\s+)?(?:account|identity|email|access)|account\s+(?:suspended|locked|disabled|expired)|session\s+expired|two[\s-]*factor|multi[\s-]*factor|\b2fa\b|\bmfa\b|security\s+(?:alert|check|verification)|confirm\s+(?:your\s+)?(?:identity|login|account)|войти\s+в\s+аккаунт|подтвердите\s+(?:вход|аккаунт|личность)|аккаунт\s+заблокирован|сессия\s+истекла|двухфакторн)\b""",
+    re.IGNORECASE,
+)
+
 _DYNAMIC_PASSWORD_JS_RE = re.compile(
     r"""(?:\.type\s*=\s*['"]password['"]|setAttribute\s*\(\s*['"]type['"]\s*,\s*['"]password['"]\s*\)|<input[^>]*type\s*=\s*['"]?password['"]?)""",
     re.IGNORECASE,
@@ -318,6 +328,8 @@ class DomAnalysisResult:
     has_suspicious_password_mechanic: bool = False
     has_first_step_login_form: bool = False
     has_aitm_indicator: bool = False
+    has_qr_code_mention: bool = False
+    qr_code_evidence: str = ""
 
 
 def _extract_css_rules_metadata(doc) -> tuple[set[str], set[str], bool, set[str], set[str], bool]:
@@ -1005,8 +1017,9 @@ def analyze_dom(
             )
         )
 
-    # 8. Детекция Quishing (QR-код фишинга) и полностью безтекстовых страниц-картинок:
-    # Обычная новостная заметка с парой слов и картинками, а также JSON-ключи "qr_code" в <script> НЕ триггерят правило!
+    # 8. Контекстная детекция Quishing (QR-код фишинга) и полностью безтекстовых страниц-картинок:
+    # Обычный лендинг/страница скачивания приложения с упоминанием "QR code" и нормальным текстом БЕЗ приманки
+    # входа/верификации НЕ даёт ложного срабатывания (но сохраняет has_qr_code_mention для проверки на молодых/опасных доменах).
     if not is_trusted_domain:
         images = doc.find_all(["img", "canvas", "svg"])
         img_attrs_text = " ".join(
@@ -1014,9 +1027,25 @@ def analyze_dom(
             for el in images
         )
         qr_match = _QR_CODE_INDICATOR_RE.search(visible_text) or _QR_CODE_INDICATOR_RE.search(img_attrs_text)
-        is_zero_text_image_page = len(images) >= 1 and len(visible_text.strip()) == 0
+        visible_text_len = len(visible_text.strip())
+        is_zero_text_image_page = len(images) >= 1 and visible_text_len == 0
 
-        if qr_match or is_zero_text_image_page:
+        if qr_match:
+            res.has_qr_code_mention = True
+            res.qr_code_evidence = qr_match.group(0)[:140]
+
+        has_quishing_context = bool(
+            qr_match
+            and (
+                visible_text_len < 220
+                or has_any_login_form
+                or _QR_LOGIN_STRICT_RE.search(visible_text)
+                or _QR_LOGIN_STRICT_RE.search(img_attrs_text)
+                or _QUISHING_LURE_CONTEXT_RE.search(visible_text)
+            )
+        )
+
+        if has_quishing_context or is_zero_text_image_page:
             res.findings.append(
                 Finding(
                     id="DOM_QUISHING_OR_IMAGE_LURE",
@@ -1025,16 +1054,16 @@ def analyze_dom(
                     score_impact=32,
                     title=(
                         "Подозрение на Quishing (фишинг через QR-код)"
-                        if qr_match
+                        if has_quishing_context
                         else "Страница состоит только из картинки без текста (Image-Only Lure)"
                     ),
                     description=(
-                        "Злоумышленники используют QR-коды (Quishing) или рендерят всю приманку одной картинкой "
-                        "без единого символа текста для обхода текстовых сканеров."
+                        "Злоумышленники используют QR-коды (Quishing) в контексте входа/верификации или рендерят "
+                        "всю приманку одной картинкой с минимальным текстом для обхода текстовых сканеров."
                     ),
                     evidence=(
                         qr_match.group(0)[:140]
-                        if qr_match
+                        if (has_quishing_context and qr_match)
                         else f"Графических элементов: {len(images)}, текст отсутствует (0 симв.)"
                     ),
                 )

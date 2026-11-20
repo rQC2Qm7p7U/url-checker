@@ -695,8 +695,10 @@ def _build_scan_checks(
     headless_executed: bool,
     headless_findings: list[Finding],
     is_non_web_action_scheme: bool,
+    sorted_findings: Optional[list[Finding]] = None,
 ) -> list[CheckItem]:
     checks: list[CheckItem] = []
+    final_by_id = {f.id: f for f in (sorted_findings or [])}
 
     # 1. Онлайн-сервисы и базы угроз (из reputation.py)
     rep_checks = [c for c in rep_res.checks if c.group == "reputation"]
@@ -803,7 +805,9 @@ def _build_scan_checks(
         )
 
     # 3. Эвристика URL и анализ содержимого
-    url_spoof_findings = [f for f in url_res.findings if f.category != "network"]
+    url_spoof_findings = [
+        final_by_id.get(f.id, f) for f in url_res.findings if f.category != "network"
+    ]
     if url_spoof_findings:
         st, title = _status_from_findings(url_spoof_findings)
         checks.append(CheckItem(id="url_heuristics", label="Структура URL", status=st, group="content", detail=title))
@@ -830,8 +834,13 @@ def _build_scan_checks(
         checks.append(CheckItem(id="js_exploit", label="JS и скрипты", status="skipped", group="content", detail=skip_msg))
         checks.append(CheckItem(id="web3_drainer", label="Web3-дрейнеры", status="skipped", group="content", detail=skip_msg))
     else:
-        if dom_res.findings:
-            st, title = _status_from_findings(dom_res.findings)
+        dom_findings_resolved = [final_by_id.get(f.id, f) for f in dom_res.findings]
+        if "DOM_QUISHING_OR_IMAGE_LURE" in final_by_id and not any(
+            f.id == "DOM_QUISHING_OR_IMAGE_LURE" for f in dom_findings_resolved
+        ):
+            dom_findings_resolved.append(final_by_id["DOM_QUISHING_OR_IMAGE_LURE"])
+        if dom_findings_resolved:
+            st, title = _status_from_findings(dom_findings_resolved)
             checks.append(CheckItem(id="dom_phishing", label="DOM и формы", status=st, group="content", detail=title))
         else:
             checks.append(
@@ -954,6 +963,7 @@ async def execute_scan(req: ScanRequest, hop_fetcher=None) -> ScanReport:
         target_url=normalized_target,
         final_url=fetch_res.final_url,
         redirect_chain=fetch_res.redirect_chain,
+        tls_san_domains=fetch_res.ssl_cert_san_domains if fetch_res.ssl_valid is True else None,
     )
 
     all_scripts, unpack_res, dom_res, js_res, web3_res = _run_content_analyzers(
@@ -1027,6 +1037,7 @@ async def execute_scan(req: ScanRequest, hop_fetcher=None) -> ScanReport:
         headless_executed=headless_executed,
         headless_findings=headless_findings,
         is_non_web_action_scheme=is_non_web_action_scheme,
+        sorted_findings=sorted_findings,
     )
     duration_ms = int((time.perf_counter() - started) * 1000)
     now_iso = datetime.datetime.now(datetime.timezone.utc).isoformat()
