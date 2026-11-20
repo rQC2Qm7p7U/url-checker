@@ -106,6 +106,116 @@ _TRUSTED_IFRAME_EMBED_HOSTS = frozenset(
     }
 )
 
+# Официальные облачные IAM / Auth-провайдеры (строго по HTTPS), на которые легитимные SPA
+# штатно отправляют учетные данные через fetch/XHR или форму входа.
+_TRUSTED_AUTH_PROVIDER_REG_DOMAINS = frozenset(
+    {
+        "auth0.com",
+        "okta.com",
+        "oktapreview.com",
+        "amazoncognito.com",
+        "onelogin.com",
+        "pingidentity.com",
+        "pingone.com",
+        "b2clogin.com",
+        "microsoftonline.com",
+        "clerk.accounts.dev",
+        "clerk.com",
+    }
+)
+
+_TRUSTED_AUTH_API_HOSTS = frozenset(
+    {
+        "identitytoolkit.googleapis.com",
+        "securetoken.googleapis.com",
+        "accounts.google.com",
+        "appleid.apple.com",
+        "api.clerk.com",
+        "api.clerk.dev",
+        "api.stripe.com",
+    }
+)
+
+_AWS_COGNITO_HOST_RE = re.compile(r"^cognito-idp\.[a-z0-9-]+\.amazonaws\.com$", re.IGNORECASE)
+
+_SEED_GRID_VALID_COUNTS = frozenset({12, 15, 18, 21, 24})
+
+_NON_SEED_FORM_FIELD_RE = re.compile(
+    r"""(?:first[\s_-]?name|last[\s_-]?name|full[\s_-]?name|middle[\s_-]?name|surname|patronymic|address|street|apartment|city|state|region|province|zip|postal|postcode|country|phone|mobile|company|organization|employer|job[\s_-]?title|department|search|query|filter|price|amount|quantity|coupon|promo|discount|birthday|birth[\s_-]?date|gender|website|subject|comment|message|notes|inn|kpp|ogrn|passport)""",
+    re.IGNORECASE,
+)
+
+_SEED_SLOT_ATTR_RE = re.compile(
+    r"""^(?:(?:w|word|seed|phrase|mnemonic|key|input|field|item|slot|txt|box|part|recovery)[_-]?\d{1,2}|\d{1,2}|word\[\]|seed\[\]|phrase\[\])$""",
+    re.IGNORECASE,
+)
+
+
+def _is_trusted_auth_endpoint(raw_url: str) -> bool:
+    """Возвращает True для официальных HTTPS IAM/Auth-эндпоинтов (Auth0, Okta, Cognito, Firebase Auth, Supabase Auth)."""
+    parsed = urllib.parse.urlsplit((raw_url or "").strip())
+    if parsed.scheme.lower() != "https":
+        return False
+    host = (parsed.hostname or "").lower().strip(".")
+    if not host:
+        return False
+    if host in _TRUSTED_AUTH_API_HOSTS:
+        return True
+    if _AWS_COGNITO_HOST_RE.match(host):
+        return True
+    reg = get_registrable_domain(host)
+    if reg in _TRUSTED_AUTH_PROVIDER_REG_DOMAINS:
+        return True
+    # Для Supabase разрешаем только официальный GoTrue Auth API (/auth/v1/*), а не произвольные таблицы/функции
+    if reg == "supabase.co" and parsed.path.startswith("/auth/v1/"):
+        return True
+    return False
+
+
+def _is_uniform_seed_grid(inputs_list: list) -> bool:
+    """
+    Отличает реальную BIP-39 сетку из 12/15/18/21/24 однотипных полей под seed-фразу
+    от обычных длинных анкет, форм доставки или фильтров интернет-магазинов.
+    """
+    n = len(inputs_list)
+    if n not in _SEED_GRID_VALID_COUNTS:
+        return False
+
+    non_seed_hits = 0
+    uniform_slot_hits = 0
+    names_seen: list[str] = []
+
+    for inp in inputs_list:
+        name = inp.get("name", "").strip()
+        inp_id = inp.get("id", "").strip()
+        placeholder = inp.get("placeholder", "").strip()
+        aria_label = inp.get("aria-label", "").strip()
+        attrs_blob = f"{name} {inp_id} {placeholder} {aria_label}"
+
+        if _NON_SEED_FORM_FIELD_RE.search(attrs_blob):
+            non_seed_hits += 1
+
+        if name:
+            names_seen.append(name.lower())
+
+        is_slot = (
+            (not name and not inp_id)
+            or bool(_SEED_SLOT_ATTR_RE.match(name))
+            or bool(_SEED_SLOT_ATTR_RE.match(inp_id))
+            or bool(_SEED_SLOT_ATTR_RE.match(placeholder))
+            or bool(re.match(r"^(?:word\s*#?\s*)?\d{1,2}\.?$", placeholder, re.IGNORECASE))
+        )
+        if is_slot:
+            uniform_slot_hits += 1
+
+    # Если в форме >= 3 разнородных анкетных/бизнес-полей — это обычная форма, а не seed-сетка
+    if non_seed_hits >= 3:
+        return False
+
+    # Либо большинство полей пронумерованы / пустые, либо все имеют одинаковое имя (например name="word")
+    all_same_name = bool(names_seen) and len(set(names_seen)) == 1 and len(names_seen) == n
+    return all_same_name or (uniform_slot_hits >= int(n * 0.6))
+
 
 def _is_benign_hidden_iframe_src(raw_src: str, final_url: str, page_reg_domain: str) -> bool:
     """Возвращает True для пустых/служебных, same-site или доверенных инфраструктурных <iframe>."""
@@ -371,9 +481,21 @@ def analyze_dom(
         if i.tag == "input" and i.get("type", "text").lower() in {"text", "password", ""}
     ]
 
-    has_seed_grid_without_keywords = 12 <= len(word_grid_inputs) <= 26
+    has_seed_grid_without_keywords = _is_uniform_seed_grid(word_grid_inputs)
+    if not has_seed_grid_without_keywords:
+        for form in forms:
+            form_word_inputs = [
+                i
+                for i in form.find_all("input")
+                if i.get("type", "text").lower() in {"text", "password", ""}
+            ]
+            if _is_uniform_seed_grid(form_word_inputs):
+                has_seed_grid_without_keywords = True
+                word_grid_inputs = form_word_inputs
+                break
+
     if seed_related_inputs > 0 or has_seed_grid_without_keywords:
-        res.stats.seed_phrase_inputs = max(seed_related_inputs, len(word_grid_inputs))
+        res.stats.seed_phrase_inputs = max(seed_related_inputs, len(word_grid_inputs) if has_seed_grid_without_keywords else 0)
         if not is_trusted_domain:
             evidence_snippet = _SEED_KEYWORDS_RE.search(combined_html)
             res.findings.append(
@@ -424,7 +546,10 @@ def analyze_dom(
                 action_host = (action_parsed.hostname or "").lower()
                 action_reg = get_registrable_domain(action_host)
 
-                if (action_reg and page_reg_domain and action_reg != page_reg_domain) or action_parsed.scheme == "http":
+                if (
+                    (action_reg and page_reg_domain and action_reg != page_reg_domain and not _is_trusted_auth_endpoint(full_action))
+                    or action_parsed.scheme == "http"
+                ):
                     cross_origin_found = True
                     res.has_suspicious_password_mechanic = True
                     res.findings.append(
@@ -450,7 +575,10 @@ def analyze_dom(
             if target_ep.startswith(("http://", "https://")):
                 ep_host = (urllib.parse.urlsplit(target_ep).hostname or "").lower()
                 ep_reg = get_registrable_domain(ep_host)
-                if not page_reg_domain or (ep_reg and ep_reg != page_reg_domain):
+                if (
+                    (not page_reg_domain or (ep_reg and ep_reg != page_reg_domain))
+                    and not _is_trusted_auth_endpoint(target_ep)
+                ):
                     is_foreign_fetch = True
 
             if is_foreign_fetch:

@@ -3,6 +3,7 @@ from __future__ import annotations
 import ipaddress
 import json
 import re
+import unicodedata
 import urllib.parse
 from dataclasses import dataclass, field
 from pathlib import Path
@@ -304,6 +305,150 @@ def _levenshtein(s1: str, s2: str) -> int:
     return previous_row[-1]
 
 
+# Короткие или словарные бренды, которые часто встречаются как подстрока в обычных словах
+# (например: purchase -> chase, otherwise -> wise, pineapple -> apple, upstream -> steam, ozone -> ozon).
+# Для них комбосквоттинг проверяется по границам токенов или в паре с фишинговыми префиксами/суффиксами.
+_AMBIGUOUS_SUBSTRING_BRANDS: frozenset[str] = frozenset(
+    {
+        "apple",
+        "zoom",
+        "slack",
+        "wise",
+        "sber",
+        "chase",
+        "ebay",
+        "ozon",
+        "steam",
+        "lido",
+        "stripe",
+        "ledger",
+        "kraken",
+        "proton",
+        "phantom",
+        "nalog",
+        "pochta",
+        "tbank",
+        "cdek",
+        "hsbc",
+        "adobe",
+        "avito",
+    }
+)
+
+_COMBOSQUAT_AFFIXES: tuple[str, ...] = (
+    "login",
+    "signin",
+    "sign",
+    "auth",
+    "verify",
+    "verif",
+    "secure",
+    "security",
+    "support",
+    "account",
+    "acc",
+    "update",
+    "wallet",
+    "claim",
+    "pay",
+    "bank",
+    "online",
+    "official",
+    "portal",
+    "client",
+    "app",
+    "web",
+    "mail",
+    "help",
+    "center",
+    "restore",
+    "recover",
+    "recovery",
+    "bonus",
+    "promo",
+    "gift",
+    "airdrop",
+    "connect",
+    "sync",
+    "id",
+    "24",
+    "365",
+    "my",
+    "go",
+    "lk",
+)
+
+_HOMOGLYPH_NON_ASCII_CHARS: frozenset[str] = frozenset(
+    chr(cp) for cp in HOMOGLYPH_MAP if cp > 127
+)
+
+
+def _char_script(ch: str) -> str:
+    if "a" <= ch <= "z" or "A" <= ch <= "Z":
+        return "LATIN"
+    if ch.isdigit() or ch in {"-", "_"}:
+        return "COMMON"
+    name = unicodedata.name(ch, "")
+    if "LATIN" in name:
+        return "LATIN"
+    if "CYRILLIC" in name:
+        return "CYRILLIC"
+    if "GREEK" in name:
+        return "GREEK"
+    return "OTHER"
+
+
+def _detect_suspicious_idn_reason(decoded_labels: list[str]) -> str:
+    """
+    Отличает реальные IDN-гомоглиф атаки от честных одноалфавитных национальных доменов (например, .рф, bücher.de):
+    - Смешение разных алфавитов внутри одного лейбла (mixed-script, например 'gооgle') -> атака;
+    - Whole-script confusable: не-ASCII лейбл состоит целиком из символов-двойников латиницы
+      (из HOMOGLYPH_MAP) при ASCII/латинском TLD (например, 'аррӏе.com') -> атака;
+    - Одноалфавитный национальный домен (например, 'почта.рф' или 'bücher.de') -> безопасно.
+    """
+    if not decoded_labels:
+        return ""
+
+    tld_label = decoded_labels[-1].lower()
+    tld_is_ascii_latin = all(ord(c) < 128 for c in tld_label)
+
+    for lbl in decoded_labels:
+        low = lbl.lower()
+        scripts = {_char_script(ch) for ch in low if _char_script(ch) != "COMMON"}
+        if len(scripts) > 1:
+            return f"mixed-script label '{lbl}' ({', '.join(sorted(scripts))})"
+
+        non_ascii_letters = [ch for ch in low if ord(ch) > 127 and ch.isalpha()]
+        if non_ascii_letters and tld_is_ascii_latin:
+            # Все не-ASCII буквы в лейбле являются визуальными двойниками латиницы (кириллица/греческий)
+            if all(ch in _HOMOGLYPH_NON_ASCII_CHARS for ch in non_ascii_letters):
+                return f"whole-script confusable label '{lbl}' with ASCII TLD '.{tld_label}'"
+
+    return ""
+
+
+def _matches_brand_combosquat(brand: str, full_host_clean: str, tokens: list[str]) -> bool:
+    """
+    Проверяет комбосквоттинг бренда с защитой от подстрочных коллизий в обычных словах.
+    - Уникальные длинные бренды (>= 6 симв., не словарные) ищутся как подстрока.
+    - Короткие/словарные бренды (apple, wise, chase, steam, ozon, sber и др.) срабатывают
+      только как отдельный токен ('apple-verify') либо вплотную с фишинговым аффиксом ('appleid', 'sberonline').
+    """
+    if brand in tokens:
+        return True
+    if len(brand) >= 6 and brand not in _AMBIGUOUS_SUBSTRING_BRANDS:
+        return brand in full_host_clean
+    for tok in tokens:
+        if brand not in tok or tok == brand:
+            continue
+        for affix in _COMBOSQUAT_AFFIXES:
+            if tok == f"{brand}{affix}" or tok == f"{affix}{brand}":
+                return True
+            if tok.startswith(f"{brand}{affix}") or tok.endswith(f"{affix}{brand}"):
+                return True
+    return False
+
+
 def _normalize_skeleton(label: str) -> str:
     s = label.lower().replace("rn", "m").replace("vv", "w")
     return s.translate(HOMOGLYPH_MAP)
@@ -448,7 +593,12 @@ def analyze_url(target_url: str, final_url: str, redirect_chain: list[str]) -> U
             decoded_labels.append(lbl)
 
     decoded_hostname = ".".join(decoded_labels)
-    if has_punycode or any(ord(c) > 127 for c in hostname):
+    idn_suspicious_reason = (
+        _detect_suspicious_idn_reason(decoded_labels)
+        if (has_punycode or any(ord(c) > 127 for c in hostname))
+        else ""
+    )
+    if idn_suspicious_reason:
         res.has_suspicious_tld_or_host = True
         res.findings.append(
             Finding(
@@ -458,10 +608,10 @@ def analyze_url(target_url: str, final_url: str, redirect_chain: list[str]) -> U
                 score_impact=35,
                 title="IDN Homograph / Punycode-маскировка домена",
                 description=(
-                    "Домен использует интернационализированные символы (Punycode) для визуальной "
-                    "подмены букв известных сайтов (например, кириллическая 'а' вместо латинской 'a')."
+                    "Домен использует смешение алфавитов или визуальные символы-двойники (Punycode) "
+                    "для подмены букв известных сайтов (например, кириллическая 'а' вместо латинской 'a')."
                 ),
-                evidence=f"{hostname} -> {decoded_hostname}",
+                evidence=f"{hostname} -> {decoded_hostname} ({idn_suspicious_reason})",
             )
         )
 
@@ -497,7 +647,9 @@ def analyze_url(target_url: str, final_url: str, redirect_chain: list[str]) -> U
         tokens = [t for t in re.split(r"[-_.]", full_host_clean) if t]
 
         for brand, official_set in BRAND_OFFICIAL_DOMAINS.items():
-            if len(brand) >= 4 and brand in full_host_clean and reg_domain not in official_set:
+            if len(brand) >= 4 and reg_domain not in official_set and _matches_brand_combosquat(
+                brand, full_host_clean, tokens
+            ):
                 res.impersonated_brand = brand
                 res.findings.append(
                     Finding(
