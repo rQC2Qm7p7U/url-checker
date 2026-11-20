@@ -14,7 +14,10 @@ from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass, field
 from typing import Optional
 
+from backend.accelerators import activate_managed_accelerators
 from backend.html_dom import parse_html_document
+
+activate_managed_accelerators()
 
 try:
     import aiodns  # type: ignore[import-not-found]
@@ -28,6 +31,23 @@ DNS_TIMEOUT_SECONDS = 2.5
 # чтобы подвисший DNS не блокировал общий asyncio.to_thread пул HTTP/SQLite
 _DNS_EXECUTOR = ThreadPoolExecutor(max_workers=8, thread_name_prefix="urlchecker-dns")
 _AIODNS_RESOLVERS: weakref.WeakKeyDictionary[asyncio.AbstractEventLoop, object] = weakref.WeakKeyDictionary()
+
+
+def reload_aiodns() -> bool:
+    """Повторно пытается подключить aiodns после установки ускорителей без перезапуска процесса."""
+    global aiodns, HAS_AIODNS
+    activate_managed_accelerators()
+    if HAS_AIODNS and aiodns is not None:
+        return True
+    try:
+        import importlib
+        importlib.invalidate_caches()
+        mod = importlib.import_module("aiodns")
+        aiodns = mod  # type: ignore[assignment]
+        HAS_AIODNS = True
+        return True
+    except ImportError:
+        return False
 
 
 def is_aiodns_available() -> bool:

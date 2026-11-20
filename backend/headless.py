@@ -11,6 +11,11 @@ import urllib.parse
 from dataclasses import dataclass, field
 from typing import Any, Optional
 
+from backend.accelerators import (
+    activate_managed_accelerators,
+    has_chromium_binary,
+    resolve_playwright_browsers_path,
+)
 from backend.analyzers.url_analyzer import get_registrable_domain, is_trusted_hostname
 from backend.fetcher import (
     BROWSER_HEADERS,
@@ -44,8 +49,12 @@ _HIGH_RISK_WEB3_PAYLOAD_RE = re.compile(
 
 
 def is_playwright_available() -> bool:
-    """Быстрая проверка наличия Playwright без тяжелого импорта при старте."""
-    return importlib.util.find_spec("playwright") is not None
+    """Быстрая проверка наличия Playwright и установленного бинарника Chromium без тяжёлого импорта."""
+    activate_managed_accelerators()
+    if importlib.util.find_spec("playwright") is None:
+        return False
+    chromium_ok, _, _ = has_chromium_binary()
+    return chromium_ok
 
 
 @dataclass
@@ -366,6 +375,10 @@ class _HeadlessBrowserPool:
             )
             if needs_recycle:
                 await self._close_browser_locked()
+                activate_managed_accelerators()
+                managed_browsers = resolve_playwright_browsers_path()
+                if managed_browsers is not None and not os.environ.get("PLAYWRIGHT_BROWSERS_PATH"):
+                    os.environ["PLAYWRIGHT_BROWSERS_PATH"] = str(managed_browsers)
                 from playwright.async_api import async_playwright  # type: ignore[import-not-found]
 
                 self._pw_cm = async_playwright()
