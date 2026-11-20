@@ -18,13 +18,15 @@ _SHELL_PAYLOAD_RE = re.compile(
 )
 
 # 2. Drive-by Download (автозагрузка опасных исполняемых файлов и архивов)
-_DANGEROUS_EXT_RE = re.compile(
-    r"""['"`]([^'"`\s]{1,160}\.(?:exe|msi|scr|bat|cmd|ps1|vbs|hta|jar|dmg|pkg|apk|iso|img|lnk|dll))(?:\?[^'"`\s]*)?['"`]""",
+# Строгая привязка имени опасного файла к самому триггеру загрузки (без сквозного .* по минифицированному бандлу
+# и без ложных срабатываний на свойства/ключи локализации вроде "resource.img" в другом файле).
+_DRIVE_BY_DOWNLOAD_ASSIGN_RE = re.compile(
+    r"""(?:\.download\s*=|setAttribute\s*\(\s*['"]download['"]\s*,)\s*['"`]([^'"`\s]{1,160}\.(?:exe|msi|scr|bat|cmd|ps1|vbs|hta|jar|dmg|pkg|apk|iso|img|lnk|dll))(?:\?[^'"`\s]*)?['"`]""",
     re.IGNORECASE,
 )
 
-_AUTO_DOWNLOAD_TRIGGER_RE = re.compile(
-    r"""(?:\.download\s*=|createObjectURL\s*\(|msSaveOrOpenBlob|location\.(?:href|replace|assign)\s*=.*\.(?:exe|msi|scr|dmg|pkg|apk|bat|ps1|iso|hta))""",
+_DRIVE_BY_LOCATION_RE = re.compile(
+    r"""(?:location\.(?:href|replace|assign)\s*(?:=|\()|window\.open\s*\()\s*['"`]([^'"`\s;]{1,180}\.(?:exe|msi|scr|bat|cmd|ps1|vbs|hta|jar|dmg|pkg|apk|iso|lnk|dll))(?:\?[^'"`\s]*)?['"`]""",
     re.IGNORECASE,
 )
 
@@ -169,9 +171,9 @@ def analyze_js(
         )
 
     # 2. Drive-by Download — проверяется ВСЕГДА (включая доверенные домены!)
-    ext_match = _DANGEROUS_EXT_RE.search(combined_js)
-    auto_dl_match = _AUTO_DOWNLOAD_TRIGGER_RE.search(combined_js)
-    if ext_match and auto_dl_match:
+    drive_by_match = _DRIVE_BY_DOWNLOAD_ASSIGN_RE.search(combined_js) or _DRIVE_BY_LOCATION_RE.search(combined_js)
+    if drive_by_match:
+        filename_evidence = drive_by_match.group(1)
         res.findings.append(
             Finding(
                 id="JS_DRIVE_BY_DOWNLOAD",
@@ -180,10 +182,10 @@ def analyze_js(
                 score_impact=65,
                 title="Drive-by Download: автоматическая загрузка исполняемого файла",
                 description=(
-                    f"Скрипт автоматически инициирует скачивание потенциально вредоносного файла ('{ext_match.group(1)}') "
+                    f"Скрипт автоматически инициирует скачивание потенциально вредоносного файла ('{filename_evidence}') "
                     "при открытии страницы или клике."
                 ),
-                evidence=f"Файл: {ext_match.group(1)} | Триггер: {auto_dl_match.group(0)[:120]}",
+                evidence=f"Файл: {filename_evidence} | Триггер: {drive_by_match.group(0)[:120]}",
             )
         )
 

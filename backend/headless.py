@@ -34,6 +34,95 @@ MAX_HEADLESS_HTML_CHARS = 1_500_000
 
 _TELEGRAM_BOT_RE = re.compile(r"api\.telegram\.org/bot\d+:[A-Za-z0-9_-]{10,}", re.IGNORECASE)
 _DISCORD_WEBHOOK_RE = re.compile(r"discord(?:app)?\.com/api/webhooks/\d+/[A-Za-z0-9_-]+", re.IGNORECASE)
+_SLACK_WEBHOOK_RE = re.compile(r"hooks\.slack\.com/services/T[A-Z0-9]{7,}/B[A-Z0-9]{7,}/[A-Za-z0-9]{18,}", re.IGNORECASE)
+
+# Известные SaaS-провайдеры телеметрии, мониторинга ошибок, аналитики, feature-флагов и антибота:
+# они штатно отправляют фоновые HTTPS POST-запросы при загрузке любой SPA-страницы входа
+# (до ввода пароля пользователем) и НЕ являются эксфильтрацией учётных данных.
+_BENIGN_TELEMETRY_POST_REG_DOMAINS = frozenset(
+    {
+        "sentry.io",
+        "datadoghq.com",
+        "datadoghq.eu",
+        "browser-intake-datadoghq.com",
+        "browser-intake-datadoghq.eu",
+        "segment.io",
+        "segment.com",
+        "amplitude.com",
+        "mixpanel.com",
+        "posthog.com",
+        "google-analytics.com",
+        "googletagmanager.com",
+        "doubleclick.net",
+        "hotjar.com",
+        "hotjar.io",
+        "intercom.io",
+        "intercomcdn.com",
+        "fullstory.com",
+        "logrocket.io",
+        "lr-ingest.io",
+        "bugsnag.com",
+        "rollbar.com",
+        "newrelic.com",
+        "nr-data.net",
+        "launchdarkly.com",
+        "split.io",
+        "optimizely.com",
+        "pendo.io",
+        "heap.io",
+        "heapanalytics.com",
+        "clarity.ms",
+        "cloudflareinsights.com",
+        "hcaptcha.com",
+        "recaptcha.net",
+        "arkoselabs.com",
+        "stripe.com",
+        "stripe.network",
+        "plausible.io",
+        "rudderstack.com",
+        "rudderlabs.com",
+        "hubspot.com",
+        "hs-analytics.net",
+        "hs-scripts.com",
+        "statsigapi.net",
+        "customer.io",
+        "braze.com",
+        "zendesk.com",
+        "zdassets.com",
+        "sprig.com",
+        "chameleon.io",
+        "walkme.com",
+    }
+)
+
+
+def _is_benign_external_post_endpoint(raw_url: str) -> bool:
+    """
+    Возвращает True для доверенных HTTPS-провайдеров телеметрии/аналитики (Sentry, Datadog, Segment и др.)
+    и официальных IAM/Auth-провайдеров (Auth0, Okta, Cognito, Firebase Auth, Clerk).
+    Никогда не разрешает Telegram/Discord/Slack вебхуки или незащищённый HTTP.
+    """
+    s = (raw_url or "").strip()
+    if not s or _TELEGRAM_BOT_RE.search(s) or _DISCORD_WEBHOOK_RE.search(s) or _SLACK_WEBHOOK_RE.search(s):
+        return False
+    parsed = urllib.parse.urlsplit(s)
+    if parsed.scheme.lower() != "https":
+        return False
+    host = (parsed.hostname or "").lower().strip(".")
+    if not host:
+        return False
+    from backend.analyzers.dom_analyzer import _is_trusted_auth_endpoint
+
+    if _is_trusted_auth_endpoint(s):
+        return True
+    reg = get_registrable_domain(host)
+    if reg in _BENIGN_TELEMETRY_POST_REG_DOMAINS:
+        return True
+    if host in {"analytics.google.com", "www.google-analytics.com", "mc.yandex.ru", "challenges.cloudflare.com"}:
+        return True
+    if reg == "google.com" and parsed.path.startswith(("/recaptcha", "/g/collect", "/ccm/", "/pagead/")):
+        return True
+    return False
 _DANGEROUS_WEB3_METHODS = {
     "eth_sign",
     "eth_signtypeddata",
@@ -279,7 +368,10 @@ def evaluate_headless_telemetry(res: HeadlessInspectResult, target_url: str) -> 
         )
 
     total_pwd = res.dynamic_password_inputs + res.disguised_password_inputs
-    if total_pwd > 0 and res.external_post_requests and not trusted:
+    suspicious_external_posts = [
+        u for u in res.external_post_requests if not _is_benign_external_post_endpoint(u)
+    ]
+    if total_pwd > 0 and suspicious_external_posts and not trusted:
         res.findings.append(
             Finding(
                 id="HEADLESS_FOREIGN_POST_EXFIL",
@@ -291,7 +383,7 @@ def evaluate_headless_telemetry(res: HeadlessInspectResult, target_url: str) -> 
                     "После рендеринга JavaScript на странице присутствуют поля ввода пароля "
                     "и зафиксированы исходящие POST/PUT-запросы на сторонний домен."
                 ),
-                evidence=res.external_post_requests[0][:200],
+                evidence=suspicious_external_posts[0][:200],
             )
         )
 

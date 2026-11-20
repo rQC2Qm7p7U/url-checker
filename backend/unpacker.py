@@ -308,6 +308,21 @@ def _try_decode_b64(encoded: str) -> str:
     return ""
 
 
+def _is_meaningful_unpacked_text(text: str, min_non_ws: int = 4) -> bool:
+    """
+    Отсекает декодированные служебные последовательности пробелов/управляющих символов
+    (например, регулярку /[\\x09\\x0a\\x0b\\x0c\\x0d\\x20]/ в Lodash/Webpack/React),
+    которые не содержат осмысленного текста, HTML или JS-кода.
+    """
+    stripped = (text or "").strip()
+    if len(stripped) < min_non_ws:
+        return False
+    visible_printable = [c for c in stripped if c.isprintable() and not c.isspace()]
+    if len(visible_printable) < min_non_ws:
+        return False
+    return any(c.isalnum() for c in visible_printable)
+
+
 def _extract_encoded_blocks_from_text(source: str, result: UnpackResult) -> None:
     for match in _DATA_URI_RE.finditer(source):
         mime_type = match.group(1).lower()
@@ -334,7 +349,7 @@ def _extract_encoded_blocks_from_text(source: str, result: UnpackResult) -> None
         raw_escaped = match.group(1)
         normalized = re.sub(r"\\x([0-9A-Fa-f]{2})", r"%\1", raw_escaped)
         decoded = urllib.parse.unquote(normalized)
-        if decoded and decoded != raw_escaped and decoded not in result.unpacked_fragments:
+        if _is_meaningful_unpacked_text(decoded, min_non_ws=4) and decoded != raw_escaped and decoded not in result.unpacked_fragments:
             result.unpacked_fragments.append(decoded[:8000])
             if "unescape() / URL-Encoded Payload" not in result.techniques_detected:
                 result.techniques_detected.append("unescape() / URL-Encoded Payload")
@@ -344,7 +359,7 @@ def _extract_encoded_blocks_from_text(source: str, result: UnpackResult) -> None
         try:
             codes = [int(x.strip()) for x in nums_str.split(",") if x.strip().isdigit()]
             decoded = "".join(chr(c) for c in codes if 0 < c < 0x110000)
-            if len(decoded) >= 4 and decoded not in result.unpacked_fragments:
+            if _is_meaningful_unpacked_text(decoded, min_non_ws=4) and decoded not in result.unpacked_fragments:
                 result.unpacked_fragments.append(decoded[:8000])
                 if "String.fromCharCode() Sequence" not in result.techniques_detected:
                     result.techniques_detected.append("String.fromCharCode() Sequence")
@@ -356,7 +371,7 @@ def _extract_encoded_blocks_from_text(source: str, result: UnpackResult) -> None
         try:
             hex_bytes = bytes.fromhex(seq.replace("\\x", ""))
             decoded = hex_bytes.decode("utf-8", errors="ignore")
-            if len(decoded) >= 6 and decoded not in result.unpacked_fragments:
+            if _is_meaningful_unpacked_text(decoded, min_non_ws=6) and decoded not in result.unpacked_fragments:
                 result.unpacked_fragments.append(decoded[:4000])
                 if "Hex-Escaped String Literal" not in result.techniques_detected:
                     result.techniques_detected.append("Hex-Escaped String Literal")
