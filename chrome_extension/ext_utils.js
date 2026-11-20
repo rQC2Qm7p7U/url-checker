@@ -91,12 +91,19 @@
     const lastErrors = f.last_errors && typeof f.last_errors === "object" ? f.last_errors : {};
     const hasUrlhausKey = Boolean(keys.urlhaus_auth_key?.configured);
 
+    const trancoCount = Number(f.tranco_count || 0);
+    const trancoTrusted = Number(f.tranco_trusted_count || 0);
+    const trancoSubText =
+      trancoTrusted > 0 && trancoCount > trancoTrusted
+        ? `Топ-${Math.round(trancoTrusted / 1000)}k доверие · Обновлено: ${formatRelativeTime(f.tranco_updated_at || 0)}`
+        : `Обновлено: ${formatRelativeTime(f.tranco_updated_at || 0)}`;
+
     const cards = [
       {
         key: "tranco",
-        title: "Известные сайты (Tranco)",
-        valueText: Number(f.tranco_count || 0).toLocaleString("ru-RU"),
-        subText: `Обновлено: ${formatRelativeTime(f.tranco_updated_at || 0)}`,
+        title: "Известные сайты (Tranco Top-100k)",
+        valueText: trancoCount.toLocaleString("ru-RU"),
+        subText: trancoSubText,
         kind: "local",
         state: "local",
         error: lastErrors.tranco || null

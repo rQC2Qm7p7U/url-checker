@@ -178,7 +178,7 @@
   };
 
   const FEED_DISPLAY_NAMES = {
-    tranco: "Tranco Top-10k",
+    tranco: "Tranco Top-100k",
     openphish: "OpenPhish",
     urlhaus: "URLhaus",
     metamask: "MetaMask Web3",

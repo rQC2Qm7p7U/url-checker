@@ -511,7 +511,11 @@ class IntelFeedsManager:
         return None
 
     def _needs_refresh_locked(self, now: float) -> tuple[bool, bool, bool, bool]:
-        need_tranco = (now - self._meta.get("tranco_updated_at", 0.0)) >= TRANCO_TTL_SECONDS or not self._tranco_domains
+        need_tranco = (
+            (now - self._meta.get("tranco_updated_at", 0.0)) >= TRANCO_TTL_SECONDS
+            or not self._tranco_domains
+            or len(self._tranco_soft_domains) <= TRANCO_TRUSTED_LIMIT
+        )
         need_openphish = (now - self._meta.get("openphish_updated_at", 0.0)) >= OPENPHISH_TTL_SECONDS
         # abuse.ch закрыл анонимные загрузки URLhaus (410 Gone); обновляем его только при наличии ключа urlhaus_auth_key
         has_urlhaus_key = bool(api_secrets.get_key("urlhaus_auth_key"))
@@ -748,6 +752,7 @@ class IntelFeedsManager:
 
             return {
                 "tranco_count": len(self._tranco_soft_domains) or len(self._tranco_domains),
+                "tranco_trusted_count": len(self._tranco_domains),
                 "openphish_count": len(self._openphish_urls),
                 "urlhaus_count": len(self._urlhaus_urls),
                 "metamask_count": len(self._metamask_domains),
