@@ -29,7 +29,10 @@ const ALLOWED_NATIVE_ACTIONS = new Set([
   "get_api_keys_status",
   "set_api_key",
   "delete_api_key",
-  "test_api_key"
+  "test_api_key",
+  "get_accelerators_status",
+  "install_accelerators",
+  "cancel_accelerators_install"
 ]);
 
 let nativePort = null;

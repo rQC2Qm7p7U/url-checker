@@ -23,6 +23,7 @@ from backend.analyzers.js_analyzer import analyze_js
 from backend.analyzers.scorer import compute_contextual_risk, compute_recommended_action
 from backend.analyzers.url_analyzer import analyze_url
 from backend.analyzers.web3_analyzer import analyze_web3
+from backend.accelerators import get_accelerators_status
 from backend.fetcher import is_aiodns_available, safe_fetch_page
 from backend.headless import (
     HeadlessInspectResult,
@@ -1210,6 +1211,7 @@ class UrlCheckerHTTPRequestHandler(BaseHTTPRequestHandler):
                         "aiodns": is_aiodns_available(),
                         "playwright": is_playwright_available(),
                         "feeds": intel_feeds.status(),
+                        "accelerators": get_accelerators_status(),
                     },
                 },
             )

@@ -54,7 +54,8 @@ async def handle_native_request(msg: dict[str, Any]) -> dict[str, Any]:
     Обрабатывает RPC-команды от расширения Chrome MV3 без открытия локального TCP-порта:
     - health, scan, get_scan, history, clear_history, metrics, demos.
     """
-    from backend.fetcher import is_aiodns_available
+    from backend.accelerators import accelerator_installer, get_accelerators_status
+    from backend.fetcher import is_aiodns_available, reload_aiodns
     from backend.headless import is_playwright_available
     from backend.intel_feeds import intel_feeds
     from backend.main import execute_scan, get_demo_scenarios_list, storage
@@ -72,6 +73,7 @@ async def handle_native_request(msg: dict[str, Any]) -> dict[str, Any]:
     try:
         if action == "health":
             intel_feeds.maybe_schedule_background_refresh()
+            reload_aiodns()
             return {
                 "id": req_id,
                 "ok": True,
@@ -84,8 +86,34 @@ async def handle_native_request(msg: dict[str, Any]) -> dict[str, Any]:
                         "aiodns": is_aiodns_available(),
                         "playwright": is_playwright_available(),
                         "feeds": intel_feeds.status(),
+                        "accelerators": get_accelerators_status(),
                     },
                 },
+            }
+
+        if action == "get_accelerators_status":
+            reload_aiodns()
+            return {
+                "id": req_id,
+                "ok": True,
+                "data": get_accelerators_status(),
+            }
+
+        if action == "install_accelerators":
+            target = str(payload.get("target", "all")).strip().lower()
+            started, acc_status = accelerator_installer.start_install(target=target)
+            return {
+                "id": req_id,
+                "ok": True,
+                "data": {"started": started, "accelerators": acc_status},
+            }
+
+        if action == "cancel_accelerators_install":
+            cancelled, acc_status = accelerator_installer.cancel_install()
+            return {
+                "id": req_id,
+                "ok": True,
+                "data": {"cancelled": cancelled, "accelerators": acc_status},
             }
 
         if action == "dnr_blocklist":
