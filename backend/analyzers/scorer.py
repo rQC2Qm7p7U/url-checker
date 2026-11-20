@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import re
 from typing import Optional
 
 from backend.analyzers.dom_analyzer import DomAnalysisResult
@@ -17,12 +18,21 @@ _ESTABLISHED_DOMAIN_NOISY_IDS = {
     "JS_OBFUSCATION_PACKER",
     "JS_OBFUSCATION_HEX_ARRAY",
     "JS_DYNAMIC_EXEC_DECODE",
+    "JS_DYNAMIC_WORKER_OR_IMPORT",
+    "JS_CLIPBOARD_READ",
     "DOM_PASSWORD_ON_UNTRUSTED",
     "JS_FULLSCREEN_SPOOFING",
     "JS_SERVICE_WORKER_REGISTER",
     "URL_MULTI_HOP_REDIRECT",
     "DOM_ANTI_INSPECTION",
 }
+
+# Признаки реально опасного/активного содержимого внутри распакованного фрагмента
+# (чтобы обычный JSON/JWT/CSS из atob() не вызывал UNPACK_HIDDEN_PAYLOAD +35)
+_SUSPICIOUS_UNPACKED_PAYLOAD_RE = re.compile(
+    r"""(?:<\s*(?:script|iframe|form|input|object|embed|meta\s+http-equiv)\b|<\s*svg[^>]*\bon[a-z]+\s*=|\b(?:eval|Function|alert)\s*\(|document\.write|location\.(?:href|replace|assign)\s*=|window\.open\s*\(|\bfetch\s*\(|XMLHttpRequest|sendBeacon|api\.telegram\.org|discord(?:app)?\.com/api/webhooks|powershell|mshta|setApprovalForAll|eth_sign)""",
+    re.IGNORECASE,
+)
 
 # Индикаторы, которые НЕ подлежат мягкому потолку (soft-cap) даже на зрелом домене
 _MATURE_SOFT_CAP_BLOCKERS = frozenset(
@@ -181,21 +191,39 @@ def compute_contextual_risk(
         )
 
     if unpack_res.unpacked_fragments and not url_res.is_trusted_domain:
-        techniques = ", ".join(sorted(set(unpack_res.techniques_detected)))
-        all_findings.append(
-            Finding(
-                id="UNPACK_HIDDEN_PAYLOAD",
-                category="exploit_js",
-                severity="high",
-                score_impact=35,
-                title=f"Распакован скрытый закодированный пейлоад ({len(unpack_res.unpacked_fragments)} шт.)",
-                description=(
-                    f"Пре-декодер обнаружил и распаковал скрытый контент ({techniques}), "
-                    "используемый для маскировки HTML-форм или вредоносных скриптов."
-                ),
-                evidence=unpack_res.unpacked_fragments[0][:180],
-            )
+        # Доказательный подход: сам факт вызова atob()/hex на странице (например, для JSON/JWT/CSS)
+        # не штрафуется, если внутри распакованных фрагментов нет активного/вредоносного содержимого
+        # и нет сопутствующих признаков атаки в DOM/JS/Web3.
+        has_suspicious_unpacked = any(
+            _SUSPICIOUS_UNPACKED_PAYLOAD_RE.search(frag) for frag in unpack_res.unpacked_fragments
         )
+        has_js_exec_or_obf = any(
+            f.id in {"JS_DYNAMIC_EXEC_DECODE", "JS_OBFUSCATION_PACKER", "JS_HTML_SMUGGLING", "JS_CLICKFIX_PASTEJACKING"}
+            for f in js_res.findings
+        )
+        has_dom_or_web3_target = (
+            dom_res.stats.password_inputs > 0
+            or dom_res.stats.seed_phrase_inputs > 0
+            or dom_res.has_first_step_login_form
+            or dom_res.has_aitm_indicator
+            or web3_res.touches_wallet_provider
+        )
+        if has_suspicious_unpacked or has_js_exec_or_obf or has_dom_or_web3_target:
+            techniques = ", ".join(sorted(set(unpack_res.techniques_detected)))
+            all_findings.append(
+                Finding(
+                    id="UNPACK_HIDDEN_PAYLOAD",
+                    category="exploit_js",
+                    severity="high",
+                    score_impact=35,
+                    title=f"Распакован скрытый закодированный пейлоад ({len(unpack_res.unpacked_fragments)} шт.)",
+                    description=(
+                        f"Пре-декодер обнаружил и распаковал скрытый контент ({techniques}), "
+                        "используемый для маскировки HTML-форм или вредоносных скриптов."
+                    ),
+                    evidence=unpack_res.unpacked_fragments[0][:180],
+                )
+            )
 
     # Контекстные комбинированные правила (Compound Multipliers)
     has_password_or_seed = dom_res.stats.password_inputs > 0 or dom_res.stats.seed_phrase_inputs > 0

@@ -281,10 +281,10 @@ def analyze_js(
             Finding(
                 id="JS_DYNAMIC_WORKER_OR_IMPORT",
                 category="exploit_js",
-                severity="medium",
-                score_impact=25,
+                severity="low",
+                score_impact=12,
                 title="Динамическая подгрузка модуля import() или выполнение в Blob WebWorker",
-                description="Скрипт создает изолированный Blob Worker или динамически импортирует код с внешнего URL.",
+                description="Скрипт создает изолированный Blob Worker или динамически импортирует код с внешнего URL (встречается в SPA, но усиливает риск в связке с атаками).",
                 evidence=worker_match.group(0)[:180],
             )
         )

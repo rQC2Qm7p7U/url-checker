@@ -98,12 +98,17 @@ _BENIGN_TELEMETRY_POST_REG_DOMAINS = frozenset(
 
 def _is_benign_external_post_endpoint(raw_url: str) -> bool:
     """
-    Возвращает True для доверенных HTTPS-провайдеров телеметрии/аналитики (Sentry, Datadog, Segment и др.)
-    и официальных IAM/Auth-провайдеров (Auth0, Okta, Cognito, Firebase Auth, Clerk).
-    Никогда не разрешает Telegram/Discord/Slack вебхуки или незащищённый HTTP.
+    Возвращает True для доверенных HTTPS-провайдеров телеметрии/аналитики (Sentry, Datadog, Segment и др.),
+    официальных IAM/Auth-провайдеров (Auth0, Okta, Cognito, Firebase Auth, Clerk) и крупнейших не-UGC
+    доменов из Tranco Top-10k (например, платёжные/антибот/аналитические эндпоинты).
+    Никогда не разрешает Telegram/Discord/Slack/сторонние webhook-приёмники или незащищённый HTTP.
     """
     s = (raw_url or "").strip()
     if not s or _TELEGRAM_BOT_RE.search(s) or _DISCORD_WEBHOOK_RE.search(s) or _SLACK_WEBHOOK_RE.search(s):
+        return False
+    from backend.analyzers.dom_analyzer import _THIRD_PARTY_EXFIL_WEBHOOK_RE, _is_trusted_auth_endpoint
+
+    if _THIRD_PARTY_EXFIL_WEBHOOK_RE.search(s):
         return False
     parsed = urllib.parse.urlsplit(s)
     if parsed.scheme.lower() != "https":
@@ -111,7 +116,6 @@ def _is_benign_external_post_endpoint(raw_url: str) -> bool:
     host = (parsed.hostname or "").lower().strip(".")
     if not host:
         return False
-    from backend.analyzers.dom_analyzer import _is_trusted_auth_endpoint
 
     if _is_trusted_auth_endpoint(s):
         return True
@@ -121,6 +125,10 @@ def _is_benign_external_post_endpoint(raw_url: str) -> bool:
     if host in {"analytics.google.com", "www.google-analytics.com", "mc.yandex.ru", "challenges.cloudflare.com"}:
         return True
     if reg == "google.com" and parsed.path.startswith(("/recaptcha", "/g/collect", "/ccm/", "/pagead/")):
+        return True
+    from backend.intel_feeds import intel_feeds
+
+    if intel_feeds.is_tranco_top10k_domain(host, reg):
         return True
     return False
 _DANGEROUS_WEB3_METHODS = {
