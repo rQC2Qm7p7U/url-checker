@@ -455,6 +455,21 @@ class IntelFeedsManager:
         with self._lock:
             return reg in self._tranco_domains
 
+    def is_tranco_top10k_domain(self, hostname: str, registrable_domain: str) -> bool:
+        """
+        Возвращает True, если eTLD+1 домена входит в Tranco Top-10k (включая поддомены, например s.alicdn.com),
+        строго исключая все UGC / PaaS / сокращатели. Используется для технических ресурсов (CDN/proxy iframe),
+        НЕ для полного отключения проверок страницы.
+        """
+        h = (hostname or "").strip().lower().rstrip(".")
+        reg = (registrable_domain or "").strip().lower().rstrip(".")
+        if not h or not reg:
+            return False
+        if _is_excluded_ugc_domain(h) or _is_excluded_ugc_domain(reg):
+            return False
+        with self._lock:
+            return reg in self._tranco_domains
+
     def is_tranco_soft_reputable_domain(self, hostname: str, registrable_domain: str) -> bool:
         """
         Мягкий репутационный буфер (Tranco Top-100k): НЕ отключает проверки атак,

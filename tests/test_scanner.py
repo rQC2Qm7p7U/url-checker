@@ -2925,6 +2925,97 @@ class TestUrlCheckerEngine(unittest.TestCase):
             intel_feeds._tranco_domains = orig_t
             intel_feeds._tranco_soft_domains = orig_ts
 
+    # =========================================================================
+    # 29. Реальный кейс sale.alibaba.com: статические SVG Data-URI иконки и
+    #     технические CDN-фреймы (Tranco Top-10k) без ослабления Clickjacking/SVG XSS
+    # =========================================================================
+    def test_benign_svg_data_uri_and_tranco_cdn_hidden_iframes(self) -> None:
+        import base64
+        from backend.intel_feeds import intel_feeds
+
+        # 1) Статическая SVG-иконка в base64 Data-URI НЕ должна считаться скрытым пейлоадом
+        benign_svg = (
+            '<svg preserveAspectRatio="none" viewBox="0 0 20 20" fill="none" '
+            'xmlns="http://www.w3.org/2000/svg"><path d="M10.822 3.345 17.477 10l-6.655 6.655"/></svg>'
+        )
+        benign_svg_b64 = base64.b64encode(benign_svg.encode("utf-8")).decode("ascii")
+        alibaba_html = (
+            f'<html><body><img src="data:image/svg+xml;base64,{benign_svg_b64}" alt="arrow">'
+            '<iframe id="localstorage-proxy-ifr-alibabadotcom3" '
+            'src="//s.alicdn.com/@g/big-brother/sentry/store-proxy2.html?iframe_delete=true" '
+            'style="display:none;width:0;height:0"></iframe>'
+            "<h1>Alibaba Spring Sale</h1></body></html>"
+        )
+
+        unpack_benign = unpack_content("https://sale.alibaba.com/p/fy26_sp_prod/index.html", alibaba_html, [])
+        self.assertEqual(unpack_benign.unpacked_fragments, [])
+
+        # 2) Вредоносный SVG Data-URI со встроенным <script> ПО-ПРЕЖНЕМУ распаковывается и ловится
+        evil_svg = '<svg xmlns="http://www.w3.org/2000/svg"><script>alert(1)</script></svg>'
+        evil_svg_b64 = base64.b64encode(evil_svg.encode("utf-8")).decode("ascii")
+        evil_svg_html = f'<html><body><img src="data:image/svg+xml;base64,{evil_svg_b64}"></body></html>'
+        unpack_evil = unpack_content("https://unknown-site.example/", evil_svg_html, [])
+        self.assertTrue(unpack_evil.unpacked_fragments)
+        dom_evil_svg = analyze_dom(
+            "https://unknown-site.example/",
+            evil_svg_html,
+            unpack_evil.unpacked_fragments,
+            [],
+            False,
+        )
+        self.assertIn("DOM_SVG_EMBEDDED_SCRIPT", {f.id for f in dom_evil_svg.findings})
+
+        # 3) Полный сценарий sale.alibaba.com с s.alicdn.com в Tranco Top-10k -> SAFE (0)
+        orig_t = intel_feeds._tranco_domains
+        orig_ts = intel_feeds._tranco_soft_domains
+        try:
+            intel_feeds.set_in_memory_feeds(
+                tranco_domains={"alibaba.com", "alicdn.com", "paypal.com"},
+            )
+            url_ali = analyze_url(
+                "https://sale.alibaba.com/p/fy26_sp_prod/index.html",
+                "https://sale.alibaba.com/p/fy26_sp_prod/index.html",
+                ["https://sale.alibaba.com/p/fy26_sp_prod/index.html"],
+            )
+            dom_ali = analyze_dom(
+                "https://sale.alibaba.com/p/fy26_sp_prod/index.html",
+                alibaba_html,
+                unpack_benign.unpacked_fragments,
+                [],
+                url_ali.is_trusted_domain,
+            )
+            self.assertNotIn("DOM_HIDDEN_IFRAME", {f.id for f in dom_ali.findings})
+            score_ali, verdict_ali, _, _ = compute_contextual_risk(
+                url_res=url_ali,
+                dom_res=dom_ali,
+                js_res=analyze_js(alibaba_html, [], [], False),
+                web3_res=analyze_web3(alibaba_html, [], [], False),
+                unpack_res=unpack_benign,
+                ssl_valid=True,
+                domain_age_days=9855,
+            )
+            self.assertEqual(verdict_ali, "SAFE")
+            self.assertEqual(score_ali, 0)
+
+            # 4) Clickjacking (полноразмерный opacity:0 iframe на Tranco-домен paypal.com) ПО-ПРЕЖНЕМУ ловится!
+            clickjack_html = (
+                '<html><body><iframe src="https://www.paypal.com/checkout" '
+                'style="opacity:0;width:800px;height:600px"></iframe></body></html>'
+            )
+            dom_cj = analyze_dom("https://evil-clickjack.example/", clickjack_html, [], [], False)
+            self.assertIn("DOM_HIDDEN_IFRAME", {f.id for f in dom_cj.findings})
+
+            # 5) Скрытый 0x0 iframe на UGC-домен (github.io) ПО-ПРЕЖНЕМУ ловится!
+            ugc_iframe_html = (
+                '<html><body><iframe src="https://evil.github.io/gate" '
+                'width="0" height="0" style="display:none"></iframe></body></html>'
+            )
+            dom_ugc = analyze_dom("https://some-site.example/", ugc_iframe_html, [], [], False)
+            self.assertIn("DOM_HIDDEN_IFRAME", {f.id for f in dom_ugc.findings})
+        finally:
+            intel_feeds._tranco_domains = orig_t
+            intel_feeds._tranco_soft_domains = orig_ts
+
 
 if __name__ == "__main__":
     unittest.main()

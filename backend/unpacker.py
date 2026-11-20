@@ -26,7 +26,13 @@ _ATOB_RE = re.compile(
 )
 
 _DATA_URI_RE = re.compile(
-    r"""data\s*:\s*(?:text/html|application/javascript|text/javascript|image/svg\+xml)[^,]*;base64,([A-Za-z0-9+/=%\s]{8,})""",
+    r"""data\s*:\s*(text/html|application/javascript|text/javascript|image/svg\+xml)[^,]*;base64,([A-Za-z0-9+/=%\s]{8,})""",
+    re.IGNORECASE,
+)
+
+# Активные/опасные конструкции внутри SVG Data-URI (статические векторные иконки их не содержат)
+_ACTIVE_SVG_CONTENT_RE = re.compile(
+    r"""(?:<\s*(?:script|foreignObject|iframe|form|input|object|embed)\b|\bon[a-z]{2,20}\s*=|javascript\s*:|\beval\s*\(|\batob\s*\(|(?:window|document)\s*\.\s*location)""",
     re.IGNORECASE,
 )
 
@@ -304,8 +310,15 @@ def _try_decode_b64(encoded: str) -> str:
 
 def _extract_encoded_blocks_from_text(source: str, result: UnpackResult) -> None:
     for match in _DATA_URI_RE.finditer(source):
-        decoded = _try_decode_b64(match.group(1))
-        if decoded and decoded not in result.unpacked_fragments:
+        mime_type = match.group(1).lower()
+        decoded = _try_decode_b64(match.group(2))
+        if not decoded:
+            continue
+        # Обычные статические SVG-иконки (data:image/svg+xml;base64,...) без скриптов, событий и форм
+        # не являются скрытым вредоносным пейлоадом.
+        if mime_type == "image/svg+xml" and not _ACTIVE_SVG_CONTENT_RE.search(decoded):
+            continue
+        if decoded not in result.unpacked_fragments:
             result.unpacked_fragments.append(decoded[:8000])
             if "Data-URI Base64 Payload" not in result.techniques_detected:
                 result.techniques_detected.append("Data-URI Base64 Payload")

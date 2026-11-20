@@ -76,6 +76,16 @@ _HIDDEN_STYLE_RE = re.compile(
     re.IGNORECASE,
 )
 
+_NON_CLICKABLE_HIDDEN_STYLE_RE = re.compile(
+    r"""(?:display\s*:\s*none|visibility\s*:\s*hidden|(?:left|top)\s*:\s*-\d{3,}px|width\s*:\s*0(?:px)?(?:\s*;|\s*$|\b)|height\s*:\s*0(?:px)?(?:\s*;|\s*$|\b)|transform\s*:\s*scale\s*\(\s*0\s*\))""",
+    re.IGNORECASE,
+)
+
+_OPACITY_ZERO_STYLE_RE = re.compile(
+    r"""opacity\s*:\s*0(?:\.0+)?(?:\s*;|\s*$|\b)""",
+    re.IGNORECASE,
+)
+
 # Маскировка текстового поля под поле пароля через CSS (-webkit-text-security: disc/circle/square)
 _TEXT_SECURITY_STYLE_RE = re.compile(
     r"""(?:-webkit-)?text-security\s*:\s*(?:disc|circle|square)""",
@@ -292,8 +302,13 @@ def _match_official_brand_for_url(raw_url: str, page_reg_domain: str, include_ex
     return "", ""
 
 
-def _is_benign_hidden_iframe_src(raw_src: str, final_url: str, page_reg_domain: str) -> bool:
-    """Возвращает True для пустых/служебных, same-site или доверенных инфраструктурных <iframe>."""
+def _is_benign_hidden_iframe_src(
+    raw_src: str,
+    final_url: str,
+    page_reg_domain: str,
+    is_opacity_only_clickjack: bool = False,
+) -> bool:
+    """Возвращает True для пустых/служебных, same-site, доверенных инфраструктурных и CDN-фреймов."""
     s = (raw_src or "").strip()
     if not s:
         return True
@@ -317,6 +332,14 @@ def _is_benign_hidden_iframe_src(raw_src: str, final_url: str, page_reg_domain: 
         return True
     if iframe_host in {"www.google.com", "google.com"} and parsed.path.startswith("/recaptcha"):
         return True
+    # Технические некликабельные (0x0 / display:none / hidden) HTTPS-фреймы на крупнейших не-UGC
+    # доменах/CDN из Tranco Top-10k (например, s.alicdn.com localstorage-proxy, gstatic, fbcdn)
+    # не являются эксплойт-китами или Clickjacking (Clickjacking использует полноразмерный opacity:0).
+    if parsed.scheme.lower() == "https" and not is_opacity_only_clickjack:
+        from backend.intel_feeds import intel_feeds
+
+        if intel_feeds.is_tranco_top10k_domain(iframe_host, iframe_reg):
+            return True
     return False
 
 
@@ -874,7 +897,13 @@ def analyze_dom(
 
         if zero_dims or has_hidden_attr or _HIDDEN_STYLE_RE.search(style) or hidden_by_css_rule:
             res.stats.hidden_iframes += 1
-            if not is_trusted_domain and not _is_benign_hidden_iframe_src(src, final_url, page_reg_domain):
+            is_non_clickable_hidden = bool(
+                zero_dims or has_hidden_attr or _NON_CLICKABLE_HIDDEN_STYLE_RE.search(style) or hidden_by_css_rule
+            )
+            is_opacity_only_clickjack = bool(_OPACITY_ZERO_STYLE_RE.search(style)) and not is_non_clickable_hidden
+            if not is_trusted_domain and not _is_benign_hidden_iframe_src(
+                src, final_url, page_reg_domain, is_opacity_only_clickjack=is_opacity_only_clickjack
+            ):
                 res.findings.append(
                     Finding(
                         id="DOM_HIDDEN_IFRAME",
