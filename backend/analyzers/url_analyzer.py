@@ -75,6 +75,7 @@ MULTI_PART_PUBLIC_SUFFIXES: set[str] = {
     "co.il", "org.il", "net.il", "ac.il", "gov.il", "muni.il",
     "com.ar", "net.ar", "org.ar", "gob.ar", "edu.ar",
     "com.pl", "net.pl", "org.pl", "aid.pl", "agro.pl", "waw.pl",
+    "com.cy", "com.al", "com.mk", "co.rs", "org.rs",
     "com.hk", "net.hk", "org.hk", "gov.hk", "edu.hk",
     "com.my", "net.my", "org.my", "gov.my", "edu.my",
     "com.ph", "net.ph", "org.ph", "gov.ph", "edu.ph",
