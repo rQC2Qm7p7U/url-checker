@@ -649,12 +649,58 @@ test("background.js: disabling Auto-Guard clears both preemptive and per-URL DNR
   assert.equal("42" in h.sessionStore.tabReports, false);
 });
 
-test("manifest.json: MV3 permissions and privacy hardening", () => {
+test("manifest.json: MV3 permissions, strict CSP, and CWS readiness", () => {
   const manifest = JSON.parse(fs.readFileSync(path.join(EXT_DIR, "manifest.json"), "utf8"));
   assert.equal(manifest.manifest_version, 3);
+  assert.ok(manifest.name.length > 0 && manifest.name.length <= 75);
+  assert.ok(manifest.description.length > 0 && manifest.description.length <= 132);
+  assert.ok(Boolean(manifest.minimum_chrome_version));
   assert.ok(manifest.permissions.includes("alarms"));
   assert.deepEqual(manifest.optional_host_permissions, ["http://*/*", "https://*/*"]);
   assert.equal(manifest.web_accessible_resources, undefined);
+
+  const csp = manifest.content_security_policy?.extension_pages || "";
+  assert.ok(csp.includes("script-src 'self'"));
+  assert.ok(csp.includes("object-src 'none'"));
+  assert.ok(csp.includes("style-src 'self'"));
+  assert.equal(csp.includes("unsafe-inline"), false);
+  assert.equal(csp.includes("unsafe-eval"), false);
+
+  for (const relIcon of Object.values(manifest.icons || {})) {
+    assert.ok(fs.existsSync(path.join(EXT_DIR, relIcon)), `Missing icon: ${relIcon}`);
+  }
+
+  // No inline <style> or inline <script> in any HTML page
+  for (const name of ["popup.html", "dashboard.html", "warning.html"]) {
+    const html = fs.readFileSync(path.join(EXT_DIR, name), "utf8");
+    assert.equal(/<style\b/i.test(html), false, `${name} must not contain inline <style>`);
+    assert.equal(/<script(?![^>]*\bsrc=)[^>]*>/i.test(html), false, `${name} must not contain inline <script>`);
+  }
+  const warningHtml = fs.readFileSync(path.join(EXT_DIR, "warning.html"), "utf8");
+  assert.ok(warningHtml.includes('rel="noopener noreferrer"'));
+});
+
+test("background.js: URL_CHECKER_TRUST_DOMAIN and ALLOW_ONCE reject non-http(s) schemes", async () => {
+  const h = createBackgroundHarness({});
+  const warningSender = { id: h.EXT_ID, url: `chrome-extension://${h.EXT_ID}/warning.html?id=1` };
+
+  const trustResp = await new Promise((resolve) => {
+    h.listeners.onMessage[0](
+      { type: "URL_CHECKER_TRUST_DOMAIN", url: "javascript:alert(1)" },
+      warningSender,
+      resolve
+    );
+  });
+  assert.equal(trustResp.ok, false);
+
+  const allowResp = await new Promise((resolve) => {
+    h.listeners.onMessage[0](
+      { type: "URL_CHECKER_ALLOW_ONCE", url: "chrome://settings" },
+      warningSender,
+      resolve
+    );
+  });
+  assert.equal(allowResp.ok, false);
 });
 
 test("ui/formatters.js: domain age, bytes, relative time, and fallback checks", () => {

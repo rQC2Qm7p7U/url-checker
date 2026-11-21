@@ -928,6 +928,37 @@ class TestSecurityAndTransport(unittest.TestCase):
                 self.assertTrue(poll_resp["ok"])
                 mock_reload.assert_not_called()
 
+    def test_cws_preflight_validator_and_clean_zip_packager(self) -> None:
+        import zipfile
+        from scripts.package_cws import build_cws_zip, validate_extension
+
+        root_dir = Path(__file__).resolve().parent.parent
+        ext_dir = root_dir / "chrome_extension"
+
+        manifest, errors = validate_extension(ext_dir)
+        self.assertEqual(errors, [], f"CWS preflight errors: {errors}")
+        self.assertEqual(manifest["manifest_version"], 3)
+        self.assertLessEqual(len(manifest["description"]), 132)
+
+        # Store listing & privacy policy docs must exist in project root
+        self.assertTrue((root_dir / "CHROMEWEBSTORE.md").is_file())
+        self.assertTrue((root_dir / "PRIVACY_POLICY.md").is_file())
+
+        with tempfile.TemporaryDirectory() as tmpdir:
+            zip_path, sha256, file_count = build_cws_zip(ext_dir, Path(tmpdir) / "test-cws.zip")
+            self.assertTrue(zip_path.is_file())
+            self.assertEqual(len(sha256), 64)
+            self.assertGreaterEqual(file_count, 20)
+
+            with zipfile.ZipFile(zip_path, "r") as zf:
+                names = set(zf.namelist())
+                self.assertIn("manifest.json", names)
+                self.assertIn("warning.css", names)
+                self.assertIn("icons/icon-128.png", names)
+                # Ensure no dev/store docs or hidden files leak into the uploadable ZIP
+                for forbidden in ("CHROMEWEBSTORE.md", "PRIVACY_POLICY.md", "README.md", ".DS_Store"):
+                    self.assertNotIn(forbidden, names)
+
 
 if __name__ == "__main__":
     unittest.main()
