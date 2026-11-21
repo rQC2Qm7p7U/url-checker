@@ -1,0 +1,298 @@
+from __future__ import annotations
+
+import datetime
+import threading
+import time
+import urllib.parse
+import uuid
+from typing import Callable, Optional
+
+from backend.analyzers.dom_analyzer import analyze_dom
+from backend.analyzers.js_analyzer import analyze_js
+from backend.analyzers.scorer import compute_contextual_risk, compute_recommended_action
+from backend.analyzers.url_analyzer import analyze_url
+from backend.analyzers.web3_analyzer import analyze_web3
+from backend.demos import resolve_demo_html
+from backend.fetcher import safe_fetch_page
+from backend.headless import HeadlessInspectResult, inspect_with_headless_browser
+from backend.html_dom import parse_html_document
+from backend.metrics import metrics_registry
+from backend.models import Finding, NetworkInfo, ScanReport, ScanRequest
+from backend.reputation import check_domain_reputation
+from backend.scanner.checks import build_scan_checks
+from backend.storage import ScanStorage, build_cache_key
+from backend.unpacker import unpack_content
+
+MAX_CONCURRENT_SCANS = 8
+SCAN_SEMAPHORE = threading.BoundedSemaphore(MAX_CONCURRENT_SCANS)
+
+_STORAGE_LOCK = threading.Lock()
+_DEFAULT_STORAGE: Optional[ScanStorage] = None
+
+
+def get_default_storage() -> ScanStorage:
+    """Возвращает общий экземпляр ScanStorage с ленивой инициализацией."""
+    global _DEFAULT_STORAGE
+    if _DEFAULT_STORAGE is None:
+        with _STORAGE_LOCK:
+            if _DEFAULT_STORAGE is None:
+                _DEFAULT_STORAGE = ScanStorage()
+    return _DEFAULT_STORAGE
+
+
+def normalize_url(raw_url: str) -> str:
+    u = raw_url.strip()
+    if not u:
+        return u
+    low = u.lower()
+    if low.startswith(("http://", "https://", "data:", "javascript:", "vbscript:", "mailto:", "tel:", "sms:")):
+        return u
+    return "https://" + u
+
+
+def merge_headless_result(fetch_res, hl_res: HeadlessInspectResult, extra_findings: list[Finding]) -> None:
+    """Объединяет DOM, динамически созданные скрипты и runtime-улики 2-го этапа Playwright."""
+    if hl_res.findings:
+        extra_findings.extend(hl_res.findings)
+
+    if hl_res.rendered_html:
+        fetch_res.html_text = (fetch_res.html_text + "\n" + hl_res.rendered_html).strip()
+        rendered_doc = parse_html_document(hl_res.rendered_html)
+        for sc in rendered_doc.find_all("script"):
+            sc_txt = sc.get_text(" ", strip=True)
+            if sc_txt and sc_txt not in fetch_res.inline_scripts:
+                fetch_res.inline_scripts.append(sc_txt)
+        for node in rendered_doc.find_all({"a", "body", "button", "div", "form", "img", "input", "svg"}):
+            for attr_name, attr_val in node.attrs.items():
+                val = attr_val.strip()
+                if not val:
+                    continue
+                if attr_name.startswith("on"):
+                    snippet = f"{attr_name}={val}"
+                    if snippet not in fetch_res.inline_scripts:
+                        fetch_res.inline_scripts.append(snippet)
+                elif attr_name in {"href", "src", "action"} and val.lower().startswith("javascript:"):
+                    if val not in fetch_res.inline_scripts:
+                        fetch_res.inline_scripts.append(val)
+
+    for dyn_sc in hl_res.dynamic_scripts:
+        if dyn_sc and dyn_sc not in fetch_res.inline_scripts:
+            fetch_res.inline_scripts.append(dyn_sc)
+
+
+def run_content_analyzers(normalized_target: str, fetch_res, url_res):
+    all_scripts = [*fetch_res.inline_scripts, *fetch_res.external_scripts_content]
+
+    unpack_res = unpack_content(
+        raw_url=normalized_target,
+        html_text=fetch_res.html_text,
+        scripts_text=all_scripts,
+    )
+
+    dom_res = analyze_dom(
+        final_url=fetch_res.final_url,
+        html_text=fetch_res.html_text,
+        unpacked_fragments=unpack_res.unpacked_fragments,
+        all_scripts_text=all_scripts,
+        is_trusted_domain=url_res.is_trusted_domain,
+        normalized_scripts=unpack_res.normalized_scripts,
+        normalized_html=unpack_res.normalized_html,
+    )
+    dom_res.stats.external_scripts_total = len(fetch_res.external_script_urls)
+    dom_res.stats.external_scripts_scanned = len(fetch_res.external_scripts_content)
+
+    js_res = analyze_js(
+        html_text=fetch_res.html_text,
+        scripts_list=all_scripts,
+        unpacked_fragments=unpack_res.unpacked_fragments,
+        is_trusted_domain=url_res.is_trusted_domain,
+        normalized_scripts=unpack_res.normalized_scripts,
+        norm_techniques=unpack_res.techniques_detected,
+    )
+
+    web3_res = analyze_web3(
+        html_text=fetch_res.html_text,
+        scripts_list=all_scripts,
+        unpacked_fragments=unpack_res.unpacked_fragments,
+        is_trusted_domain=url_res.is_trusted_domain,
+        final_host=urllib.parse.urlsplit(fetch_res.final_url).hostname or "",
+        normalized_scripts=unpack_res.normalized_scripts,
+    )
+    return all_scripts, unpack_res, dom_res, js_res, web3_res
+
+
+async def execute_scan(
+    req: ScanRequest,
+    hop_fetcher=None,
+    *,
+    storage: Optional[ScanStorage] = None,
+    page_fetcher: Optional[Callable] = None,
+    headless_inspector: Optional[Callable] = None,
+) -> ScanReport:
+    active_storage = storage or get_default_storage()
+    fetch_fn = page_fetcher or safe_fetch_page
+    headless_fn = headless_inspector or inspect_with_headless_browser
+
+    started = time.perf_counter()
+    normalized_target = normalize_url(req.url)
+    cache_key = build_cache_key(
+        normalized_target,
+        req.rendered_html,
+        scan_external_scripts=req.scan_external_scripts,
+        enable_reputation=req.enable_reputation,
+        enable_headless=req.enable_headless,
+    )
+
+    if not req.force_rescan:
+        cached = active_storage.get_cached_report(cache_key)
+        if cached:
+            cached.duration_ms = int((time.perf_counter() - started) * 1000)
+            metrics_registry.record_scan(cached)
+            return cached
+
+    fetch_res = await fetch_fn(
+        target_url=normalized_target,
+        rendered_html=req.rendered_html,
+        scan_external_scripts=req.scan_external_scripts,
+        internal_demo_resolver=resolve_demo_html,
+        hop_fetcher=hop_fetcher,
+        skip_network_fetch=req.skip_network_fetch,
+    )
+
+    extra_findings: list[Finding] = []
+    headless_already_ran = False
+    headless_executed = False
+    headless_findings: list[Finding] = []
+
+    # Опциональный 2-й этап: запуск Headless-песочницы (Playwright), если явно запрошен enable_headless
+    if req.enable_headless and not fetch_res.error:
+        headless_res = await headless_fn(fetch_res.final_url)
+        headless_already_ran = True
+        if headless_res.executed:
+            headless_executed = True
+            headless_findings.extend(headless_res.findings)
+            merge_headless_result(fetch_res, headless_res, extra_findings)
+
+    # Проверка автообновляемых баз угроз (OpenPhish / URLhaus), возраста домена (RDAP) и GSB
+    rep_res = await check_domain_reputation(
+        final_url=fetch_res.final_url,
+        enable_network_reputation=req.enable_reputation,
+        simulated_domain_age_days=req.simulated_domain_age_days,
+        target_url=normalized_target,
+    )
+    extra_findings.extend(rep_res.findings)
+
+    url_res = analyze_url(
+        target_url=normalized_target,
+        final_url=fetch_res.final_url,
+        redirect_chain=fetch_res.redirect_chain,
+        tls_san_domains=fetch_res.ssl_cert_san_domains if fetch_res.ssl_valid is True else None,
+    )
+
+    all_scripts, unpack_res, dom_res, js_res, web3_res = run_content_analyzers(
+        normalized_target,
+        fetch_res,
+        url_res,
+    )
+
+    # Автоматическая эскалация на 2-й этап (Headless Playwright), если страница выглядит как пустой SPA-загрузчик
+    # или содержит обфускацию: после рендеринга повторно запускаются ВСЕ анализаторы (Unpacker, DOM, JS, Web3)
+    if (
+        not headless_already_ran
+        and not req.rendered_html
+        and not fetch_res.error
+        and not url_res.is_trusted_domain
+        and fetch_res.final_url.startswith(("http://", "https://"))
+    ):
+        raw_doc = parse_html_document(fetch_res.html_text)
+        vis_len = len(raw_doc.get_text(" ", strip=True, exclude_tags={"script", "style", "noscript"}))
+        is_empty_spa_shell = vis_len < 40 and bool(all_scripts or fetch_res.external_script_urls)
+        if is_empty_spa_shell or js_res.has_obfuscation:
+            auto_hl = await headless_fn(fetch_res.final_url)
+            if auto_hl.executed:
+                headless_executed = True
+                headless_findings.extend(auto_hl.findings)
+                merge_headless_result(fetch_res, auto_hl, extra_findings)
+                all_scripts, unpack_res, dom_res, js_res, web3_res = run_content_analyzers(
+                    normalized_target,
+                    fetch_res,
+                    url_res,
+                )
+
+    target_scheme = urllib.parse.urlsplit(normalized_target).scheme.lower()
+    is_non_web_action_scheme = target_scheme in {"mailto", "tel", "sms"}
+    html_was_inspected = bool(
+        is_non_web_action_scheme
+        or req.skip_network_fetch
+        or fetch_res.html_text.strip()
+        or unpack_res.unpacked_fragments
+        or extra_findings
+    )
+
+    risk_score, verdict, summary, sorted_findings = compute_contextual_risk(
+        url_res=url_res,
+        dom_res=dom_res,
+        js_res=js_res,
+        web3_res=web3_res,
+        unpack_res=unpack_res,
+        ssl_valid=fetch_res.ssl_valid,
+        ssl_error=fetch_res.ssl_error,
+        ssrf_redirect_blocked=fetch_res.ssrf_redirect_blocked,
+        direct_malware_download=fetch_res.direct_malware_download,
+        extra_findings=extra_findings,
+        fetch_error=fetch_res.error,
+        html_was_inspected=html_was_inspected,
+        domain_age_days=rep_res.domain_age_days,
+        ssl_cert_age_hours=fetch_res.ssl_cert_age_hours,
+    )
+
+    recommended_action = compute_recommended_action(verdict, risk_score, sorted_findings)
+    scan_checks = build_scan_checks(
+        req=req,
+        fetch_res=fetch_res,
+        rep_res=rep_res,
+        url_res=url_res,
+        dom_res=dom_res,
+        js_res=js_res,
+        web3_res=web3_res,
+        unpack_res=unpack_res,
+        all_scripts=all_scripts,
+        headless_executed=headless_executed,
+        headless_findings=headless_findings,
+        is_non_web_action_scheme=is_non_web_action_scheme,
+        sorted_findings=sorted_findings,
+    )
+    duration_ms = int((time.perf_counter() - started) * 1000)
+    now_iso = datetime.datetime.now(datetime.timezone.utc).isoformat()
+
+    report = ScanReport(
+        scan_id=str(uuid.uuid4()),
+        target_url=normalized_target,
+        final_url=fetch_res.final_url,
+        timestamp=now_iso,
+        cached=False,
+        duration_ms=duration_ms,
+        risk_score=risk_score,
+        verdict=verdict,
+        summary=summary,
+        recommended_action=recommended_action,
+        network=NetworkInfo(
+            status_code=fetch_res.status_code,
+            content_type=fetch_res.content_type,
+            redirect_chain=fetch_res.redirect_chain,
+            ip_address=fetch_res.ip_address,
+            is_trusted_domain=url_res.is_trusted_domain,
+            ssl_valid=fetch_res.ssl_valid,
+            ssl_error=fetch_res.ssl_error,
+            ssl_cert_age_hours=fetch_res.ssl_cert_age_hours,
+            domain_age_days=rep_res.domain_age_days,
+            fetch_error=fetch_res.error,
+        ),
+        findings=sorted_findings,
+        dom_stats=dom_res.stats,
+        checks=scan_checks,
+    )
+
+    active_storage.save_report(cache_key, report)
+    metrics_registry.record_scan(report)
+    return report
