@@ -112,34 +112,7 @@ class JsAnalysisResult:
     has_obfuscation: bool = False
 
 
-def analyze_js(
-    html_text: str,
-    scripts_list: list[str],
-    unpacked_fragments: list[str],
-    is_trusted_domain: bool,
-    normalized_scripts: list[str] | None = None,
-    norm_techniques: list[str] | None = None,
-) -> JsAnalysisResult:
-    res = JsAnalysisResult()
-
-    raw_js = "\n".join([*scripts_list, *unpacked_fragments])
-    if not raw_js.strip():
-        return res
-
-    if normalized_scripts is not None:
-        norm_frags, frag_techs = normalize_scripts_isolated(unpacked_fragments) if unpacked_fragments else ([], [])
-        normalized_js = "\n".join([*normalized_scripts, *norm_frags])
-        detected_techs = list(norm_techniques or []) + frag_techs
-    else:
-        norm_list, detected_techs = normalize_scripts_isolated([*scripts_list, *unpacked_fragments])
-        normalized_js = "\n".join(norm_list)
-
-    combined_js = raw_js + "\n" + normalized_js
-
-    if detected_techs and not is_trusted_domain:
-        res.has_obfuscation = True
-
-    # 1. ClickFix / Pastejacking в JS — проверяется ВСЕГДА (включая доверенные домены с UGC!)
+def _detect_clickfix_and_driveby(combined_js: str, is_trusted_domain: bool, res: JsAnalysisResult) -> None:
     shell_match = _SHELL_PAYLOAD_RE.search(combined_js)
     clip_match = _CLIPBOARD_WRITE_RE.search(combined_js)
     if shell_match and clip_match:
@@ -170,7 +143,6 @@ def analyze_js(
             )
         )
 
-    # 2. Drive-by Download — проверяется ВСЕГДА (включая доверенные домены!)
     drive_by_match = _DRIVE_BY_DOWNLOAD_ASSIGN_RE.search(combined_js) or _DRIVE_BY_LOCATION_RE.search(combined_js)
     if drive_by_match:
         filename_evidence = drive_by_match.group(1)
@@ -189,34 +161,32 @@ def analyze_js(
             )
         )
 
-    # Остальные эвристики (обфускация, eval, serviceWorker, HTML Smuggling) пропускаются для доверенных доменов,
-    # чтобы не шуметь на сложных бандлах github.com / google.com
-    if is_trusted_domain:
-        return res
 
-    # 2.5. HTML Smuggling (сборка бинарника/архива в памяти через atob + Uint8Array + Blob + createObjectURL)
-    if _SMUGGLING_DECODE_RE.search(combined_js) and _SMUGGLING_BLOB_URL_RE.search(combined_js):
-        smug_mime = _SMUGGLING_DANGEROUS_MIME_RE.search(combined_js)
-        smug_dl = _SMUGGLING_ARCHIVE_DOWNLOAD_RE.search(combined_js)
-        smug_click = _SMUGGLING_AUTO_CLICK_RE.search(combined_js)
-        if (smug_mime and smug_click) or (smug_dl and smug_click):
-            evidence_part = (smug_dl or smug_mime).group(0)[:160]  # type: ignore[union-attr]
-            res.findings.append(
-                Finding(
-                    id="JS_HTML_SMUGGLING",
-                    category="exploit_js",
-                    severity="high",
-                    score_impact=55,
-                    title="Атака HTML Smuggling (скрытая сборка и выгрузка файла из памяти браузера)",
-                    description=(
-                        "Скрипт декодирует встроенный бинарный буфер (Base64 -> Uint8Array -> Blob) и программно "
-                        "инициирует скачивание архива или исполняемого файла в обход сетевых фильтров."
-                    ),
-                    evidence=f"atob+Uint8Array+Blob+createObjectURL | {evidence_part}",
-                )
+def _detect_html_smuggling(combined_js: str, res: JsAnalysisResult) -> None:
+    if not (_SMUGGLING_DECODE_RE.search(combined_js) and _SMUGGLING_BLOB_URL_RE.search(combined_js)):
+        return
+    smug_mime = _SMUGGLING_DANGEROUS_MIME_RE.search(combined_js)
+    smug_dl = _SMUGGLING_ARCHIVE_DOWNLOAD_RE.search(combined_js)
+    smug_click = _SMUGGLING_AUTO_CLICK_RE.search(combined_js)
+    if (smug_mime and smug_click) or (smug_dl and smug_click):
+        evidence_part = (smug_dl or smug_mime).group(0)[:160]  # type: ignore[union-attr]
+        res.findings.append(
+            Finding(
+                id="JS_HTML_SMUGGLING",
+                category="exploit_js",
+                severity="high",
+                score_impact=55,
+                title="Атака HTML Smuggling (скрытая сборка и выгрузка файла из памяти браузера)",
+                description=(
+                    "Скрипт декодирует встроенный бинарный буфер (Base64 -> Uint8Array -> Blob) и программно "
+                    "инициирует скачивание архива или исполняемого файла в обход сетевых фильтров."
+                ),
+                evidence=f"atob+Uint8Array+Blob+createObjectURL | {evidence_part}",
             )
+        )
 
-    # 3. Сигнатуры обфускаторов (_0x, Packer, JSFuck)
+
+def _detect_obfuscation_and_dynamic_exec(combined_js: str, res: JsAnalysisResult) -> None:
     hex_arr = _OBFUSCATOR_HEX_ARRAY_RE.search(combined_js)
     hex_rot = _OBFUSCATOR_ROTATION_RE.search(combined_js)
     packer = _DEAN_EDWARDS_PACKER_RE.search(combined_js)
@@ -240,8 +210,6 @@ def analyze_js(
             )
         )
     elif hex_arr:
-        # Одиночный массив _0x без ротатора получает 12 баллов (low), чтобы не давать ложного SUSPICIOUS
-        # на обычных минифицированных библиотеках, но учитывается в комбинациях (has_obfuscation=True).
         res.has_obfuscation = True
         res.findings.append(
             Finding(
@@ -255,7 +223,6 @@ def analyze_js(
             )
         )
 
-    # 4. Динамическое исполнение декодированного кода (eval(atob(...)) и аналоги)
     dyn_match = _DYNAMIC_EXEC_RE.search(combined_js)
     if dyn_match:
         res.has_obfuscation = True
@@ -289,7 +256,8 @@ def analyze_js(
             )
         )
 
-    # 5. Кейлоггер / Перехват буфера обмена
+
+def _detect_surveillance_and_persistence(combined_js: str, res: JsAnalysisResult) -> None:
     kl_match = _KEYLOGGER_RE.search(combined_js)
     if kl_match:
         res.findings.append(
@@ -318,7 +286,6 @@ def analyze_js(
             )
         )
 
-    # 6. Принудительный полноэкранный режим или подозрительный ServiceWorker
     fs_match = _FULLSCREEN_RE.search(combined_js)
     if fs_match:
         res.findings.append(
@@ -347,4 +314,40 @@ def analyze_js(
             )
         )
 
+
+def analyze_js(
+    html_text: str,
+    scripts_list: list[str],
+    unpacked_fragments: list[str],
+    is_trusted_domain: bool,
+    normalized_scripts: list[str] | None = None,
+    norm_techniques: list[str] | None = None,
+) -> JsAnalysisResult:
+    res = JsAnalysisResult()
+
+    raw_js = "\n".join([*scripts_list, *unpacked_fragments])
+    if not raw_js.strip():
+        return res
+
+    if normalized_scripts is not None:
+        norm_frags, frag_techs = normalize_scripts_isolated(unpacked_fragments) if unpacked_fragments else ([], [])
+        normalized_js = "\n".join([*normalized_scripts, *norm_frags])
+        detected_techs = list(norm_techniques or []) + frag_techs
+    else:
+        norm_list, detected_techs = normalize_scripts_isolated([*scripts_list, *unpacked_fragments])
+        normalized_js = "\n".join(norm_list)
+
+    combined_js = raw_js + "\n" + normalized_js
+
+    if detected_techs and not is_trusted_domain:
+        res.has_obfuscation = True
+
+    _detect_clickfix_and_driveby(combined_js, is_trusted_domain, res)
+
+    if is_trusted_domain:
+        return res
+
+    _detect_html_smuggling(combined_js, res)
+    _detect_obfuscation_and_dynamic_exec(combined_js, res)
+    _detect_surveillance_and_persistence(combined_js, res)
     return res

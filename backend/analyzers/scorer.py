@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import re
+from dataclasses import dataclass
 from typing import Optional
 
 from backend.analyzers.dom_analyzer import DomAnalysisResult
@@ -87,6 +88,28 @@ HIGH_CONFIDENCE_FINDING_IDS = frozenset(
     }
 )
 
+_VERDICT_PREFIXES: dict[VerdictLevel, str] = {
+    "CRITICAL": "Критическая угроза! Переход крайне опасен",
+    "DANGEROUS": "Опасно! Высокий риск фишинга или вредоносного кода",
+    "SUSPICIOUS": "Подозрительная страница: требуется осторожность",
+    "UNVERIFIED": "Неподтвержденный источник",
+    "UNKNOWN": "Проверка не завершена",
+    "SAFE": "Низкий уровень риска (признаков подделки не выявлено)",
+}
+
+
+@dataclass(frozen=True)
+class _RiskContext:
+    has_password_or_seed: bool
+    has_first_step_login: bool
+    is_young_domain: bool
+    is_fresh_tls_cert: bool
+    has_hard_attack_signal: bool
+    is_reputable_mature_base: bool
+    downgraded_combosquat: bool
+    has_brand_spoof: bool
+    is_established_domain: bool
+
 
 def compute_recommended_action(
     verdict: VerdictLevel,
@@ -111,31 +134,19 @@ def compute_recommended_action(
     return "allow"
 
 
-def compute_contextual_risk(
+def _collect_base_findings(
+    *,
     url_res: UrlAnalysisResult,
     dom_res: DomAnalysisResult,
     js_res: JsAnalysisResult,
     web3_res: Web3AnalysisResult,
     unpack_res: UnpackResult,
-    ssl_valid: Optional[bool] = None,
-    ssl_error: Optional[str] = None,
-    ssrf_redirect_blocked: Optional[str] = None,
-    direct_malware_download: Optional[str] = None,
-    extra_findings: Optional[list[Finding]] = None,
-    fetch_error: Optional[str] = None,
-    html_was_inspected: bool = True,
-    domain_age_days: Optional[int] = None,
-    ssl_cert_age_hours: Optional[int] = None,
-) -> tuple[int, VerdictLevel, str, list[Finding]]:
-    """
-    Контекстный движок оценки риска v3.1:
-    - Чистая форма входа на собственном домене сайта дает 12 баллов (SAFE), не создавая ложной тревоги;
-    - Форма входа в сочетании с ЛЮБЫМ признаком подделки (бренд в заголовке, гомоглифы,
-      -webkit-text-security, динамический JS-пароль, fetch на чужой хост, atob-упаковка,
-      подозрительный TLD/туннель, невалидный SSL или молодой домен) активирует COMPOUND_CREDENTIAL_PHISHING (+40)
-      и выводит вердикт в DANGEROUS / CRITICAL (80–100);
-    - При ошибке загрузки без критических URL-признаков выставляется UNKNOWN.
-    """
+    ssl_valid: Optional[bool],
+    ssl_error: Optional[str],
+    ssrf_redirect_blocked: Optional[str],
+    direct_malware_download: Optional[str],
+    extra_findings: Optional[list[Finding]],
+) -> list[Finding]:
     all_findings: list[Finding] = [
         *url_res.findings,
         *dom_res.findings,
@@ -193,9 +204,7 @@ def compute_contextual_risk(
         )
 
     if unpack_res.unpacked_fragments and not url_res.is_trusted_domain:
-        # Доказательный подход: сам факт вызова atob()/hex на странице (например, для JSON/JWT/CSS)
-        # не штрафуется, если внутри распакованных фрагментов нет активного/вредоносного содержимого
-        # и нет сопутствующих признаков атаки в DOM/JS/Web3.
+        # Доказательный подход: сам факт вызова atob()/hex (например, JSON/JWT/CSS) не штрафуется без улик.
         has_suspicious_unpacked = any(
             _SUSPICIOUS_UNPACKED_PAYLOAD_RE.search(frag) for frag in unpack_res.unpacked_fragments
         )
@@ -227,7 +236,21 @@ def compute_contextual_risk(
                 )
             )
 
-    # Контекстные комбинированные правила (Compound Multipliers)
+    return all_findings
+
+
+def _apply_contextual_adjustments(
+    all_findings: list[Finding],
+    *,
+    url_res: UrlAnalysisResult,
+    dom_res: DomAnalysisResult,
+    web3_res: Web3AnalysisResult,
+    ssl_valid: Optional[bool],
+    ssrf_redirect_blocked: Optional[str],
+    direct_malware_download: Optional[str],
+    domain_age_days: Optional[int],
+    ssl_cert_age_hours: Optional[int],
+) -> _RiskContext:
     has_password_or_seed = dom_res.stats.password_inputs > 0 or dom_res.stats.seed_phrase_inputs > 0
     has_first_step_login = dom_res.has_first_step_login_form
     is_young_domain = domain_age_days is not None and domain_age_days <= 30
@@ -251,9 +274,7 @@ def compute_contextual_risk(
         and not url_res.has_suspicious_tld_or_host
     )
 
-    # Контекстное смягчение комбосквоттинга на зрелом/репутационном чистом домене:
-    # официальные продуктовые домены (whatsappbusiness.com, sberdevices.ru, googleblog.com и т.д.)
-    # имеют возраст >= 1 года, валидный TLS и не содержат форм кражи данных или вредоносного кода.
+    # Контекстное смягчение комбосквоттинга на зрелом/репутационном чистом домене
     downgraded_combosquat = False
     if is_reputable_mature_base and not has_hard_attack_signal:
         has_typo_or_idn = any(f.id in {"URL_BRAND_TYPOSQUATTING", "URL_PUNYCODE_HOMOGRAPH"} for f in all_findings)
@@ -274,7 +295,7 @@ def compute_contextual_risk(
                     )
                     downgraded_combosquat = True
 
-    # Контекстный Quishing на молодом (<= 90 дн.) или подозрительном домене, даже если текста > 220 символов
+    # Контекстный Quishing на молодом (<= 90 дн.) или подозрительном домене
     if (
         dom_res.has_qr_code_mention
         and not url_res.is_trusted_domain
@@ -296,18 +317,10 @@ def compute_contextual_risk(
             )
         )
 
-    effective_brand_spoof = bool(
-        (url_res.impersonated_brand and not downgraded_combosquat) or dom_res.claimed_brand_in_title
-    )
-    has_brand_spoof = effective_brand_spoof
-    is_established_domain = (
-        is_reputable_mature_base
-        and not effective_brand_spoof
-        and not dom_res.has_aitm_indicator
-    )
+    has_brand_spoof = bool((url_res.impersonated_brand and not downgraded_combosquat) or dom_res.claimed_brand_in_title)
+    is_established_domain = is_reputable_mature_base and not has_brand_spoof and not dom_res.has_aitm_indicator
 
     # Свежий TLS-сертификат (<= 48 ч) — вспомогательный сигнал риска на недоверенном незрелом сайте
-    # (не срабатывает в одиночку на обычных автопродлениях Let's Encrypt)
     if (
         is_fresh_tls_cert
         and not url_res.is_trusted_domain
@@ -329,21 +342,44 @@ def compute_contextual_risk(
             )
         )
 
-    # Комбинация 1: Форма ввода учетных данных (или 1-й шаг логина с признаком подделки/AiTM) на недоверенном домене
-    is_password_phish = has_password_or_seed and (
-        has_brand_spoof
+    return _RiskContext(
+        has_password_or_seed=has_password_or_seed,
+        has_first_step_login=has_first_step_login,
+        is_young_domain=is_young_domain,
+        is_fresh_tls_cert=is_fresh_tls_cert,
+        has_hard_attack_signal=has_hard_attack_signal,
+        is_reputable_mature_base=is_reputable_mature_base,
+        downgraded_combosquat=downgraded_combosquat,
+        has_brand_spoof=has_brand_spoof,
+        is_established_domain=is_established_domain,
+    )
+
+
+def _apply_compound_synergies(
+    all_findings: list[Finding],
+    ctx: _RiskContext,
+    *,
+    url_res: UrlAnalysisResult,
+    dom_res: DomAnalysisResult,
+    js_res: JsAnalysisResult,
+    web3_res: Web3AnalysisResult,
+    unpack_res: UnpackResult,
+    ssl_valid: Optional[bool],
+    domain_age_days: Optional[int],
+) -> None:
+    # Комбинация 1: Форма ввода учетных данных (или 1-й шаг логина с признаком подделки/AiTM)
+    is_password_phish = ctx.has_password_or_seed and (
+        ctx.has_brand_spoof
         or dom_res.has_suspicious_password_mechanic
         or dom_res.has_aitm_indicator
         or url_res.has_suspicious_tld_or_host
         or ssl_valid is False
-        or is_young_domain
-        or (is_fresh_tls_cert and domain_age_days is None)
-        or (bool(unpack_res.unpacked_fragments) and not is_established_domain)
+        or ctx.is_young_domain
+        or (ctx.is_fresh_tls_cert and domain_age_days is None)
+        or (bool(unpack_res.unpacked_fragments) and not ctx.is_established_domain)
     )
-    is_first_step_phish = has_first_step_login and (
-        has_brand_spoof
-        or dom_res.has_aitm_indicator
-        or dom_res.has_suspicious_password_mechanic
+    is_first_step_phish = ctx.has_first_step_login and (
+        ctx.has_brand_spoof or dom_res.has_aitm_indicator or dom_res.has_suspicious_password_mechanic
     )
     if not url_res.is_trusted_domain and (is_password_phish or is_first_step_phish):
         brand_label = (url_res.impersonated_brand or dom_res.claimed_brand_in_title or "целевого сервиса").upper()
@@ -360,7 +396,7 @@ def compute_contextual_risk(
                 ),
                 evidence=(
                     f"Полей пароля: {dom_res.stats.password_inputs}, Seed-полей: {dom_res.stats.seed_phrase_inputs}"
-                    + (", 1-й шаг входа" if has_first_step_login else "")
+                    + (", 1-й шаг входа" if ctx.has_first_step_login else "")
                 ),
             )
         )
@@ -368,9 +404,9 @@ def compute_contextual_risk(
     # Комбинация 1.5: Кросс-доменный редирект на молодой домен (<= 30 дн.) с формой входа
     if (
         url_res.has_cross_domain_redirect
-        and is_young_domain
+        and ctx.is_young_domain
         and not url_res.is_trusted_domain
-        and (has_password_or_seed or has_first_step_login)
+        and (ctx.has_password_or_seed or ctx.has_first_step_login)
     ):
         all_findings.append(
             Finding(
@@ -389,7 +425,7 @@ def compute_contextual_risk(
 
     # Комбинация 2: Обращение к Web3 кошельку + обфускация JS или подозрительный домен
     if web3_res.touches_wallet_provider and (
-        js_res.has_obfuscation or has_brand_spoof or url_res.has_suspicious_tld_or_host or is_young_domain
+        js_res.has_obfuscation or ctx.has_brand_spoof or url_res.has_suspicious_tld_or_host or ctx.is_young_domain
     ):
         all_findings.append(
             Finding(
@@ -406,6 +442,11 @@ def compute_contextual_risk(
             )
         )
 
+
+def _deduplicate_score_and_dampen(
+    all_findings: list[Finding],
+    ctx: _RiskContext,
+) -> tuple[int, list[Finding]]:
     deduped_map: dict[str, Finding] = {}
     for f in all_findings:
         if f.id not in deduped_map or f.score_impact > deduped_map[f.id].score_impact:
@@ -420,32 +461,41 @@ def compute_contextual_risk(
     low_sum = min(25, sum(f.score_impact for f in sorted_findings if f.severity == "low"))
     total_score = min(100, high_med_sum + low_sum)
 
-    # Динамическое доверие по возрасту/репутации домена (RDAP >= 365 дн. или Tranco Top-100k + валидный SSL):
-    # 1) Если на зрелом чистом сайте есть только шумные SPA-эвристики или смягчённый комбосквоттинг -> SAFE (<= 15).
-    # 2) Если нет ни одного жёсткого поведенческого/репутационного индикатора атаки -> мягкий потолок (<= 35,
-    #    не выше SUSPICIOUS), чтобы случайная сумма косвенных эвристик не давала ложный DANGEROUS.
-    if is_established_domain and sorted_findings:
+    # Динамическое доверие по возрасту/репутации домена (RDAP >= 365 дн. или Tranco Top-100k + валидный SSL)
+    if ctx.is_established_domain and sorted_findings:
         only_noisy_or_downgraded = all(
-            (f.id in _ESTABLISHED_DOMAIN_NOISY_IDS) or (f.id == "URL_BRAND_COMBOSQUATTING" and downgraded_combosquat)
+            (f.id in _ESTABLISHED_DOMAIN_NOISY_IDS)
+            or (f.id == "URL_BRAND_COMBOSQUATTING" and ctx.downgraded_combosquat)
             for f in sorted_findings
         )
         if only_noisy_or_downgraded:
             total_score = min(total_score, 15)
-        elif not has_hard_attack_signal and not any(
+        elif not ctx.has_hard_attack_signal and not any(
             (f.id in HIGH_CONFIDENCE_FINDING_IDS or f.id in _MATURE_SOFT_CAP_BLOCKERS)
             for f in sorted_findings
         ):
             total_score = min(total_score, 35)
 
+    return total_score, sorted_findings
+
+
+def _resolve_verdict_and_summary(
+    *,
+    total_score: int,
+    sorted_findings: list[Finding],
+    is_trusted_domain: bool,
+    fetch_error: Optional[str],
+    html_was_inspected: bool,
+) -> tuple[VerdictLevel, str]:
     if total_score >= 80:
         verdict: VerdictLevel = "CRITICAL"
     elif total_score >= 50:
         verdict = "DANGEROUS"
     elif total_score >= 20:
         verdict = "SUSPICIOUS"
-    elif fetch_error and not url_res.is_trusted_domain:
+    elif fetch_error and not is_trusted_domain:
         verdict = "UNKNOWN"
-    elif not html_was_inspected and not url_res.is_trusted_domain:
+    elif not html_was_inspected and not is_trusted_domain:
         verdict = "UNKNOWN"
     else:
         verdict = "SAFE"
@@ -456,20 +506,81 @@ def compute_contextual_risk(
             f"({fetch_error or 'нет HTML-ответа'}). Переход не рекомендуется."
         )
     elif not sorted_findings:
-        if url_res.is_trusted_domain:
+        if is_trusted_domain:
             summary = "Безопасно: верифицированный доверенный домен, признаков вредоносного кода или фишинга не обнаружено."
         else:
             summary = "Проверено (низкий риск): в загруженном HTML и скриптах признаков фишинга, эксплойтов и дрейнеров не выявлено."
     else:
         top_titles = [f.title for f in sorted_findings[:3]]
-        prefix = {
-            "CRITICAL": "Критическая угроза! Переход крайне опасен",
-            "DANGEROUS": "Опасно! Высокий риск фишинга или вредоносного кода",
-            "SUSPICIOUS": "Подозрительная страница: требуется осторожность",
-            "UNVERIFIED": "Неподтвержденный источник",
-            "UNKNOWN": "Проверка не завершена",
-            "SAFE": "Низкий уровень риска (признаков подделки не выявлено)",
-        }[verdict]
-        summary = f"{prefix}: {'; '.join(top_titles)}."
+        summary = f"{_VERDICT_PREFIXES[verdict]}: {'; '.join(top_titles)}."
 
+    return verdict, summary
+
+
+def compute_contextual_risk(
+    url_res: UrlAnalysisResult,
+    dom_res: DomAnalysisResult,
+    js_res: JsAnalysisResult,
+    web3_res: Web3AnalysisResult,
+    unpack_res: UnpackResult,
+    ssl_valid: Optional[bool] = None,
+    ssl_error: Optional[str] = None,
+    ssrf_redirect_blocked: Optional[str] = None,
+    direct_malware_download: Optional[str] = None,
+    extra_findings: Optional[list[Finding]] = None,
+    fetch_error: Optional[str] = None,
+    html_was_inspected: bool = True,
+    domain_age_days: Optional[int] = None,
+    ssl_cert_age_hours: Optional[int] = None,
+) -> tuple[int, VerdictLevel, str, list[Finding]]:
+    """
+    Контекстный движок оценки риска v3.1:
+    прогоняет находки через 5 стадий (сбор → контекстные корректировки →
+    комбинированные правила → дедупликация и soft-cap → итоговый вердикт).
+    """
+    all_findings = _collect_base_findings(
+        url_res=url_res,
+        dom_res=dom_res,
+        js_res=js_res,
+        web3_res=web3_res,
+        unpack_res=unpack_res,
+        ssl_valid=ssl_valid,
+        ssl_error=ssl_error,
+        ssrf_redirect_blocked=ssrf_redirect_blocked,
+        direct_malware_download=direct_malware_download,
+        extra_findings=extra_findings,
+    )
+
+    ctx = _apply_contextual_adjustments(
+        all_findings,
+        url_res=url_res,
+        dom_res=dom_res,
+        web3_res=web3_res,
+        ssl_valid=ssl_valid,
+        ssrf_redirect_blocked=ssrf_redirect_blocked,
+        direct_malware_download=direct_malware_download,
+        domain_age_days=domain_age_days,
+        ssl_cert_age_hours=ssl_cert_age_hours,
+    )
+
+    _apply_compound_synergies(
+        all_findings,
+        ctx,
+        url_res=url_res,
+        dom_res=dom_res,
+        js_res=js_res,
+        web3_res=web3_res,
+        unpack_res=unpack_res,
+        ssl_valid=ssl_valid,
+        domain_age_days=domain_age_days,
+    )
+
+    total_score, sorted_findings = _deduplicate_score_and_dampen(all_findings, ctx)
+    verdict, summary = _resolve_verdict_and_summary(
+        total_score=total_score,
+        sorted_findings=sorted_findings,
+        is_trusted_domain=url_res.is_trusted_domain,
+        fetch_error=fetch_error,
+        html_was_inspected=html_was_inspected,
+    )
     return total_score, verdict, summary, sorted_findings

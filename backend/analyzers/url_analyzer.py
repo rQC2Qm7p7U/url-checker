@@ -525,55 +525,8 @@ def _normalize_skeleton(label: str) -> str:
     return s.translate(HOMOGLYPH_MAP)
 
 
-def analyze_url(
-    target_url: str,
-    final_url: str,
-    redirect_chain: list[str],
-    tls_san_domains: list[str] | None = None,
-) -> UrlAnalysisResult:
-    res = UrlAnalysisResult()
-    raw_stripped = target_url.strip()
-    parsed_target = urllib.parse.urlsplit(raw_stripped)
-    parsed_final = urllib.parse.urlsplit(final_url.strip())
-
-    scheme = (parsed_target.scheme or "").lower()
-
-    if scheme in {"javascript", "vbscript", "data"}:
-        res.findings.append(
-            Finding(
-                id="URL_DANGEROUS_SCHEME",
-                category="url_spoofing",
-                severity="critical",
-                score_impact=65,
-                title=f"Исполняемая или встроенная URI-схема ({scheme}:)",
-                description=(
-                    "Ссылка не ведет на обычный веб-сервер, а содержит встроенный исполняемый код "
-                    "или закодированную HTML-страницу внутри самого URL (Data/JS URI Phishing)."
-                ),
-                evidence=raw_stripped[:220],
-            )
-        )
-        return res
-
-    if scheme in {"tel", "sms"}:
-        return res
-
-    if scheme == "mailto":
-        # Почтовая ссылка (например, mailto:user@company.com в Gmail):
-        # символ '@' здесь является частью email-адреса, а НЕ Userinfo Spoofing.
-        # Извлекаем домен получателя и проверяем его на тайпосквоттинг / омоглифы / опасный TLD.
-        addr_part = urllib.parse.unquote(parsed_target.path or "").split(",")[0].strip()
-        if "@" not in addr_part:
-            return res
-        email_host = addr_part.rpartition("@")[2].strip().lower().rstrip(".")
-        if not email_host:
-            return res
-        parsed_target = urllib.parse.urlsplit(f"https://{email_host}")
-        parsed_final = parsed_target
-        raw_stripped = f"https://{email_host}"
-        final_url = raw_stripped
-
-    for checked_url in {raw_stripped, final_url}:
+def _check_userinfo_spoofing(urls: set[str], res: UrlAnalysisResult) -> None:
+    for checked_url in urls:
         sp = urllib.parse.urlsplit(checked_url)
         if "@" in sp.netloc:
             user_part, _, real_host = sp.netloc.rpartition("@")
@@ -591,75 +544,48 @@ def analyze_url(
                     evidence=sp.netloc[:200],
                 )
             )
-            break
+            return
 
-    hostname = (parsed_final.hostname or parsed_target.hostname or "").lower()
-    if not hostname:
-        return res
 
-    is_ip_host = False
-    try:
-        ipaddress.ip_address(hostname.strip("[]"))
-        is_ip_host = True
-    except ValueError:
-        pass
-
-    open_redirect_finding = None
+def _detect_open_redirect(urls: set[str], hostname: str) -> Finding | None:
     page_reg_for_redir = get_registrable_domain(hostname)
-    for checked_url in {raw_stripped, final_url}:
+    for checked_url in urls:
         sp = urllib.parse.urlsplit(checked_url)
         query_params = urllib.parse.parse_qs(sp.query)
         for k, values in query_params.items():
-            if k.lower() in REDIRECT_PARAM_NAMES:
-                for val in values:
-                    if val.startswith(("http://", "https://", "//", "javascript:", "data:")):
-                        target_redir_host = (urllib.parse.urlsplit(val).hostname or "").lower()
-                        target_redir_reg = get_registrable_domain(target_redir_host)
-                        is_redir_ugc = any(
-                            target_redir_host == uh or target_redir_host.endswith("." + uh)
-                            for uh in USER_CONTENT_AND_TUNNEL_HOSTS
-                        )
-                        is_same_site_safe_redir = (
-                            bool(target_redir_reg)
-                            and target_redir_reg == page_reg_for_redir
-                            and not is_redir_ugc
-                        )
-                        if target_redir_host and target_redir_host != hostname and not is_same_site_safe_redir:
-                            open_redirect_finding = Finding(
-                                id="URL_OPEN_REDIRECT",
-                                category="url_spoofing",
-                                severity="medium",
-                                score_impact=22,
-                                title=f"Скрытый редирект в параметре запроса ('{k}')",
-                                description=(
-                                    f"URL содержит параметр перенаправления '{k}', ведущий на внешний хост '{target_redir_host}'. "
-                                    "Атакующие используют это для обхода почтовых фильтров через доверенные домены."
-                                ),
-                                evidence=f"{k}={val[:140]}",
-                            )
-                            break
+            if k.lower() not in REDIRECT_PARAM_NAMES:
+                continue
+            for val in values:
+                if not val.startswith(("http://", "https://", "//", "javascript:", "data:")):
+                    continue
+                target_redir_host = (urllib.parse.urlsplit(val).hostname or "").lower()
+                target_redir_reg = get_registrable_domain(target_redir_host)
+                is_redir_ugc = any(
+                    target_redir_host == uh or target_redir_host.endswith("." + uh)
+                    for uh in USER_CONTENT_AND_TUNNEL_HOSTS
+                )
+                is_same_site_safe_redir = (
+                    bool(target_redir_reg)
+                    and target_redir_reg == page_reg_for_redir
+                    and not is_redir_ugc
+                )
+                if target_redir_host and target_redir_host != hostname and not is_same_site_safe_redir:
+                    return Finding(
+                        id="URL_OPEN_REDIRECT",
+                        category="url_spoofing",
+                        severity="medium",
+                        score_impact=22,
+                        title=f"Скрытый редирект в параметре запроса ('{k}')",
+                        description=(
+                            f"URL содержит параметр перенаправления '{k}', ведущий на внешний хост '{target_redir_host}'. "
+                            "Атакующие используют это для обхода почтовых фильтров через доверенные домены."
+                        ),
+                        evidence=f"{k}={val[:140]}",
+                    )
+    return None
 
-    res.is_trusted_domain = is_trusted_hostname(hostname) and (open_redirect_finding is None)
-    res.is_soft_reputable_domain = (
-        (res.is_trusted_domain or is_soft_reputable_hostname(hostname))
-        and (open_redirect_finding is None)
-        and not is_ip_host
-    )
 
-    if is_ip_host and hostname not in {"127.0.0.1"}:
-        res.has_suspicious_tld_or_host = True
-        res.findings.append(
-            Finding(
-                id="URL_RAW_IP_HOST",
-                category="url_spoofing",
-                severity="medium",
-                score_impact=25,
-                title="Использование прямого IP-адреса вместо домена",
-                description="Легитимные сервисы крайне редко просят вводить данные на страницах, открытых напрямую по IP-адресу.",
-                evidence=final_url[:200],
-            )
-        )
-
+def _check_idn_and_punycode(hostname: str, res: UrlAnalysisResult) -> str:
     labels = hostname.split(".")
     decoded_labels: list[str] = []
     has_punycode = False
@@ -695,11 +621,12 @@ def analyze_url(
                 evidence=f"{hostname} -> {decoded_hostname} ({idn_suspicious_reason})",
             )
         )
+    return decoded_hostname
 
-    matched_ugc_tunnel = False
+
+def _check_ephemeral_and_ddns_hosts(hostname: str, res: UrlAnalysisResult) -> None:
     for ugc_host in USER_CONTENT_AND_TUNNEL_HOSTS:
         if hostname == ugc_host or hostname.endswith("." + ugc_host):
-            matched_ugc_tunnel = True
             res.has_suspicious_tld_or_host = True
             res.findings.append(
                 Finding(
@@ -715,95 +642,103 @@ def analyze_url(
                     evidence=hostname,
                 )
             )
-            break
+            return
 
-    if not matched_ugc_tunnel:
-        for ddns_host in DDNS_AND_CLOUD_BUCKET_HOSTS:
-            if hostname == ddns_host or hostname.endswith("." + ddns_host):
-                res.has_suspicious_tld_or_host = True
-                res.findings.append(
-                    Finding(
-                        id="URL_DDNS_OR_CLOUD_BUCKET",
-                        category="network",
-                        severity="low",
-                        score_impact=12,
-                        title=f"Динамический DNS / облачный бакет или IPFS-шлюз ({ddns_host})",
-                        description=(
-                            f"Хост '{hostname}' использует бесплатный DDNS, облачное хранилище или IPFS-шлюз ({ddns_host}). "
-                            "Сам по себе ресурс может быть легитимным, но в сочетании с формой входа или Web3 это высокий риск."
-                        ),
-                        evidence=hostname,
-                    )
+    for ddns_host in DDNS_AND_CLOUD_BUCKET_HOSTS:
+        if hostname == ddns_host or hostname.endswith("." + ddns_host):
+            res.has_suspicious_tld_or_host = True
+            res.findings.append(
+                Finding(
+                    id="URL_DDNS_OR_CLOUD_BUCKET",
+                    category="network",
+                    severity="low",
+                    score_impact=12,
+                    title=f"Динамический DNS / облачный бакет или IPFS-шлюз ({ddns_host})",
+                    description=(
+                        f"Хост '{hostname}' использует бесплатный DDNS, облачное хранилище или IPFS-шлюз ({ddns_host}). "
+                        "Сам по себе ресурс может быть легитимным, но в сочетании с формой входа или Web3 это высокий риск."
+                    ),
+                    evidence=hostname,
                 )
-                break
+            )
+            return
 
-    if not res.is_trusted_domain and not is_ip_host:
-        reg_domain = get_registrable_domain(decoded_hostname)
-        sld = get_sld_label(decoded_hostname)
-        suffix = get_public_suffix(decoded_hostname)
-        host_without_suffix = (
-            decoded_hostname[: -(len(suffix) + 1)]
-            if suffix and decoded_hostname.endswith("." + suffix)
-            else decoded_hostname
-        )
-        full_host_clean = host_without_suffix.replace(".", "-")
-        tokens = [t for t in re.split(r"[-_.]", full_host_clean) if t]
 
-        for brand, official_set in BRAND_OFFICIAL_DOMAINS.items():
-            if _cert_san_proves_brand_ownership(reg_domain, official_set, tls_san_domains):
+def _check_brand_impersonation(
+    decoded_hostname: str,
+    tls_san_domains: list[str] | None,
+    res: UrlAnalysisResult,
+) -> None:
+    reg_domain = get_registrable_domain(decoded_hostname)
+    sld = get_sld_label(decoded_hostname)
+    suffix = get_public_suffix(decoded_hostname)
+    host_without_suffix = (
+        decoded_hostname[: -(len(suffix) + 1)]
+        if suffix and decoded_hostname.endswith("." + suffix)
+        else decoded_hostname
+    )
+    full_host_clean = host_without_suffix.replace(".", "-")
+    tokens = [t for t in re.split(r"[-_.]", full_host_clean) if t]
+
+    for brand, official_set in BRAND_OFFICIAL_DOMAINS.items():
+        if _cert_san_proves_brand_ownership(reg_domain, official_set, tls_san_domains):
+            continue
+
+        if (
+            len(brand) >= 4
+            and reg_domain not in official_set
+            and _matches_brand_combosquat(brand, full_host_clean, tokens)
+        ):
+            res.impersonated_brand = brand
+            res.findings.append(
+                Finding(
+                    id="URL_BRAND_COMBOSQUATTING",
+                    category="url_spoofing",
+                    severity="high",
+                    score_impact=40,
+                    title=f"Подозрение на комбосквоттинг бренда '{brand.upper()}'",
+                    description=(
+                        f"Домен '{decoded_hostname}' (регистрационный домен '{reg_domain}') использует имя бренда '{brand}', "
+                        f"но не принадлежит официальным доменам ({', '.join(sorted(official_set)[:2])})."
+                    ),
+                    evidence=f"Host: {decoded_hostname} (eTLD+1: {reg_domain}, бренд: {brand})",
+                )
+            )
+            return
+
+        for token in (sld, *tokens):
+            if len(token) < 4:
                 continue
-
-            if len(brand) >= 4 and reg_domain not in official_set and _matches_brand_combosquat(
-                brand, full_host_clean, tokens
+            skeleton = _normalize_skeleton(token)
+            dist = _levenshtein(token.lower(), brand)
+            skel_dist = _levenshtein(skeleton, brand)
+            if (token.lower() != brand and skeleton == brand) or (
+                len(brand) >= 5 and (dist == 1 or skel_dist == 1)
             ):
                 res.impersonated_brand = brand
                 res.findings.append(
                     Finding(
-                        id="URL_BRAND_COMBOSQUATTING",
+                        id="URL_BRAND_TYPOSQUATTING",
                         category="url_spoofing",
                         severity="high",
-                        score_impact=40,
-                        title=f"Подозрение на комбосквоттинг бренда '{brand.upper()}'",
+                        score_impact=42,
+                        title=f"Тайпсквоттинг / омоглиф-подмена бренда '{brand.upper()}'",
                         description=(
-                            f"Домен '{decoded_hostname}' (регистрационный домен '{reg_domain}') использует имя бренда '{brand}', "
-                            f"но не принадлежит официальным доменам ({', '.join(sorted(official_set)[:2])})."
+                            f"Сегмент домена '{token}' визуально или структурно имитирует бренд '{brand}' "
+                            f"(расстояние редактирования = {min(dist, skel_dist)})."
                         ),
-                        evidence=f"Host: {decoded_hostname} (eTLD+1: {reg_domain}, бренд: {brand})",
+                        evidence=f"{decoded_hostname} (сегмент '{token}' ~ '{brand}')",
                     )
                 )
-                break
+                return
 
-            candidates = [sld, *tokens]
-            matched_typo = False
-            for token in candidates:
-                if len(token) < 4:
-                    continue
-                skeleton = _normalize_skeleton(token)
-                dist = _levenshtein(token.lower(), brand)
-                skel_dist = _levenshtein(skeleton, brand)
-                if (token.lower() != brand and skeleton == brand) or (
-                    len(brand) >= 5 and (dist == 1 or skel_dist == 1)
-                ):
-                    res.impersonated_brand = brand
-                    res.findings.append(
-                        Finding(
-                            id="URL_BRAND_TYPOSQUATTING",
-                            category="url_spoofing",
-                            severity="high",
-                            score_impact=42,
-                            title=f"Тайпсквоттинг / омоглиф-подмена бренда '{brand.upper()}'",
-                            description=(
-                                f"Сегмент домена '{token}' визуально или структурно имитирует бренд '{brand}' "
-                                f"(расстояние редактирования = {min(dist, skel_dist)})."
-                            ),
-                            evidence=f"{decoded_hostname} (сегмент '{token}' ~ '{brand}')",
-                        )
-                    )
-                    matched_typo = True
-                    break
-            if matched_typo:
-                break
 
+def _check_high_risk_tld_and_redirects(
+    hostname: str,
+    parsed_target: urllib.parse.SplitResult,
+    redirect_chain: list[str],
+    res: UrlAnalysisResult,
+) -> None:
     for tld in HIGH_RISK_TLDS:
         if hostname.endswith(tld):
             res.has_suspicious_tld_or_host = True
@@ -823,10 +758,6 @@ def analyze_url(
             )
             break
 
-    if open_redirect_finding is not None:
-        res.findings.append(open_redirect_finding)
-
-    # Проверяем, произошёл ли кросс-доменный HTTP-редирект (исходный eTLD+1 != конечный eTLD+1)
     start_host = (parsed_target.hostname or "").lower()
     if start_host and hostname:
         start_reg = get_registrable_domain(start_host)
@@ -846,5 +777,99 @@ def analyze_url(
                 evidence=" -> ".join(u[:70] for u in redirect_chain[:4]),
             )
         )
+
+
+def analyze_url(
+    target_url: str,
+    final_url: str,
+    redirect_chain: list[str],
+    tls_san_domains: list[str] | None = None,
+) -> UrlAnalysisResult:
+    res = UrlAnalysisResult()
+    raw_stripped = target_url.strip()
+    parsed_target = urllib.parse.urlsplit(raw_stripped)
+    parsed_final = urllib.parse.urlsplit(final_url.strip())
+
+    scheme = (parsed_target.scheme or "").lower()
+
+    if scheme in {"javascript", "vbscript", "data"}:
+        res.findings.append(
+            Finding(
+                id="URL_DANGEROUS_SCHEME",
+                category="url_spoofing",
+                severity="critical",
+                score_impact=65,
+                title=f"Исполняемая или встроенная URI-схема ({scheme}:)",
+                description=(
+                    "Ссылка не ведет на обычный веб-сервер, а содержит встроенный исполняемый код "
+                    "или закодированную HTML-страницу внутри самого URL (Data/JS URI Phishing)."
+                ),
+                evidence=raw_stripped[:220],
+            )
+        )
+        return res
+
+    if scheme in {"tel", "sms"}:
+        return res
+
+    if scheme == "mailto":
+        addr_part = urllib.parse.unquote(parsed_target.path or "").split(",")[0].strip()
+        if "@" not in addr_part:
+            return res
+        email_host = addr_part.rpartition("@")[2].strip().lower().rstrip(".")
+        if not email_host:
+            return res
+        parsed_target = urllib.parse.urlsplit(f"https://{email_host}")
+        parsed_final = parsed_target
+        raw_stripped = f"https://{email_host}"
+        final_url = raw_stripped
+
+    checked_urls = {raw_stripped, final_url}
+    _check_userinfo_spoofing(checked_urls, res)
+
+    hostname = (parsed_final.hostname or parsed_target.hostname or "").lower()
+    if not hostname:
+        return res
+
+    is_ip_host = False
+    try:
+        ipaddress.ip_address(hostname.strip("[]"))
+        is_ip_host = True
+    except ValueError:
+        pass
+
+    open_redirect_finding = _detect_open_redirect(checked_urls, hostname)
+
+    res.is_trusted_domain = is_trusted_hostname(hostname) and (open_redirect_finding is None)
+    res.is_soft_reputable_domain = (
+        (res.is_trusted_domain or is_soft_reputable_hostname(hostname))
+        and (open_redirect_finding is None)
+        and not is_ip_host
+    )
+
+    if is_ip_host and hostname not in {"127.0.0.1"}:
+        res.has_suspicious_tld_or_host = True
+        res.findings.append(
+            Finding(
+                id="URL_RAW_IP_HOST",
+                category="url_spoofing",
+                severity="medium",
+                score_impact=25,
+                title="Использование прямого IP-адреса вместо домена",
+                description="Легитимные сервисы крайне редко просят вводить данные на страницах, открытых напрямую по IP-адресу.",
+                evidence=final_url[:200],
+            )
+        )
+
+    decoded_hostname = _check_idn_and_punycode(hostname, res)
+    _check_ephemeral_and_ddns_hosts(hostname, res)
+
+    if not res.is_trusted_domain and not is_ip_host:
+        _check_brand_impersonation(decoded_hostname, tls_san_domains, res)
+
+    _check_high_risk_tld_and_redirects(hostname, parsed_target, redirect_chain, res)
+
+    if open_redirect_finding is not None:
+        res.findings.append(open_redirect_finding)
 
     return res

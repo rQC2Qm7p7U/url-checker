@@ -378,6 +378,688 @@ def _find_brand_with_homoglyphs(text: str, page_reg_domain: str) -> tuple[str, b
     return "", False, ""
 
 
+@dataclass
+class _DomScanContext:
+    final_url: str
+    page_host: str
+    page_reg_domain: str
+    is_trusted_domain: bool
+    doc: object
+    combined_html: str
+    visible_text: str
+    normalized_scripts_blob: str
+    normalized_full_source: str
+    hidden_classes: set[str]
+    hidden_ids: set[str]
+    all_iframes_hidden: bool
+    masked_pwd_classes: set[str]
+    masked_pwd_ids: set[str]
+    all_inputs_masked: bool
+
+
+def _detect_webhook_exfiltration(ctx: _DomScanContext, res: DomAnalysisResult) -> None:
+    tg_match = _TELEGRAM_EXFIL_RE.search(ctx.normalized_full_source)
+    if tg_match:
+        res.findings.append(
+            Finding(
+                id="DOM_EXFIL_TELEGRAM_BOT",
+                category="phishing",
+                severity="critical",
+                score_impact=65,
+                title="Прямая отправка украденных данных в Telegram Bot API",
+                description=(
+                    "В коде страницы (включая склейку массивов join, шаблонные строки и .reverse()) обнаружен "
+                    "токен Telegram-бота и вызов sendMessage для эксфильтрации данных."
+                ),
+                evidence=tg_match.group(0)[:200],
+            )
+        )
+
+    discord_match = _DISCORD_WEBHOOK_RE.search(ctx.normalized_full_source)
+    if discord_match:
+        res.findings.append(
+            Finding(
+                id="DOM_EXFIL_DISCORD_WEBHOOK",
+                category="phishing",
+                severity="critical",
+                score_impact=60,
+                title="Эксфильтрация данных через Discord Webhook",
+                description="Страница отправляет собранные данные напрямую во внешний Discord-канал через вебхук.",
+                evidence=discord_match.group(0)[:200],
+            )
+        )
+
+    slack_match = _SLACK_WEBHOOK_RE.search(ctx.normalized_full_source)
+    if slack_match:
+        res.findings.append(
+            Finding(
+                id="DOM_EXFIL_SLACK_WEBHOOK",
+                category="phishing",
+                severity="critical",
+                score_impact=60,
+                title="Эксфильтрация данных через Slack Incoming Webhook",
+                description="В клиентском коде страницы обнаружен секретный URL входящего Slack Webhook для отправки данных.",
+                evidence=slack_match.group(0)[:200],
+            )
+        )
+
+
+def _detect_password_and_seed_inputs(ctx: _DomScanContext, res: DomAnalysisResult) -> None:
+    forms = ctx.doc.find_all("form")
+    res.stats.forms_count = len(forms)
+
+    all_inputs = ctx.doc.find_all(["input", "textarea"])
+    password_inputs = [
+        inp for inp in all_inputs if inp.tag == "input" and inp.get("type").lower() == "password"
+    ]
+    res.stats.password_inputs = len(password_inputs)
+
+    # Проверяем поля <input type="text">, замаскированные под пароль через -webkit-text-security
+    for inp in all_inputs:
+        if inp.tag != "input" or inp.get("type").lower() == "password":
+            continue
+        inp_style = inp.get("style")
+        inp_classes = {c.strip().lower() for c in inp.get("class").split() if c.strip()}
+        inp_id = inp.get("id").strip().lower()
+        is_css_masked = (
+            bool(_TEXT_SECURITY_STYLE_RE.search(inp_style))
+            or ctx.all_inputs_masked
+            or bool(inp_classes & ctx.masked_pwd_classes)
+            or (bool(inp_id) and inp_id in ctx.masked_pwd_ids)
+        )
+        if is_css_masked and not ctx.is_trusted_domain:
+            res.stats.password_inputs += 1
+            res.has_suspicious_password_mechanic = True
+            res.findings.append(
+                Finding(
+                    id="DOM_DISGUISED_PASSWORD_INPUT",
+                    category="phishing",
+                    severity="high",
+                    score_impact=40,
+                    title="Замаскированное поле пароля (type='text' со стилем -webkit-text-security)",
+                    description=(
+                        "Поле ввода пароля намеренно объявлено как текстовое (<input type='text'>), но скрывает "
+                        "вводимые символы точками через CSS-свойство -webkit-text-security для обхода браузерных защит."
+                    ),
+                    evidence=inp.to_html_snippet()[:200],
+                )
+            )
+            break
+
+    # Проверяем динамическое создание поля пароля через JS (например, input.type = "pass"+"word")
+    dyn_pwd_match = _DYNAMIC_PASSWORD_JS_RE.search(ctx.normalized_scripts_blob)
+    if dyn_pwd_match and not ctx.is_trusted_domain:
+        if res.stats.password_inputs == 0:
+            res.stats.password_inputs = 1
+        res.has_suspicious_password_mechanic = True
+        res.findings.append(
+            Finding(
+                id="JS_DYNAMIC_PASSWORD_INPUT",
+                category="phishing",
+                severity="high",
+                score_impact=40,
+                title="Динамическое создание поля пароля через JavaScript",
+                description=(
+                    "Поле для ввода пароля создается или модифицируется скриптом во время выполнения "
+                    "(техника уклонения от простых HTML-сканеров)."
+                ),
+                evidence=dyn_pwd_match.group(0)[:180],
+            )
+        )
+
+    # Поиск seed-фраз и 12/24-польных сеток
+    seed_related_inputs = sum(
+        1
+        for inp in all_inputs
+        if _SEED_KEYWORDS_RE.search(
+            " ".join(inp.get(attr, "") for attr in ("name", "id", "placeholder", "aria-label", "class"))
+        )
+    )
+    word_grid_inputs = [
+        i
+        for i in all_inputs
+        if i.tag == "input" and i.get("type", "text").lower() in {"text", "password", ""}
+    ]
+    has_seed_grid_without_keywords = _is_uniform_seed_grid(word_grid_inputs)
+    if not has_seed_grid_without_keywords:
+        for form in forms:
+            form_word_inputs = [
+                i
+                for i in form.find_all("input")
+                if i.get("type", "text").lower() in {"text", "password", ""}
+            ]
+            if _is_uniform_seed_grid(form_word_inputs):
+                has_seed_grid_without_keywords = True
+                word_grid_inputs = form_word_inputs
+                break
+
+    if seed_related_inputs > 0 or has_seed_grid_without_keywords:
+        res.stats.seed_phrase_inputs = max(
+            seed_related_inputs,
+            len(word_grid_inputs) if has_seed_grid_without_keywords else 0,
+        )
+        if not ctx.is_trusted_domain:
+            evidence_snippet = _SEED_KEYWORDS_RE.search(ctx.combined_html)
+            res.findings.append(
+                Finding(
+                    id="DOM_SEED_PHRASE_HARVEST",
+                    category="phishing",
+                    severity="critical",
+                    score_impact=65,
+                    title="Кража криптографической Seed-фразы (сетка из 12/24 полей или мнемоника)",
+                    description=(
+                        "Обнаружена характерная сетка из 12–24 полей ввода или запрос секретной фразы восстановления кошелька. "
+                        "Легитимные Web3-сервисы никогда не запрашивают мнемоническую фразу на сайте."
+                    ),
+                    evidence=(
+                        f"Полей ввода в сетке: {res.stats.seed_phrase_inputs}; "
+                        f"маркер: '{evidence_snippet.group(0) if evidence_snippet else '12/24 input grid'}'"
+                    ),
+                )
+            )
+
+    # Анализ форм с паролями, их action и JS-отправки через fetch/XHR
+    if res.stats.password_inputs > 0 and not ctx.is_trusted_domain:
+        cross_origin_found = False
+        for form in forms:
+            action = form.get("action").strip()
+            if not action:
+                continue
+
+            if action.lower().startswith("mailto:") or "formsubmit.co" in action.lower() or "formspree.io" in action.lower():
+                cross_origin_found = True
+                res.has_suspicious_password_mechanic = True
+                res.findings.append(
+                    Finding(
+                        id="DOM_SUSPICIOUS_FORM_ACTION",
+                        category="phishing",
+                        severity="critical",
+                        score_impact=55,
+                        title="Отправка пароля через почтовый шлюз или внешний конструктор форм",
+                        description=f"Форма входа с полем пароля отправляет данные на подозрительный обработчик: '{action}'.",
+                        evidence=form.to_html_snippet()[:220],
+                    )
+                )
+                break
+
+            if action.startswith(("http://", "https://", "//")):
+                full_action = urllib.parse.urljoin(ctx.final_url, action)
+                action_parsed = urllib.parse.urlsplit(full_action)
+                action_host = (action_parsed.hostname or "").lower()
+                action_reg = get_registrable_domain(action_host)
+
+                if (
+                    (action_reg and ctx.page_reg_domain and action_reg != ctx.page_reg_domain and not _is_trusted_auth_endpoint(full_action))
+                    or action_parsed.scheme == "http"
+                ):
+                    cross_origin_found = True
+                    res.has_suspicious_password_mechanic = True
+                    res.findings.append(
+                        Finding(
+                            id="DOM_CROSS_ORIGIN_PASSWORD",
+                            category="phishing",
+                            severity="high",
+                            score_impact=45,
+                            title="Отправка пароля на сторонний или незащищенный хост",
+                            description=(
+                                f"Форма ввода пароля на '{ctx.page_host}' передает учетные данные на другой домен "
+                                f"или по незащищенному протоколу ('{full_action}')."
+                            ),
+                            evidence=f'<form action="{action}">',
+                        )
+                    )
+                    break
+
+        js_net_match = _JS_NETWORK_EXFIL_RE.search(ctx.normalized_scripts_blob)
+        if js_net_match:
+            target_ep = js_net_match.group(1) or js_net_match.group(0)
+            is_foreign_fetch = False
+            if target_ep.startswith(("http://", "https://")):
+                ep_host = (urllib.parse.urlsplit(target_ep).hostname or "").lower()
+                ep_reg = get_registrable_domain(ep_host)
+                if (
+                    (not ctx.page_reg_domain or (ep_reg and ep_reg != ctx.page_reg_domain))
+                    and not _is_trusted_auth_endpoint(target_ep)
+                ):
+                    is_foreign_fetch = True
+
+            if is_foreign_fetch:
+                res.has_suspicious_password_mechanic = True
+                res.findings.append(
+                    Finding(
+                        id="DOM_JS_CREDENTIAL_EXFIL",
+                        category="phishing",
+                        severity="high",
+                        score_impact=45,
+                        title="Асинхронная отправка учетных данных на сторонний сервер (fetch/XHR)",
+                        description=(
+                            "На странице с полем пароля скрипт перехватывает данные и отправляет их "
+                            f"на внешний домен ({js_net_match.group(0)[:80]})."
+                        ),
+                        evidence=js_net_match.group(0)[:200],
+                    )
+                )
+
+        if not cross_origin_found:
+            res.findings.append(
+                Finding(
+                    id="DOM_PASSWORD_ON_UNTRUSTED",
+                    category="phishing",
+                    severity="low",
+                    score_impact=12,
+                    title="Форма ввода пароля на собственном неверифицированном домене",
+                    description="Страница содержит стандартное поле ввода пароля.",
+                    evidence=f"Найдено полей пароля: {res.stats.password_inputs}",
+                )
+            )
+
+    # Сторонние webhook-приёмники строго в паре с полем пароля или seed-фразой
+    if not ctx.is_trusted_domain and (res.stats.password_inputs > 0 or res.stats.seed_phrase_inputs > 0):
+        tp_exfil = _THIRD_PARTY_EXFIL_WEBHOOK_RE.search(ctx.normalized_full_source)
+        if tp_exfil:
+            res.has_suspicious_password_mechanic = True
+            res.findings.append(
+                Finding(
+                    id="DOM_EXFIL_THIRD_PARTY_WEBHOOK",
+                    category="phishing",
+                    severity="critical",
+                    score_impact=55,
+                    title="Отправка учетных данных через внешний webhook / конструктор форм",
+                    description=(
+                        "На странице с полем пароля или seed-фразой обнаружена отправка данных в сторонний "
+                        "сервис сбора форм или вебхуков (Google Forms, Webhook.site, Pipedream, EmailJS и др.)."
+                    ),
+                    evidence=tp_exfil.group(0)[:200],
+                )
+            )
+
+    # Контекстная детекция 1-го шага входа (email / tel / OTP без поля пароля)
+    if res.stats.password_inputs == 0 and not ctx.is_trusted_domain:
+        has_first_step_input = False
+        for inp in all_inputs:
+            if inp.tag != "input":
+                continue
+            itype = inp.get("type", "text").lower()
+            ac = inp.get("autocomplete", "").lower()
+            hints = " ".join(inp.get(a, "") for a in ("name", "id", "placeholder", "aria-label"))
+            if (
+                itype in {"email", "tel"}
+                or ac in {"username", "email", "tel", "one-time-code"}
+                or (itype in {"text", ""} and _FIRST_STEP_INPUT_HINT_RE.search(hints))
+            ):
+                has_first_step_input = True
+                break
+        if has_first_step_input:
+            title_el = ctx.doc.find("title")
+            t_txt = title_el.get_text(" ", strip=True) if title_el else ""
+            ctl_txt = " ".join(
+                el.get_text(" ", strip=True) for el in ctx.doc.find_all(["h1", "h2", "h3", "button", "label"])
+            )
+            intent_blob = f"{t_txt} {ctl_txt}"
+            if _LOGIN_INTENT_RE.search(intent_blob) and not _NEWSLETTER_INTENT_RE.search(intent_blob):
+                res.has_first_step_login_form = True
+
+
+def _detect_aitm_canonical_mismatch(ctx: _DomScanContext, res: DomAnalysisResult, has_any_login_form: bool) -> None:
+    if ctx.is_trusted_domain or not has_any_login_form:
+        return
+
+    aitm_brand = ""
+    aitm_evidence = ""
+
+    for link in ctx.doc.find_all("link"):
+        rel_val = link.get("rel", "").lower()
+        href_val = link.get("href", "").strip()
+        if not href_val:
+            continue
+        if "canonical" in rel_val:
+            b, _h = _match_official_brand_for_url(href_val, ctx.page_reg_domain, include_exclusive_cdn=False)
+            if b:
+                aitm_brand, aitm_evidence = b, f'<link rel="canonical" href="{href_val[:140]}">'
+                break
+        elif "icon" in rel_val or "stylesheet" in rel_val:
+            b, h = _match_official_brand_for_url(href_val, ctx.page_reg_domain, include_exclusive_cdn=True)
+            if b and h and any(h == c or h.endswith("." + c) for c in _EXCLUSIVE_BRAND_LOGIN_ASSET_DOMAINS):
+                aitm_brand, aitm_evidence = b, f'<link rel="{rel_val}" href="{href_val[:140]}">'
+                break
+
+    if not aitm_brand:
+        for base_node in ctx.doc.find_all("base"):
+            b_href = base_node.get("href", "").strip()
+            b, _h = _match_official_brand_for_url(b_href, ctx.page_reg_domain, include_exclusive_cdn=False)
+            if b:
+                aitm_brand, aitm_evidence = b, f'<base href="{b_href[:140]}">'
+                break
+
+    if not aitm_brand:
+        for meta in ctx.doc.find_all("meta"):
+            if meta.get("property", "").strip().lower() == "og:url":
+                og_val = meta.get("content", "").strip()
+                b, _h = _match_official_brand_for_url(og_val, ctx.page_reg_domain, include_exclusive_cdn=False)
+                if b:
+                    aitm_brand, aitm_evidence = b, f'<meta property="og:url" content="{og_val[:140]}">'
+                    break
+
+    if not aitm_brand:
+        for asset_node in ctx.doc.find_all(["img", "script"]):
+            src_val = asset_node.get("src", "").strip()
+            if not src_val:
+                continue
+            b, h = _match_official_brand_for_url(src_val, ctx.page_reg_domain, include_exclusive_cdn=True)
+            if b and h and any(h == c or h.endswith("." + c) for c in _EXCLUSIVE_BRAND_LOGIN_ASSET_DOMAINS):
+                aitm_brand, aitm_evidence = b, f'<{asset_node.tag} src="{src_val[:140]}">'
+                break
+
+    if aitm_brand:
+        res.has_aitm_indicator = True
+        res.has_suspicious_password_mechanic = True
+        if not res.claimed_brand_in_title:
+            res.claimed_brand_in_title = aitm_brand
+        res.findings.append(
+            Finding(
+                id="DOM_AITM_BRAND_CANONICAL_MISMATCH",
+                category="phishing",
+                severity="critical",
+                score_impact=55,
+                title=f"Признак AiTM / прокси-фишинга бренда '{aitm_brand.upper()}' (несоответствие canonical/ассетов)",
+                description=(
+                    f"Страница входа открыта на чужом домене '{ctx.page_host}', но её метаданные "
+                    f"(canonical / og:url / base href или login-CDN) указывают на официальный сервис '{aitm_brand.upper()}'."
+                ),
+                evidence=aitm_evidence,
+            )
+        )
+
+
+def _detect_bitb_fake_window(ctx: _DomScanContext, res: DomAnalysisResult) -> bool:
+    if ctx.is_trusted_domain:
+        return False
+    for text_match in _BITB_FAKE_URLS_RE.finditer(ctx.visible_text):
+        fake_url_text = text_match.group(0)
+        if "/logout" in fake_url_text.lower():
+            continue
+        fake_host = (urllib.parse.urlsplit(fake_url_text).hostname or "").lower()
+        fake_reg = get_registrable_domain(fake_host)
+        if fake_host and fake_host != ctx.page_host and (not fake_reg or fake_reg != ctx.page_reg_domain):
+            res.findings.append(
+                Finding(
+                    id="DOM_BITB_FAKE_WINDOW",
+                    category="phishing",
+                    severity="critical",
+                    score_impact=60,
+                    title="Атака Browser-in-the-Browser (BitB) — поддельное окно OAuth",
+                    description=(
+                        f"Внутри HTML-разметки страницы отрисована фальшивая адресная строка '{fake_url_text}', "
+                        f"имитирующая системное всплывающее окно авторизации на чужом домене '{ctx.page_host}'."
+                    ),
+                    evidence=f"DOM-текст адресной строки: {fake_url_text}",
+                )
+            )
+            return True
+    return False
+
+
+def _detect_hidden_iframes(ctx: _DomScanContext, res: DomAnalysisResult) -> None:
+    for iframe in ctx.doc.find_all("iframe"):
+        src = iframe.get("src").strip()
+        style = iframe.get("style")
+        width = iframe.get("width").strip()
+        height = iframe.get("height").strip()
+        cls_tokens = {c.strip().lower() for c in iframe.get("class").split() if c.strip()}
+        iframe_id = iframe.get("id").strip().lower()
+
+        has_hidden_attr = iframe.has_attr("hidden") or iframe.get("aria-hidden") == "true"
+        zero_dims = width in {"0", "0px", "1", "1px"} or height in {"0", "0px", "1", "1px"}
+        hidden_by_css_rule = (
+            ctx.all_iframes_hidden
+            or bool(cls_tokens & ctx.hidden_classes)
+            or (bool(iframe_id) and iframe_id in ctx.hidden_ids)
+        )
+
+        if zero_dims or has_hidden_attr or _HIDDEN_STYLE_RE.search(style) or hidden_by_css_rule:
+            res.stats.hidden_iframes += 1
+            is_non_clickable_hidden = bool(
+                zero_dims or has_hidden_attr or _NON_CLICKABLE_HIDDEN_STYLE_RE.search(style) or hidden_by_css_rule
+            )
+            is_opacity_only_clickjack = bool(_OPACITY_ZERO_STYLE_RE.search(style)) and not is_non_clickable_hidden
+            if not ctx.is_trusted_domain and not _is_benign_hidden_iframe_src(
+                src, ctx.final_url, ctx.page_reg_domain, is_opacity_only_clickjack=is_opacity_only_clickjack
+            ):
+                res.findings.append(
+                    Finding(
+                        id="DOM_HIDDEN_IFRAME",
+                        category="exploit_js",
+                        severity="high",
+                        score_impact=38,
+                        title="Скрытый <iframe> с внешним ресурсом (inline или через CSS-класс)",
+                        description=(
+                            "Обнаружен невидимый фрейм нулевого размера или скрытый через CSS-таблицу стилей. "
+                            "Часто используется для подгрузки эксплойт-китов или Clickjacking-атак."
+                        ),
+                        evidence=iframe.to_html_snippet()[:220],
+                    )
+                )
+
+
+def _detect_meta_refresh_redirects(ctx: _DomScanContext, res: DomAnalysisResult) -> None:
+    for meta in ctx.doc.find_all("meta"):
+        http_equiv = meta.get("http-equiv").strip().lower()
+        content_val = meta.get("content").strip()
+        if http_equiv != "refresh" or not content_val:
+            continue
+        m_url = _META_REFRESH_URL_RE.search(content_val)
+        if not m_url:
+            continue
+        refresh_target = urllib.parse.urljoin(ctx.final_url, m_url.group(1).strip())
+        refresh_host = (urllib.parse.urlsplit(refresh_target).hostname or "").lower()
+        refresh_reg = get_registrable_domain(refresh_host)
+        is_external_refresh = bool(refresh_reg and refresh_reg != ctx.page_reg_domain)
+
+        target_url_analysis = analyze_url(refresh_target, refresh_target, [ctx.final_url, refresh_target])
+        for tf in target_url_analysis.findings:
+            res.findings.append(tf)
+        if target_url_analysis.impersonated_brand and not res.claimed_brand_in_title:
+            res.claimed_brand_in_title = target_url_analysis.impersonated_brand
+
+        if ctx.is_trusted_domain and not is_external_refresh and not target_url_analysis.findings:
+            continue
+
+        res.findings.append(
+            Finding(
+                id="DOM_META_REFRESH_REDIRECT",
+                category="phishing",
+                severity="high" if (is_external_refresh or target_url_analysis.findings) else "medium",
+                score_impact=38 if (is_external_refresh or target_url_analysis.findings) else 25,
+                title="Автоматическое перенаправление через <meta http-equiv='refresh'>",
+                description=(
+                    f"Страница содержит клиентский мета-редирект на '{refresh_target}'. "
+                    "Техника часто используется для обхода почтовых сканеров перед переброской на фишинг."
+                ),
+                evidence=meta.to_html_snippet()[:220],
+            )
+        )
+
+
+def _detect_title_brand_impersonation(
+    ctx: _DomScanContext,
+    res: DomAnalysisResult,
+    has_credential_context: bool,
+) -> None:
+    if ctx.is_trusted_domain:
+        return
+    title_node = ctx.doc.find("title")
+    title_text = title_node.get_text(" ", strip=True) if title_node else ""
+    headings_text = " ".join(
+        h.get_text(" ", strip=True) for h in ctx.doc.find_all(["h1", "h2", "h3", "button"])
+    )
+    img_alts = " ".join(img.get("alt") for img in ctx.doc.find_all("img") if img.get("alt"))
+    prominent_text = f"{title_text} {headings_text} {img_alts}".strip()
+
+    matched_brand, is_homoglyph_brand, matched_word = _find_brand_with_homoglyphs(
+        prominent_text, ctx.page_reg_domain
+    )
+
+    if is_homoglyph_brand and matched_brand:
+        res.claimed_brand_in_title = matched_brand
+        res.findings.append(
+            Finding(
+                id="DOM_HOMOGLYPH_BRAND_SPOOF",
+                category="phishing",
+                severity="critical",
+                score_impact=50,
+                title=f"Визуальная подмена бренда '{matched_brand.upper()}' гомоглифами в тексте ('{matched_word}')",
+                description=(
+                    f"В заголовке страницы слово '{matched_word}' написано со смешением алфавитов (кириллица/греческий + латиница) "
+                    f"для имитации бренда '{matched_brand.upper()}' и обхода текстовых фильтров."
+                ),
+                evidence=f"Слово с гомоглифами: '{matched_word}' -> '{matched_brand}'",
+            )
+        )
+    elif matched_brand and has_credential_context:
+        res.claimed_brand_in_title = matched_brand
+        res.findings.append(
+            Finding(
+                id="DOM_TITLE_BRAND_MISMATCH",
+                category="phishing",
+                severity="high",
+                score_impact=40,
+                title=f"Имитация бренда '{matched_brand.upper()}' на странице сбора учетных данных",
+                description=(
+                    f"Страница содержит форму входа и представляется сервисом '{matched_brand.upper()}', "
+                    f"однако фактический домен '{ctx.page_host or ctx.final_url}' не принадлежит этому бренду."
+                ),
+                evidence=f"Бренд '{matched_brand}' в заголовке: '{prominent_text[:120]}'",
+            )
+        )
+
+
+def _detect_clickfix_text_lure(ctx: _DomScanContext, res: DomAnalysisResult) -> None:
+    text_shell_match = _TEXT_SHELL_COMMAND_RE.search(ctx.visible_text) or _TEXT_SHELL_COMMAND_RE.search(ctx.combined_html)
+    clickfix_instr_match = _CLICKFIX_INSTRUCTION_RE.search(ctx.visible_text)
+    if text_shell_match and clickfix_instr_match:
+        res.findings.append(
+            Finding(
+                id="DOM_CLICKFIX_TEXT_LURE",
+                category="exploit_js",
+                severity="critical",
+                score_impact=80,
+                title="Атака ClickFix в тексте страницы (инструкция Win+R + команда оболочки)",
+                description=(
+                    "В тексте страницы обнаружена команда системного терминала (PowerShell / mshta / cURL) "
+                    "вместе с социальной инженерией (инструкция нажать Win+R и вставить код)."
+                ),
+                evidence=f"{text_shell_match.group(0)[:140]} | {clickfix_instr_match.group(0)[:80]}",
+            )
+        )
+    elif clickfix_instr_match and not ctx.is_trusted_domain:
+        res.findings.append(
+            Finding(
+                id="DOM_CLICKFIX_USER_INSTRUCTION",
+                category="phishing",
+                severity="high",
+                score_impact=45,
+                title="Подозрительная инструкция запуска команды через Win+R / Терминал (ClickFix)",
+                description="Страница просит пользователя открыть окно «Выполнить» (Win+R) и вставить содержимое буфера обмена.",
+                evidence=clickfix_instr_match.group(0)[:180],
+            )
+        )
+
+
+def _detect_quishing_and_image_lures(
+    ctx: _DomScanContext,
+    res: DomAnalysisResult,
+    has_any_login_form: bool,
+) -> None:
+    if ctx.is_trusted_domain:
+        return
+    images = ctx.doc.find_all(["img", "canvas", "svg"])
+    img_attrs_text = " ".join(
+        f"{el.get('src')} {el.get('alt')} {el.get('id')} {el.get('class')}"
+        for el in images
+    )
+    qr_match = _QR_CODE_INDICATOR_RE.search(ctx.visible_text) or _QR_CODE_INDICATOR_RE.search(img_attrs_text)
+    visible_text_len = len(ctx.visible_text.strip())
+    is_zero_text_image_page = len(images) >= 1 and visible_text_len == 0
+
+    if qr_match:
+        res.has_qr_code_mention = True
+        res.qr_code_evidence = qr_match.group(0)[:140]
+
+    has_quishing_context = bool(
+        qr_match
+        and (
+            visible_text_len < 220
+            or has_any_login_form
+            or _QR_LOGIN_STRICT_RE.search(ctx.visible_text)
+            or _QR_LOGIN_STRICT_RE.search(img_attrs_text)
+            or _QUISHING_LURE_CONTEXT_RE.search(ctx.visible_text)
+        )
+    )
+
+    if has_quishing_context or is_zero_text_image_page:
+        res.findings.append(
+            Finding(
+                id="DOM_QUISHING_OR_IMAGE_LURE",
+                category="phishing",
+                severity="medium",
+                score_impact=32,
+                title=(
+                    "Подозрение на Quishing (фишинг через QR-код)"
+                    if has_quishing_context
+                    else "Страница состоит только из картинки без текста (Image-Only Lure)"
+                ),
+                description=(
+                    "Злоумышленники используют QR-коды (Quishing) в контексте входа/верификации или рендерят "
+                    "всю приманку одной картинкой с минимальным текстом для обхода текстовых сканеров."
+                ),
+                evidence=(
+                    qr_match.group(0)[:140]
+                    if (has_quishing_context and qr_match)
+                    else f"Графических элементов: {len(images)}, текст отсутствует (0 симв.)"
+                ),
+            )
+        )
+
+
+def _detect_svg_scripts_and_anti_inspection(ctx: _DomScanContext, res: DomAnalysisResult) -> None:
+    for svg in ctx.doc.find_all("svg"):
+        svg_script = svg.find(["script", "foreignobject"])
+        svg_onload = svg.get("onload") or svg.get("onerror")
+        if svg_script or svg_onload:
+            res.findings.append(
+                Finding(
+                    id="DOM_SVG_EMBEDDED_SCRIPT",
+                    category="exploit_js",
+                    severity="high",
+                    score_impact=55,
+                    title="Векторная графика <svg> со встроенным исполняемым скриптом",
+                    description="Внутри SVG-изображения обнаружен тег <script>, <foreignObject> или обработчик событий (SVG XSS / Phishing).",
+                    evidence=svg.to_html_snippet()[:200],
+                )
+            )
+            break
+
+    if not ctx.is_trusted_domain and re.search(
+        r"""oncontextmenu\s*=\s*['"]\s*return\s+false|event\.keyCode\s*===\s*123|ctrlKey\s*&&\s*.*shiftKey\s*&&\s*.*['"]I['"]""",
+        ctx.normalized_full_source,
+        re.IGNORECASE,
+    ):
+        res.findings.append(
+            Finding(
+                id="DOM_ANTI_INSPECTION",
+                category="phishing",
+                severity="medium",
+                score_impact=15,
+                title="Принудительная блокировка инспекции страницы (ПКМ / DevTools)",
+                description=(
+                    "Страница блокирует правый клик мыши или горячие клавиши инструментов разработчика (F12 / Ctrl+Shift+I), "
+                    "чтобы затруднить обнаружение фишинга."
+                ),
+                evidence="oncontextmenu='return false' / F12 keycode interceptor",
+            )
+        )
+
+
 def analyze_dom(
     final_url: str,
     html_text: str,
@@ -420,668 +1102,39 @@ def analyze_dom(
         all_inputs_masked,
     ) = _extract_css_rules_metadata(doc)
 
-    # 1. Проверка прямой эксфильтрации в Telegram Bot API или Discord Webhook (после нормализации!)
-    tg_match = _TELEGRAM_EXFIL_RE.search(normalized_full_source)
-    if tg_match:
-        res.findings.append(
-            Finding(
-                id="DOM_EXFIL_TELEGRAM_BOT",
-                category="phishing",
-                severity="critical",
-                score_impact=65,
-                title="Прямая отправка украденных данных в Telegram Bot API",
-                description=(
-                    "В коде страницы (включая склейку массивов join, шаблонные строки и .reverse()) обнаружен "
-                    "токен Telegram-бота и вызов sendMessage для эксфильтрации данных."
-                ),
-                evidence=tg_match.group(0)[:200],
-            )
-        )
+    ctx = _DomScanContext(
+        final_url=final_url,
+        page_host=page_host,
+        page_reg_domain=page_reg_domain,
+        is_trusted_domain=is_trusted_domain,
+        doc=doc,
+        combined_html=combined_html,
+        visible_text=doc.get_text(" ", strip=True, exclude_tags={"script", "style", "noscript"}),
+        normalized_scripts_blob=normalized_scripts_blob,
+        normalized_full_source=normalized_full_source,
+        hidden_classes=hidden_classes,
+        hidden_ids=hidden_ids,
+        all_iframes_hidden=all_iframes_hidden,
+        masked_pwd_classes=masked_pwd_classes,
+        masked_pwd_ids=masked_pwd_ids,
+        all_inputs_masked=all_inputs_masked,
+    )
 
-    discord_match = _DISCORD_WEBHOOK_RE.search(normalized_full_source)
-    if discord_match:
-        res.findings.append(
-            Finding(
-                id="DOM_EXFIL_DISCORD_WEBHOOK",
-                category="phishing",
-                severity="critical",
-                score_impact=60,
-                title="Эксфильтрация данных через Discord Webhook",
-                description="Страница отправляет собранные данные напрямую во внешний Discord-канал через вебхук.",
-                evidence=discord_match.group(0)[:200],
-            )
-        )
+    _detect_webhook_exfiltration(ctx, res)
+    _detect_password_and_seed_inputs(ctx, res)
 
-    slack_match = _SLACK_WEBHOOK_RE.search(normalized_full_source)
-    if slack_match:
-        res.findings.append(
-            Finding(
-                id="DOM_EXFIL_SLACK_WEBHOOK",
-                category="phishing",
-                severity="critical",
-                score_impact=60,
-                title="Эксфильтрация данных через Slack Incoming Webhook",
-                description="В клиентском коде страницы обнаружен секретный URL входящего Slack Webhook для отправки данных.",
-                evidence=slack_match.group(0)[:200],
-            )
-        )
-
-    # 2. Анализ форм, полей паролей (обычных, замаскированных через -webkit-text-security и созданных в JS)
-    forms = doc.find_all("form")
-    res.stats.forms_count = len(forms)
-
-    all_inputs = doc.find_all(["input", "textarea"])
-    password_inputs = [
-        inp for inp in all_inputs if inp.tag == "input" and inp.get("type").lower() == "password"
-    ]
-    res.stats.password_inputs = len(password_inputs)
-
-    # Проверяем поля <input type="text">, замаскированные под пароль через -webkit-text-security
-    for inp in all_inputs:
-        if inp.tag != "input" or inp.get("type").lower() == "password":
-            continue
-        inp_style = inp.get("style")
-        inp_classes = {c.strip().lower() for c in inp.get("class").split() if c.strip()}
-        inp_id = inp.get("id").strip().lower()
-        is_css_masked = (
-            bool(_TEXT_SECURITY_STYLE_RE.search(inp_style))
-            or all_inputs_masked
-            or bool(inp_classes & masked_pwd_classes)
-            or (bool(inp_id) and inp_id in masked_pwd_ids)
-        )
-        if is_css_masked and not is_trusted_domain:
-            res.stats.password_inputs += 1
-            res.has_suspicious_password_mechanic = True
-            res.findings.append(
-                Finding(
-                    id="DOM_DISGUISED_PASSWORD_INPUT",
-                    category="phishing",
-                    severity="high",
-                    score_impact=40,
-                    title="Замаскированное поле пароля (type='text' со стилем -webkit-text-security)",
-                    description=(
-                        "Поле ввода пароля намеренно объявлено как текстовое (<input type='text'>), но скрывает "
-                        "вводимые символы точками через CSS-свойство -webkit-text-security для обхода браузерных защит."
-                    ),
-                    evidence=inp.to_html_snippet()[:200],
-                )
-            )
-            break
-
-    # Проверяем динамическое создание поля пароля через JS (например, input.type = "pass"+"word")
-    dyn_pwd_match = _DYNAMIC_PASSWORD_JS_RE.search(normalized_scripts_blob)
-    if dyn_pwd_match and not is_trusted_domain:
-        if res.stats.password_inputs == 0:
-            res.stats.password_inputs = 1
-        res.has_suspicious_password_mechanic = True
-        res.findings.append(
-            Finding(
-                id="JS_DYNAMIC_PASSWORD_INPUT",
-                category="phishing",
-                severity="high",
-                score_impact=40,
-                title="Динамическое создание поля пароля через JavaScript",
-                description=(
-                    "Поле для ввода пароля создается или модифицируется скриптом во время выполнения "
-                    "(техника уклонения от простых HTML-сканеров)."
-                ),
-                evidence=dyn_pwd_match.group(0)[:180],
-            )
-        )
-
-    seed_related_inputs = 0
-    for inp in all_inputs:
-        attrs_blob = " ".join(
-            inp.get(attr, "") for attr in ("name", "id", "placeholder", "aria-label", "class")
-        )
-        if _SEED_KEYWORDS_RE.search(attrs_blob):
-            seed_related_inputs += 1
-
-    visible_text = doc.get_text(" ", strip=True, exclude_tags={"script", "style", "noscript"})
-    word_grid_inputs = [
-        i
-        for i in all_inputs
-        if i.tag == "input" and i.get("type", "text").lower() in {"text", "password", ""}
-    ]
-
-    has_seed_grid_without_keywords = _is_uniform_seed_grid(word_grid_inputs)
-    if not has_seed_grid_without_keywords:
-        for form in forms:
-            form_word_inputs = [
-                i
-                for i in form.find_all("input")
-                if i.get("type", "text").lower() in {"text", "password", ""}
-            ]
-            if _is_uniform_seed_grid(form_word_inputs):
-                has_seed_grid_without_keywords = True
-                word_grid_inputs = form_word_inputs
-                break
-
-    if seed_related_inputs > 0 or has_seed_grid_without_keywords:
-        res.stats.seed_phrase_inputs = max(seed_related_inputs, len(word_grid_inputs) if has_seed_grid_without_keywords else 0)
-        if not is_trusted_domain:
-            evidence_snippet = _SEED_KEYWORDS_RE.search(combined_html)
-            res.findings.append(
-                Finding(
-                    id="DOM_SEED_PHRASE_HARVEST",
-                    category="phishing",
-                    severity="critical",
-                    score_impact=65,
-                    title="Кража криптографической Seed-фразы (сетка из 12/24 полей или мнемоника)",
-                    description=(
-                        "Обнаружена характерная сетка из 12–24 полей ввода или запрос секретной фразы восстановления кошелька. "
-                        "Легитимные Web3-сервисы никогда не запрашивают мнемоническую фразу на сайте."
-                    ),
-                    evidence=(
-                        f"Полей ввода в сетке: {res.stats.seed_phrase_inputs}; "
-                        f"маркер: '{evidence_snippet.group(0) if evidence_snippet else '12/24 input grid'}'"
-                    ),
-                )
-            )
-
-    # Анализ форм с паролями, их action и JS-отправки через fetch/XHR
-    if res.stats.password_inputs > 0 and not is_trusted_domain:
-        cross_origin_found = False
-        for form in forms:
-            action = form.get("action").strip()
-            if not action:
-                continue
-
-            if action.lower().startswith("mailto:") or "formsubmit.co" in action.lower() or "formspree.io" in action.lower():
-                cross_origin_found = True
-                res.has_suspicious_password_mechanic = True
-                res.findings.append(
-                    Finding(
-                        id="DOM_SUSPICIOUS_FORM_ACTION",
-                        category="phishing",
-                        severity="critical",
-                        score_impact=55,
-                        title="Отправка пароля через почтовый шлюз или внешний конструктор форм",
-                        description=f"Форма входа с полем пароля отправляет данные на подозрительный обработчик: '{action}'.",
-                        evidence=form.to_html_snippet()[:220],
-                    )
-                )
-                break
-
-            if action.startswith(("http://", "https://", "//")):
-                full_action = urllib.parse.urljoin(final_url, action)
-                action_parsed = urllib.parse.urlsplit(full_action)
-                action_host = (action_parsed.hostname or "").lower()
-                action_reg = get_registrable_domain(action_host)
-
-                if (
-                    (action_reg and page_reg_domain and action_reg != page_reg_domain and not _is_trusted_auth_endpoint(full_action))
-                    or action_parsed.scheme == "http"
-                ):
-                    cross_origin_found = True
-                    res.has_suspicious_password_mechanic = True
-                    res.findings.append(
-                        Finding(
-                            id="DOM_CROSS_ORIGIN_PASSWORD",
-                            category="phishing",
-                            severity="high",
-                            score_impact=45,
-                            title="Отправка пароля на сторонний или незащищенный хост",
-                            description=(
-                                f"Форма ввода пароля на '{page_host}' передает учетные данные на другой домен "
-                                f"или по незащищенному протоколу ('{full_action}')."
-                            ),
-                            evidence=f'<form action="{action}">',
-                        )
-                    )
-                    break
-
-        js_net_match = _JS_NETWORK_EXFIL_RE.search(normalized_scripts_blob)
-        if js_net_match:
-            target_ep = js_net_match.group(1) or js_net_match.group(0)
-            is_foreign_fetch = False
-            if target_ep.startswith(("http://", "https://")):
-                ep_host = (urllib.parse.urlsplit(target_ep).hostname or "").lower()
-                ep_reg = get_registrable_domain(ep_host)
-                if (
-                    (not page_reg_domain or (ep_reg and ep_reg != page_reg_domain))
-                    and not _is_trusted_auth_endpoint(target_ep)
-                ):
-                    is_foreign_fetch = True
-
-            if is_foreign_fetch:
-                res.has_suspicious_password_mechanic = True
-                res.findings.append(
-                    Finding(
-                        id="DOM_JS_CREDENTIAL_EXFIL",
-                        category="phishing",
-                        severity="high",
-                        score_impact=45,
-                        title="Асинхронная отправка учетных данных на сторонний сервер (fetch/XHR)",
-                        description=(
-                            "На странице с полем пароля скрипт перехватывает данные и отправляет их "
-                            f"на внешний домен ({js_net_match.group(0)[:80]})."
-                        ),
-                        evidence=js_net_match.group(0)[:200],
-                    )
-                )
-
-        # Обычная форма входа на собственном домене без признаков подделки получает 12 баллов (не шумит как SUSPICIOUS),
-        # но при любом сопутствующем признаке подделки сработает COMPOUND_CREDENTIAL_PHISHING (+35).
-        if not cross_origin_found:
-            res.findings.append(
-                Finding(
-                    id="DOM_PASSWORD_ON_UNTRUSTED",
-                    category="phishing",
-                    severity="low",
-                    score_impact=12,
-                    title="Форма ввода пароля на собственном неверифицированном домене",
-                    description="Страница содержит стандартное поле ввода пароля.",
-                    evidence=f"Найдено полей пароля: {res.stats.password_inputs}",
-                )
-            )
-
-    # 2.5. Сторонние webhook-приёмники / конструкторы форм (Google Forms, Webhook.site, Pipedream, EmailJS, Web3Forms)
-    # строго в паре с полем пароля или seed-фразой (обычные контактные формы дают 0 баллов!)
-    if not is_trusted_domain and (res.stats.password_inputs > 0 or res.stats.seed_phrase_inputs > 0):
-        tp_exfil = _THIRD_PARTY_EXFIL_WEBHOOK_RE.search(normalized_full_source)
-        if tp_exfil:
-            res.has_suspicious_password_mechanic = True
-            res.findings.append(
-                Finding(
-                    id="DOM_EXFIL_THIRD_PARTY_WEBHOOK",
-                    category="phishing",
-                    severity="critical",
-                    score_impact=55,
-                    title="Отправка учетных данных через внешний webhook / конструктор форм",
-                    description=(
-                        "На странице с полем пароля или seed-фразой обнаружена отправка данных в сторонний "
-                        "сервис сбора форм или вебхуков (Google Forms, Webhook.site, Pipedream, EmailJS и др.)."
-                    ),
-                    evidence=tp_exfil.group(0)[:200],
-                )
-            )
-
-    # 2.6. Контекстная детекция 1-го шага входа (email / tel / OTP без поля пароля):
-    # сама по себе даёт 0 баллов, но активирует проверки бренда и AiTM (отсекает рассылки newsletter/subscribe)
-    if res.stats.password_inputs == 0 and not is_trusted_domain:
-        has_first_step_input = False
-        for inp in all_inputs:
-            if inp.tag != "input":
-                continue
-            itype = inp.get("type", "text").lower()
-            ac = inp.get("autocomplete", "").lower()
-            hints = " ".join(inp.get(a, "") for a in ("name", "id", "placeholder", "aria-label"))
-            if (
-                itype in {"email", "tel"}
-                or ac in {"username", "email", "tel", "one-time-code"}
-                or (itype in {"text", ""} and _FIRST_STEP_INPUT_HINT_RE.search(hints))
-            ):
-                has_first_step_input = True
-                break
-        if has_first_step_input:
-            title_el = doc.find("title")
-            t_txt = title_el.get_text(" ", strip=True) if title_el else ""
-            ctl_txt = " ".join(
-                el.get_text(" ", strip=True) for el in doc.find_all(["h1", "h2", "h3", "button", "label"])
-            )
-            intent_blob = f"{t_txt} {ctl_txt}"
-            if _LOGIN_INTENT_RE.search(intent_blob) and not _NEWSLETTER_INTENT_RE.search(intent_blob):
-                res.has_first_step_login_form = True
-
-    # 2.7. Детекция AiTM / Evilginx (прокси-фишинг): несоответствие canonical / og:url / base href
-    # или эксклюзивных login-CDN брендов текущему домену при наличии формы входа
     has_any_login_form = (
         res.stats.password_inputs > 0
         or res.stats.seed_phrase_inputs > 0
         or res.has_first_step_login_form
     )
-    if not is_trusted_domain and has_any_login_form:
-        aitm_brand = ""
-        aitm_evidence = ""
-
-        for link in doc.find_all("link"):
-            rel_val = link.get("rel", "").lower()
-            href_val = link.get("href", "").strip()
-            if not href_val:
-                continue
-            if "canonical" in rel_val:
-                b, h = _match_official_brand_for_url(href_val, page_reg_domain, include_exclusive_cdn=False)
-                if b:
-                    aitm_brand, aitm_evidence = b, f'<link rel="canonical" href="{href_val[:140]}">'
-                    break
-            elif "icon" in rel_val or "stylesheet" in rel_val:
-                b, h = _match_official_brand_for_url(href_val, page_reg_domain, include_exclusive_cdn=True)
-                if b and h and any(h == c or h.endswith("." + c) for c in _EXCLUSIVE_BRAND_LOGIN_ASSET_DOMAINS):
-                    aitm_brand, aitm_evidence = b, f'<link rel="{rel_val}" href="{href_val[:140]}">'
-                    break
-
-        if not aitm_brand:
-            for base_node in doc.find_all("base"):
-                b_href = base_node.get("href", "").strip()
-                b, _h = _match_official_brand_for_url(b_href, page_reg_domain, include_exclusive_cdn=False)
-                if b:
-                    aitm_brand, aitm_evidence = b, f'<base href="{b_href[:140]}">'
-                    break
-
-        if not aitm_brand:
-            for meta in doc.find_all("meta"):
-                if meta.get("property", "").strip().lower() == "og:url":
-                    og_val = meta.get("content", "").strip()
-                    b, _h = _match_official_brand_for_url(og_val, page_reg_domain, include_exclusive_cdn=False)
-                    if b:
-                        aitm_brand, aitm_evidence = b, f'<meta property="og:url" content="{og_val[:140]}">'
-                        break
-
-        if not aitm_brand:
-            for asset_node in doc.find_all(["img", "script"]):
-                src_val = asset_node.get("src", "").strip()
-                if not src_val:
-                    continue
-                b, h = _match_official_brand_for_url(src_val, page_reg_domain, include_exclusive_cdn=True)
-                if b and h and any(h == c or h.endswith("." + c) for c in _EXCLUSIVE_BRAND_LOGIN_ASSET_DOMAINS):
-                    aitm_brand, aitm_evidence = b, f'<{asset_node.tag} src="{src_val[:140]}">'
-                    break
-
-        if aitm_brand:
-            res.has_aitm_indicator = True
-            res.has_suspicious_password_mechanic = True
-            if not res.claimed_brand_in_title:
-                res.claimed_brand_in_title = aitm_brand
-            res.findings.append(
-                Finding(
-                    id="DOM_AITM_BRAND_CANONICAL_MISMATCH",
-                    category="phishing",
-                    severity="critical",
-                    score_impact=55,
-                    title=f"Признак AiTM / прокси-фишинга бренда '{aitm_brand.upper()}' (несоответствие canonical/ассетов)",
-                    description=(
-                        f"Страница входа открыта на чужом домене '{page_host}', но её метаданные "
-                        f"(canonical / og:url / base href или login-CDN) указывают на официальный сервис '{aitm_brand.upper()}'."
-                    ),
-                    evidence=aitm_evidence,
-                )
-            )
-
-    # 3. Детекция Browser-in-the-Browser (BitB) атак
-    has_bitb = False
-    if not is_trusted_domain:
-        for text_match in _BITB_FAKE_URLS_RE.finditer(visible_text):
-            fake_url_text = text_match.group(0)
-            if "/logout" in fake_url_text.lower():
-                continue
-            fake_host = (urllib.parse.urlsplit(fake_url_text).hostname or "").lower()
-            fake_reg = get_registrable_domain(fake_host)
-            if fake_host and fake_host != page_host and (not fake_reg or fake_reg != page_reg_domain):
-                has_bitb = True
-                res.findings.append(
-                    Finding(
-                        id="DOM_BITB_FAKE_WINDOW",
-                        category="phishing",
-                        severity="critical",
-                        score_impact=60,
-                        title="Атака Browser-in-the-Browser (BitB) — поддельное окно OAuth",
-                        description=(
-                            f"Внутри HTML-разметки страницы отрисована фальшивая адресная строка '{fake_url_text}', "
-                            f"имитирующая системное всплывающее окно авторизации на чужом домене '{page_host}'."
-                        ),
-                        evidence=f"DOM-текст адресной строки: {fake_url_text}",
-                    )
-                )
-                break
-
-    # 4. Проверка скрытых <iframe> (inline или через <style> CSS-класс/ID)
-    for iframe in doc.find_all("iframe"):
-        src = iframe.get("src").strip()
-        style = iframe.get("style")
-        width = iframe.get("width").strip()
-        height = iframe.get("height").strip()
-        cls_tokens = {c.strip().lower() for c in iframe.get("class").split() if c.strip()}
-        iframe_id = iframe.get("id").strip().lower()
-
-        has_hidden_attr = iframe.has_attr("hidden") or iframe.get("aria-hidden") == "true"
-        zero_dims = width in {"0", "0px", "1", "1px"} or height in {"0", "0px", "1", "1px"}
-        hidden_by_css_rule = (
-            all_iframes_hidden
-            or bool(cls_tokens & hidden_classes)
-            or (bool(iframe_id) and iframe_id in hidden_ids)
-        )
-
-        if zero_dims or has_hidden_attr or _HIDDEN_STYLE_RE.search(style) or hidden_by_css_rule:
-            res.stats.hidden_iframes += 1
-            is_non_clickable_hidden = bool(
-                zero_dims or has_hidden_attr or _NON_CLICKABLE_HIDDEN_STYLE_RE.search(style) or hidden_by_css_rule
-            )
-            is_opacity_only_clickjack = bool(_OPACITY_ZERO_STYLE_RE.search(style)) and not is_non_clickable_hidden
-            if not is_trusted_domain and not _is_benign_hidden_iframe_src(
-                src, final_url, page_reg_domain, is_opacity_only_clickjack=is_opacity_only_clickjack
-            ):
-                res.findings.append(
-                    Finding(
-                        id="DOM_HIDDEN_IFRAME",
-                        category="exploit_js",
-                        severity="high",
-                        score_impact=38,
-                        title="Скрытый <iframe> с внешним ресурсом (inline или через CSS-класс)",
-                        description=(
-                            "Обнаружен невидимый фрейм нулевого размера или скрытый через CSS-таблицу стилей. "
-                            "Часто используется для подгрузки эксплойт-китов или Clickjacking-атак."
-                        ),
-                        evidence=iframe.to_html_snippet()[:220],
-                    )
-                )
-
-    # 5. Проверка <meta http-equiv="refresh" content="0; url=..."> редиректов
-    for meta in doc.find_all("meta"):
-        http_equiv = meta.get("http-equiv").strip().lower()
-        content_val = meta.get("content").strip()
-        if http_equiv == "refresh" and content_val:
-            m_url = _META_REFRESH_URL_RE.search(content_val)
-            if m_url:
-                refresh_target = urllib.parse.urljoin(final_url, m_url.group(1).strip())
-                refresh_host = (urllib.parse.urlsplit(refresh_target).hostname or "").lower()
-                refresh_reg = get_registrable_domain(refresh_host)
-                is_external_refresh = bool(refresh_reg and refresh_reg != page_reg_domain)
-
-                target_url_analysis = analyze_url(refresh_target, refresh_target, [final_url, refresh_target])
-                for tf in target_url_analysis.findings:
-                    res.findings.append(tf)
-                if target_url_analysis.impersonated_brand and not res.claimed_brand_in_title:
-                    res.claimed_brand_in_title = target_url_analysis.impersonated_brand
-
-                # На верифицированном доверенном домене (например, accounts.google.com)
-                # внутренний same-site <meta refresh> (часто внутри <noscript>) не является атакой
-                if is_trusted_domain and not is_external_refresh and not target_url_analysis.findings:
-                    continue
-
-                res.findings.append(
-                    Finding(
-                        id="DOM_META_REFRESH_REDIRECT",
-                        category="phishing",
-                        severity="high" if (is_external_refresh or target_url_analysis.findings) else "medium",
-                        score_impact=38 if (is_external_refresh or target_url_analysis.findings) else 25,
-                        title="Автоматическое перенаправление через <meta http-equiv='refresh'>",
-                        description=(
-                            f"Страница содержит клиентский мета-редирект на '{refresh_target}'. "
-                            "Техника часто используется для обхода почтовых сканеров перед переброской на фишинг."
-                        ),
-                        evidence=meta.to_html_snippet()[:220],
-                    )
-                )
-
-    # 6. Поиск подмены бренда (включая гомоглифы!) в заголовках ТОЛЬКО при наличии контекста входа/пароля
-    # (чтобы обычная статья с упоминанием Google в <h1> не давала ложного срабатывания)
-    has_credential_context = (
-        res.stats.password_inputs > 0
-        or res.stats.seed_phrase_inputs > 0
-        or res.has_first_step_login_form
-        or has_bitb
-    )
-    if not is_trusted_domain:
-        title_node = doc.find("title")
-        title_text = title_node.get_text(" ", strip=True) if title_node else ""
-        headings_text = " ".join(
-            h.get_text(" ", strip=True) for h in doc.find_all(["h1", "h2", "h3", "button"])
-        )
-        img_alts = " ".join(
-            img.get("alt") for img in doc.find_all("img") if img.get("alt")
-        )
-        prominent_text = f"{title_text} {headings_text} {img_alts}".strip()
-
-        matched_brand, is_homoglyph_brand, matched_word = _find_brand_with_homoglyphs(
-            prominent_text, page_reg_domain
-        )
-
-        # Гомоглиф-подмена бренда (например, кириллическая 'о' в 'Gооgle') в заголовке — всегда атака!
-        if is_homoglyph_brand and matched_brand:
-            res.claimed_brand_in_title = matched_brand
-            res.findings.append(
-                Finding(
-                    id="DOM_HOMOGLYPH_BRAND_SPOOF",
-                    category="phishing",
-                    severity="critical",
-                    score_impact=50,
-                    title=f"Визуальная подмена бренда '{matched_brand.upper()}' гомоглифами в тексте ('{matched_word}')",
-                    description=(
-                        f"В заголовке страницы слово '{matched_word}' написано со смешением алфавитов (кириллица/греческий + латиница) "
-                        f"для имитации бренда '{matched_brand.upper()}' и обхода текстовых фильтров."
-                    ),
-                    evidence=f"Слово с гомоглифами: '{matched_word}' -> '{matched_brand}'",
-                )
-            )
-        elif matched_brand and has_credential_context:
-            res.claimed_brand_in_title = matched_brand
-            res.findings.append(
-                Finding(
-                    id="DOM_TITLE_BRAND_MISMATCH",
-                    category="phishing",
-                    severity="high",
-                    score_impact=40,
-                    title=f"Имитация бренда '{matched_brand.upper()}' на странице сбора учетных данных",
-                    description=(
-                        f"Страница содержит форму входа и представляется сервисом '{matched_brand.upper()}', "
-                        f"однако фактический домен '{page_host or final_url}' не принадлежит этому бренду."
-                    ),
-                    evidence=f"Бренд '{matched_brand}' в заголовке: '{prominent_text[:120]}'",
-                )
-            )
-
-    # 7. Детекция ClickFix в видимом тексте страницы (работает ДАЖЕ на доверенных доменах с UGC!):
-    # Команда в <code>/<pre> БЕЗ приманки (Win+R / Ctrl+V / Verify you are human) НЕ считается атакой (0 баллов).
-    text_shell_match = _TEXT_SHELL_COMMAND_RE.search(visible_text) or _TEXT_SHELL_COMMAND_RE.search(combined_html)
-    clickfix_instr_match = _CLICKFIX_INSTRUCTION_RE.search(visible_text)
-    if text_shell_match and clickfix_instr_match:
-        res.findings.append(
-            Finding(
-                id="DOM_CLICKFIX_TEXT_LURE",
-                category="exploit_js",
-                severity="critical",
-                score_impact=80,
-                title="Атака ClickFix в тексте страницы (инструкция Win+R + команда оболочки)",
-                description=(
-                    "В тексте страницы обнаружена команда системного терминала (PowerShell / mshta / cURL) "
-                    "вместе с социальной инженерией (инструкция нажать Win+R и вставить код)."
-                ),
-                evidence=f"{text_shell_match.group(0)[:140]} | {clickfix_instr_match.group(0)[:80]}",
-            )
-        )
-    elif clickfix_instr_match and not is_trusted_domain:
-        res.findings.append(
-            Finding(
-                id="DOM_CLICKFIX_USER_INSTRUCTION",
-                category="phishing",
-                severity="high",
-                score_impact=45,
-                title="Подозрительная инструкция запуска команды через Win+R / Терминал (ClickFix)",
-                description="Страница просит пользователя открыть окно «Выполнить» (Win+R) и вставить содержимое буфера обмена.",
-                evidence=clickfix_instr_match.group(0)[:180],
-            )
-        )
-
-    # 8. Контекстная детекция Quishing (QR-код фишинга) и полностью безтекстовых страниц-картинок:
-    # Обычный лендинг/страница скачивания приложения с упоминанием "QR code" и нормальным текстом БЕЗ приманки
-    # входа/верификации НЕ даёт ложного срабатывания (но сохраняет has_qr_code_mention для проверки на молодых/опасных доменах).
-    if not is_trusted_domain:
-        images = doc.find_all(["img", "canvas", "svg"])
-        img_attrs_text = " ".join(
-            f"{el.get('src')} {el.get('alt')} {el.get('id')} {el.get('class')}"
-            for el in images
-        )
-        qr_match = _QR_CODE_INDICATOR_RE.search(visible_text) or _QR_CODE_INDICATOR_RE.search(img_attrs_text)
-        visible_text_len = len(visible_text.strip())
-        is_zero_text_image_page = len(images) >= 1 and visible_text_len == 0
-
-        if qr_match:
-            res.has_qr_code_mention = True
-            res.qr_code_evidence = qr_match.group(0)[:140]
-
-        has_quishing_context = bool(
-            qr_match
-            and (
-                visible_text_len < 220
-                or has_any_login_form
-                or _QR_LOGIN_STRICT_RE.search(visible_text)
-                or _QR_LOGIN_STRICT_RE.search(img_attrs_text)
-                or _QUISHING_LURE_CONTEXT_RE.search(visible_text)
-            )
-        )
-
-        if has_quishing_context or is_zero_text_image_page:
-            res.findings.append(
-                Finding(
-                    id="DOM_QUISHING_OR_IMAGE_LURE",
-                    category="phishing",
-                    severity="medium",
-                    score_impact=32,
-                    title=(
-                        "Подозрение на Quishing (фишинг через QR-код)"
-                        if has_quishing_context
-                        else "Страница состоит только из картинки без текста (Image-Only Lure)"
-                    ),
-                    description=(
-                        "Злоумышленники используют QR-коды (Quishing) в контексте входа/верификации или рендерят "
-                        "всю приманку одной картинкой с минимальным текстом для обхода текстовых сканеров."
-                    ),
-                    evidence=(
-                        qr_match.group(0)[:140]
-                        if (has_quishing_context and qr_match)
-                        else f"Графических элементов: {len(images)}, текст отсутствует (0 симв.)"
-                    ),
-                )
-            )
-
-    # 9. Проверка встроенных скриптов внутри <svg>
-    for svg in doc.find_all("svg"):
-        svg_script = svg.find(["script", "foreignobject"])
-        svg_onload = svg.get("onload") or svg.get("onerror")
-        if svg_script or svg_onload:
-            res.findings.append(
-                Finding(
-                    id="DOM_SVG_EMBEDDED_SCRIPT",
-                    category="exploit_js",
-                    severity="high",
-                    score_impact=55,
-                    title="Векторная графика <svg> со встроенным исполняемым скриптом",
-                    description="Внутри SVG-изображения обнаружен тег <script>, <foreignObject> или обработчик событий (SVG XSS / Phishing).",
-                    evidence=svg.to_html_snippet()[:200],
-                )
-            )
-            break
-
-    # 10. Блокировка контекстного меню и инструментов разработчика (Anti-Inspection)
-    if not is_trusted_domain and re.search(
-        r"""oncontextmenu\s*=\s*['"]\s*return\s+false|event\.keyCode\s*===\s*123|ctrlKey\s*&&\s*.*shiftKey\s*&&\s*.*['"]I['"]""",
-        normalized_full_source,
-        re.IGNORECASE,
-    ):
-        res.findings.append(
-            Finding(
-                id="DOM_ANTI_INSPECTION",
-                category="phishing",
-                severity="medium",
-                score_impact=15,
-                title="Принудительная блокировка инспекции страницы (ПКМ / DevTools)",
-                description=(
-                    "Страница блокирует правый клик мыши или горячие клавиши инструментов разработчика (F12 / Ctrl+Shift+I), "
-                    "чтобы затруднить обнаружение фишинга."
-                ),
-                evidence="oncontextmenu='return false' / F12 keycode interceptor",
-            )
-        )
+    _detect_aitm_canonical_mismatch(ctx, res, has_any_login_form)
+    has_bitb = _detect_bitb_fake_window(ctx, res)
+    _detect_hidden_iframes(ctx, res)
+    _detect_meta_refresh_redirects(ctx, res)
+    _detect_title_brand_impersonation(ctx, res, has_credential_context=(has_any_login_form or has_bitb))
+    _detect_clickfix_text_lure(ctx, res)
+    _detect_quishing_and_image_lures(ctx, res, has_any_login_form)
+    _detect_svg_scripts_and_anti_inspection(ctx, res)
 
     return res
