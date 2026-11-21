@@ -36,6 +36,7 @@ from backend.intel_feeds import intel_feeds
 from backend.metrics import metrics_registry
 from backend.models import CheckItem, CheckStatus, DemoScenario, Finding, NetworkInfo, ScanReport, ScanRequest
 from backend.reputation import check_domain_reputation
+from backend.common.atomic_io import atomic_write_text
 from backend.storage import DATA_DIR, ScanStorage, build_cache_key, ensure_private_data_dir
 from backend.unpacker import unpack_content
 from backend.version import APP_VERSION
@@ -69,21 +70,7 @@ ALLOWED_CLIENT_IDS = {
 
 def _write_token_atomic(token: str) -> None:
     """Атомарно записывает токен с правами 0600 с момента создания (исключает гонку CWE-377 TOCTOU)."""
-    ensure_private_data_dir(DATA_DIR)
-    tmp_path = DATA_DIR / f".scanner_token.{secrets.token_hex(6)}.tmp"
-    fd = os.open(str(tmp_path), os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
-    try:
-        with os.fdopen(fd, "w", encoding="utf-8") as fp:
-            fp.write(token)
-            fp.flush()
-            os.fsync(fp.fileno())
-        os.replace(str(tmp_path), str(TOKEN_FILE))
-    except Exception:
-        try:
-            tmp_path.unlink(missing_ok=True)
-        except OSError:
-            pass
-        raise
+    atomic_write_text(TOKEN_FILE, token, mode=0o600)
 
 
 def _load_or_create_api_token() -> str:

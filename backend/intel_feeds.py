@@ -13,6 +13,8 @@ import zipfile
 from pathlib import Path
 from typing import Optional
 
+from backend.common.atomic_io import atomic_write_text
+from backend.common.ssrf_http import SSRFRedirectHandler as _FeedSSRFRedirectHandler, build_ssrf_safe_opener
 from backend.fetcher import SSRFBlockedError, validate_and_resolve_url
 from backend.secrets_store import api_secrets
 from backend.storage import DATA_DIR, canonicalize_url, ensure_private_data_dir
@@ -115,33 +117,14 @@ EXCLUDED_UGC_AND_SHORTENERS: set[str] = {
 }
 
 
-class _FeedSSRFRedirectHandler(urllib.request.HTTPRedirectHandler):
-    def redirect_request(self, req, fp, code, msg, headers, newurl):
-        parsed, _ip = validate_and_resolve_url(newurl)
-        if parsed.scheme.lower() != "https":
-            raise SSRFBlockedError("Фиды репутации допускают только HTTPS-редиректы.")
-        return super().redirect_request(req, fp, code, msg, headers, newurl)
-
-
-_FEED_OPENER = urllib.request.build_opener(_FeedSSRFRedirectHandler())
+_FEED_OPENER = build_ssrf_safe_opener(
+    https_only=True,
+    https_error_message="Фиды репутации допускают только HTTPS-редиректы.",
+)
 
 
 def _write_text_atomic_0600(target_path: Path, content: str) -> None:
-    ensure_private_data_dir(target_path.parent)
-    tmp_path = target_path.parent / f".{target_path.name}.{secrets.token_hex(6)}.tmp"
-    fd = os.open(str(tmp_path), os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
-    try:
-        with os.fdopen(fd, "w", encoding="utf-8") as fp:
-            fp.write(content)
-            fp.flush()
-            os.fsync(fp.fileno())
-        os.replace(str(tmp_path), str(target_path))
-    except Exception:
-        try:
-            tmp_path.unlink(missing_ok=True)
-        except OSError:
-            pass
-        raise
+    atomic_write_text(target_path, content, mode=0o600)
 
 
 def _is_excluded_ugc_domain(domain: str) -> bool:

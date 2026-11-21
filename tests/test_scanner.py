@@ -2634,6 +2634,7 @@ class TestUrlCheckerEngine(unittest.TestCase):
         from pathlib import Path
         from backend import accelerators as acc_mod
         from backend import storage as storage_mod
+        from backend.common import runtime_env as runtime_env_mod
         from backend.native_host import handle_native_request
 
         with tempfile.TemporaryDirectory() as tmp:
@@ -2642,7 +2643,7 @@ class TestUrlCheckerEngine(unittest.TestCase):
             fake_default_cache = Path(tmp) / "empty-default-cache"
 
             with patch.object(storage_mod, "DATA_DIR", tmp_data_dir), patch.object(
-                acc_mod, "_get_default_playwright_cache", return_value=fake_default_cache
+                runtime_env_mod, "_get_default_playwright_cache", return_value=fake_default_cache
             ), patch.dict(os.environ, {"PLAYWRIGHT_BROWSERS_PATH": ""}, clear=False):
                 paths = acc_mod.get_accelerators_paths()
                 self.assertEqual(paths.root_dir, tmp_data_dir / "accelerators")

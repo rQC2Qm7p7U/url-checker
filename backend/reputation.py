@@ -17,6 +17,9 @@ from pathlib import Path
 from typing import Optional
 
 from backend.analyzers.url_analyzer import get_registrable_domain, is_trusted_hostname
+from backend.common.atomic_io import atomic_write_json
+from backend.common.cache import TTLLRUCache
+from backend.common.ssrf_http import SSRFRedirectHandler as _SafeSSRFRedirectHandler, build_ssrf_safe_opener
 from backend.fetcher import validate_and_resolve_url
 from backend.intel_feeds import intel_feeds
 from backend.models import CheckItem, Finding
@@ -25,14 +28,18 @@ from backend.storage import DATA_DIR, ensure_private_data_dir
 from backend.version import APP_VERSION
 
 # Ограниченные по размеру LRU-кэши онлайн-проверок (защита от утечки памяти и повторных сетевых запросов)
-_RDAP_CACHE: OrderedDict[str, tuple[float, Optional[int]]] = OrderedDict()
-_RDAP_CACHE_LOCK = threading.Lock()
 _RDAP_TTL_SECONDS = 86400
 _RDAP_MAX_ENTRIES = 1000
+_RDAP_CACHE: TTLLRUCache[str, Optional[int]] = TTLLRUCache(
+    max_entries=_RDAP_MAX_ENTRIES,
+    ttl_seconds=_RDAP_TTL_SECONDS,
+)
 
-_VT_CACHE: OrderedDict[str, tuple[float, tuple[int, int]]] = OrderedDict()
-_VT_CACHE_LOCK = threading.Lock()
 _VT_TTL_SECONDS = 6 * 3600
+_VT_CACHE: TTLLRUCache[str, tuple[int, int]] = TTLLRUCache(
+    max_entries=_RDAP_MAX_ENTRIES,
+    ttl_seconds=_VT_TTL_SECONDS,
+)
 
 # Лимиты бесплатного VirusTotal Public API v3: 4 запроса/мин, 500/день, 15 500/месяц
 VT_FREE_PER_MINUTE_LIMIT = 4
@@ -99,7 +106,6 @@ class VirusTotalQuotaLimiter:
 
     def _save_atomic_locked(self) -> None:
         try:
-            ensure_private_data_dir(self.file_path.parent)
             payload = {
                 "minute_timestamps": self._minute_timestamps,
                 "day_key": self._day_key,
@@ -108,20 +114,7 @@ class VirusTotalQuotaLimiter:
                 "month_count": self._month_count,
                 "cooldown_until": self._cooldown_until,
             }
-            tmp_path = self.file_path.parent / f".vt_quota.{secrets.token_hex(6)}.tmp"
-            fd = os.open(str(tmp_path), os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
-            try:
-                with os.fdopen(fd, "w", encoding="utf-8") as fp:
-                    fp.write(json.dumps(payload, ensure_ascii=False, indent=2) + "\n")
-                    fp.flush()
-                    os.fsync(fp.fileno())
-                os.replace(str(tmp_path), str(self.file_path))
-            except Exception:
-                try:
-                    tmp_path.unlink(missing_ok=True)
-                except OSError:
-                    pass
-                raise
+            atomic_write_json(self.file_path, payload, mode=0o600)
         except OSError:
             pass
 
@@ -182,9 +175,11 @@ class VirusTotalQuotaLimiter:
 
 vt_quota = VirusTotalQuotaLimiter()
 
-_URLSCAN_CACHE: OrderedDict[str, tuple[float, bool]] = OrderedDict()
-_URLSCAN_CACHE_LOCK = threading.Lock()
 _URLSCAN_TTL_SECONDS = 6 * 3600
+_URLSCAN_CACHE: TTLLRUCache[str, bool] = TTLLRUCache(
+    max_entries=_RDAP_MAX_ENTRIES,
+    ttl_seconds=_URLSCAN_TTL_SECONDS,
+)
 
 # Лимиты бесплатного URLScan.io Search API: 120 запросов/мин, 1000/час, 1000/день (сброс 00:00 UTC)
 URLSCAN_FREE_PER_MINUTE_LIMIT = 120
@@ -251,7 +246,6 @@ class UrlScanQuotaLimiter:
 
     def _save_atomic_locked(self) -> None:
         try:
-            ensure_private_data_dir(self.file_path.parent)
             payload = {
                 "minute_timestamps": self._minute_timestamps,
                 "hour_key": self._hour_key,
@@ -260,20 +254,7 @@ class UrlScanQuotaLimiter:
                 "day_count": self._day_count,
                 "cooldown_until": self._cooldown_until,
             }
-            tmp_path = self.file_path.parent / f".urlscan_quota.{secrets.token_hex(6)}.tmp"
-            fd = os.open(str(tmp_path), os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
-            try:
-                with os.fdopen(fd, "w", encoding="utf-8") as fp:
-                    fp.write(json.dumps(payload, ensure_ascii=False, indent=2) + "\n")
-                    fp.flush()
-                    os.fsync(fp.fileno())
-                os.replace(str(tmp_path), str(self.file_path))
-            except Exception:
-                try:
-                    tmp_path.unlink(missing_ok=True)
-                except OSError:
-                    pass
-                raise
+            atomic_write_json(self.file_path, payload, mode=0o600)
         except OSError:
             pass
 
@@ -346,15 +327,7 @@ _PRIVATE_HOST_SUFFIXES = (
 )
 
 
-class _SafeSSRFRedirectHandler(urllib.request.HTTPRedirectHandler):
-    """Валидирует каждый редирект через SSRF-фильтр (защита от редиректа в локальную сеть)."""
-
-    def redirect_request(self, req, fp, code, msg, headers, newurl):
-        validate_and_resolve_url(newurl)
-        return super().redirect_request(req, fp, code, msg, headers, newurl)
-
-
-_SAFE_URL_OPENER = urllib.request.build_opener(_SafeSSRFRedirectHandler())
+_SAFE_URL_OPENER = build_ssrf_safe_opener(https_only=False)
 
 
 @dataclass
@@ -410,20 +383,14 @@ def _parse_iso_date(date_str: str) -> Optional[datetime.datetime]:
 
 
 def _rdap_cache_put(reg_domain: str, ts: float, age_days: Optional[int]) -> None:
-    with _RDAP_CACHE_LOCK:
-        _RDAP_CACHE[reg_domain] = (ts, age_days)
-        _RDAP_CACHE.move_to_end(reg_domain)
-        while len(_RDAP_CACHE) > _RDAP_MAX_ENTRIES:
-            _RDAP_CACHE.popitem(last=False)
+    _RDAP_CACHE.put(reg_domain, age_days, now=ts)
 
 
 def _sync_query_rdap_domain_age(reg_domain: str, timeout: float = 2.5) -> Optional[int]:
     now = time.time()
-    with _RDAP_CACHE_LOCK:
-        cached = _RDAP_CACHE.get(reg_domain)
-        if cached and (now - cached[0]) < _RDAP_TTL_SECONDS:
-            _RDAP_CACHE.move_to_end(reg_domain)
-            return cached[1]
+    hit, cached_val = _RDAP_CACHE.get(reg_domain, now=now)
+    if hit:
+        return cached_val
 
     url = f"https://rdap.org/domain/{urllib.parse.quote(reg_domain)}"
     req = urllib.request.Request(
@@ -461,11 +428,7 @@ def _sync_query_rdap_domain_age(reg_domain: str, timeout: float = 2.5) -> Option
 
 
 def _vt_cache_put(reg_domain: str, ts: float, result: tuple[int, int]) -> None:
-    with _VT_CACHE_LOCK:
-        _VT_CACHE[reg_domain] = (ts, result)
-        _VT_CACHE.move_to_end(reg_domain)
-        while len(_VT_CACHE) > _RDAP_MAX_ENTRIES:
-            _VT_CACHE.popitem(last=False)
+    _VT_CACHE.put(reg_domain, result, now=ts)
 
 
 def _parse_retry_after_seconds(http_err: urllib.error.HTTPError, default: float = 60.0) -> float:
@@ -490,11 +453,9 @@ def _sync_check_virustotal_domain(
     Возвращает (malicious_count, suspicious_count) или None при пропуске по квоте/сетевой ошибке.
     """
     now = time.time()
-    with _VT_CACHE_LOCK:
-        cached = _VT_CACHE.get(reg_domain)
-        if cached and (now - cached[0]) < _VT_TTL_SECONDS:
-            _VT_CACHE.move_to_end(reg_domain)
-            return cached[1]
+    hit, cached_val = _VT_CACHE.get(reg_domain, now=now)
+    if hit:
+        return cached_val
 
     allowed, _reason = vt_quota.try_acquire(now=now)
     if not allowed:
@@ -598,11 +559,7 @@ def verify_virustotal_key(api_key: str, timeout: float = 4.0) -> tuple[bool, str
 
 
 def _urlscan_cache_put(reg_domain: str, ts: float, is_malicious: bool) -> None:
-    with _URLSCAN_CACHE_LOCK:
-        _URLSCAN_CACHE[reg_domain] = (ts, is_malicious)
-        _URLSCAN_CACHE.move_to_end(reg_domain)
-        while len(_URLSCAN_CACHE) > _RDAP_MAX_ENTRIES:
-            _URLSCAN_CACHE.popitem(last=False)
+    _URLSCAN_CACHE.put(reg_domain, is_malicious, now=ts)
 
 
 def _sync_check_urlscan_domain(reg_domain: str, api_key: str = "", timeout: float = 2.5) -> Optional[bool]:
@@ -612,11 +569,9 @@ def _sync_check_urlscan_domain(reg_domain: str, api_key: str = "", timeout: floa
     Возвращает True/False или None при пропуске по квоте/сетевой ошибке/HTTP-ошибке.
     """
     now = time.time()
-    with _URLSCAN_CACHE_LOCK:
-        cached = _URLSCAN_CACHE.get(reg_domain)
-        if cached and (now - cached[0]) < _URLSCAN_TTL_SECONDS:
-            _URLSCAN_CACHE.move_to_end(reg_domain)
-            return cached[1]
+    hit, cached_val = _URLSCAN_CACHE.get(reg_domain, now=now)
+    if hit:
+        return cached_val
 
     allowed, _reason = urlscan_quota.try_acquire(now=now)
     if not allowed:

@@ -11,12 +11,13 @@ import urllib.parse
 from dataclasses import dataclass, field
 from typing import Any, Optional
 
-from backend.accelerators import (
+from backend.analyzers.shared_rules import THIRD_PARTY_EXFIL_WEBHOOK_RE, is_trusted_auth_endpoint
+from backend.analyzers.url_analyzer import get_registrable_domain, is_trusted_hostname
+from backend.common.runtime_env import (
     activate_managed_accelerators,
     has_chromium_binary,
     resolve_playwright_browsers_path,
 )
-from backend.analyzers.url_analyzer import get_registrable_domain, is_trusted_hostname
 from backend.fetcher import (
     BROWSER_HEADERS,
     SSRFBlockedError,
@@ -106,9 +107,7 @@ def _is_benign_external_post_endpoint(raw_url: str) -> bool:
     s = (raw_url or "").strip()
     if not s or _TELEGRAM_BOT_RE.search(s) or _DISCORD_WEBHOOK_RE.search(s) or _SLACK_WEBHOOK_RE.search(s):
         return False
-    from backend.analyzers.dom_analyzer import _THIRD_PARTY_EXFIL_WEBHOOK_RE, _is_trusted_auth_endpoint
-
-    if _THIRD_PARTY_EXFIL_WEBHOOK_RE.search(s):
+    if THIRD_PARTY_EXFIL_WEBHOOK_RE.search(s):
         return False
     parsed = urllib.parse.urlsplit(s)
     if parsed.scheme.lower() != "https":
@@ -117,7 +116,7 @@ def _is_benign_external_post_endpoint(raw_url: str) -> bool:
     if not host:
         return False
 
-    if _is_trusted_auth_endpoint(s):
+    if is_trusted_auth_endpoint(s):
         return True
     reg = get_registrable_domain(host)
     if reg in _BENIGN_TELEMETRY_POST_REG_DOMAINS:

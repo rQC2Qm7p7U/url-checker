@@ -7,6 +7,7 @@ import threading
 from pathlib import Path
 from typing import Optional
 
+from backend.common.atomic_io import atomic_write_json
 from backend.storage import DATA_DIR, ensure_private_data_dir
 
 # Белый список поддерживаемых ключей интеграций: key_id -> ENV_VAR_NAME
@@ -55,21 +56,7 @@ class ApiSecretsStore:
             self._keys = loaded
 
     def _save_atomic_locked(self) -> None:
-        ensure_private_data_dir(self.file_path.parent)
-        tmp_path = self.file_path.parent / f".api_keys.{secrets.token_hex(6)}.tmp"
-        fd = os.open(str(tmp_path), os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
-        try:
-            with os.fdopen(fd, "w", encoding="utf-8") as fp:
-                fp.write(json.dumps(self._keys, ensure_ascii=False, indent=2) + "\n")
-                fp.flush()
-                os.fsync(fp.fileno())
-            os.replace(str(tmp_path), str(self.file_path))
-        except Exception:
-            try:
-                tmp_path.unlink(missing_ok=True)
-            except OSError:
-                pass
-            raise
+        atomic_write_json(self.file_path, self._keys, mode=0o600)
 
     def get_key(self, key_id: str) -> str:
         env_name = SUPPORTED_API_KEYS.get(key_id)

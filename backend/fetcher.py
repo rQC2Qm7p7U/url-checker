@@ -14,7 +14,7 @@ from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass, field
 from typing import Optional
 
-from backend.accelerators import activate_managed_accelerators
+from backend.common.runtime_env import activate_managed_accelerators
 from backend.html_dom import parse_html_document
 
 activate_managed_accelerators()
