@@ -17,7 +17,12 @@
   const proceedBtn = document.getElementById("proceedAnywayBtn");
   const trustBtn = document.getElementById("trustDomainBtn");
 
-  if (!entry) {
+  const { isValidScanId, sanitizeHttpNavUrl } = globalThis.UrlCheckerUtils || {};
+  const WARNING_TTL_MS = 30 * 60 * 1000;
+  const isExpired =
+    entry && typeof entry.createdAt === "number" && Date.now() - entry.createdAt > WARNING_TTL_MS;
+
+  if (!entry || isExpired) {
     verdictBadge.textContent = "НЕДЕЙСТВИТЕЛЬНОЕ ПРЕДУПРЕЖДЕНИЕ";
     blockedUrlEl.textContent = "(данные предупреждения не найдены или устарели)";
     summaryTextEl.textContent =
@@ -37,15 +42,8 @@
     proceedBtn.textContent = "Открыть один раз";
   }
 
-  let safeHttpUrl = "";
-  try {
-    const parsed = new URL(entry.url || "");
-    if (parsed.protocol === "http:" || parsed.protocol === "https:") {
-      safeHttpUrl = parsed.href;
-    }
-  } catch (_e) {
-    safeHttpUrl = "";
-  }
+  const safeHttpUrl =
+    typeof sanitizeHttpNavUrl === "function" ? sanitizeHttpNavUrl(entry.url || "") : "";
 
   verdictBadge.textContent = `${entry.verdict} • Риск ${entry.score}/100${isSoftWarn ? " • Эвристика" : ""}`;
   blockedUrlEl.textContent = safeHttpUrl || "(недопустимый или заблокированный URL)";
@@ -58,8 +56,9 @@
       reasonsListEl.appendChild(li);
     }
   }
-  openReportLink.href = entry.scan_id
-    ? chrome.runtime.getURL(`dashboard.html?scan_id=${encodeURIComponent(entry.scan_id)}`)
+  const safeScanId = typeof isValidScanId === "function" && isValidScanId(entry.scan_id) ? entry.scan_id : "";
+  openReportLink.href = safeScanId
+    ? chrome.runtime.getURL(`dashboard.html?scan_id=${encodeURIComponent(safeScanId)}`)
     : chrome.runtime.getURL("dashboard.html");
 
   if (!safeHttpUrl) {

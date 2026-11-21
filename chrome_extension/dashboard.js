@@ -341,6 +341,7 @@
     renderApiKeys,
     startAcceleratorInstall,
     cancelAcceleratorInstall,
+    resetAccelPollFailures,
   } = settingsViewCtrl;
 
   async function refreshHealth() {
@@ -694,7 +695,7 @@
   installPlaywrightBtn?.addEventListener("click", () => startAcceleratorInstall("playwright"));
   cancelAccelInstallBtn?.addEventListener("click", cancelAcceleratorInstall);
   accelRecheckBtn?.addEventListener("click", async () => {
-    accelPollFailures = 0;
+    resetAccelPollFailures();
     await refreshHealth();
     showSettingsToast("✓ Состояние ускорителей обновлено");
   });
@@ -795,8 +796,12 @@
 
   async function initFromQueryParams() {
     const params = new URLSearchParams(window.location.search);
-    const scanId = params.get("scan_id");
-    const urlParam = params.get("url");
+    const rawScanId = params.get("scan_id") || "";
+    const rawUrlParam = params.get("url") || "";
+    const isValidScanIdFn = globalThis.UrlCheckerUtils?.isValidScanId;
+    const sanitizeUrlFn = globalThis.UrlCheckerUtils?.sanitizeHttpNavUrl;
+    const scanId = typeof isValidScanIdFn === "function" && isValidScanIdFn(rawScanId) ? rawScanId : "";
+    const urlParam = typeof sanitizeUrlFn === "function" ? sanitizeUrlFn(rawUrlParam) : "";
 
     if (window.location.hash === "#settings") {
       showView("settings", false);

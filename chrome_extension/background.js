@@ -3,7 +3,8 @@ importScripts("ext_utils.js", "bg/native_client.js", "bg/dnr_manager.js");
 const {
   isOneTimeOrSensitiveUrl,
   isDomainAllowlisted,
-  isValidScanId
+  isValidScanId,
+  sanitizeHttpNavUrl
 } = globalThis.UrlCheckerUtils;
 
 const MENU_SCAN_LINK_ID = "url-checker-scan-link";
@@ -461,9 +462,14 @@ chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
       sendResponse({ ok: false, error: "Forbidden sender" });
       return false;
     }
+    const safeUrl = sanitizeHttpNavUrl(message.url);
+    if (!safeUrl) {
+      sendResponse({ ok: false, error: "Invalid URL" });
+      return false;
+    }
     (async () => {
       try {
-        await removeSyncBlockRule(message.url);
+        await removeSyncBlockRule(safeUrl);
         sendResponse({ ok: true });
       } catch (err) {
         sendResponse({ ok: false, error: err?.message || "Failed to remove block rule" });
@@ -477,9 +483,14 @@ chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
       sendResponse({ ok: false, error: "Forbidden sender" });
       return false;
     }
+    const safeUrl = sanitizeHttpNavUrl(message.url);
+    if (!safeUrl) {
+      sendResponse({ ok: false, error: "Invalid URL" });
+      return false;
+    }
     (async () => {
       try {
-        const host = new URL(message.url).hostname.toLowerCase().replace(/\.+$/, "");
+        const host = new URL(safeUrl).hostname.toLowerCase().replace(/\.+$/, "");
         if (!host) {
           sendResponse({ ok: false, error: "Invalid URL host" });
           return;
@@ -487,10 +498,10 @@ chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
         const { userAllowlistDomains = [] } = await chrome.storage.local.get("userAllowlistDomains");
         if (!userAllowlistDomains.includes(host)) {
           await chrome.storage.local.set({
-            userAllowlistDomains: [...userAllowlistDomains, host]
+            userAllowlistDomains: [...userAllowlistDomains, host].slice(-100)
           });
         }
-        await removeSyncBlockRule(message.url);
+        await removeSyncBlockRule(safeUrl);
         sendResponse({ ok: true, domain: host });
       } catch (_err) {
         sendResponse({ ok: false, error: "Failed to trust domain" });
@@ -532,14 +543,21 @@ chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
       sendResponse({ ok: false, error: "Forbidden sender" });
       return false;
     }
+    const targetUrl = typeof message.url === "string" ? message.url.trim() : "";
+    if (!targetUrl || targetUrl.length > 8192) {
+      sendResponse({ ok: false, error: "Invalid URL" });
+      return false;
+    }
+    const safeRenderedHtml =
+      typeof message.renderedHtml === "string" ? message.renderedHtml.slice(0, 1500000) : null;
     (async () => {
       try {
         const { protectOneTimeLinks = true } = await chrome.storage.local.get("protectOneTimeLinks");
         const skipNetwork =
-          !message.renderedHtml && Boolean(protectOneTimeLinks) && isOneTimeOrSensitiveUrl(message.url);
+          !safeRenderedHtml && Boolean(protectOneTimeLinks) && isOneTimeOrSensitiveUrl(targetUrl);
         const report = await performBackendScan(
-          message.url,
-          message.renderedHtml || null,
+          targetUrl,
+          safeRenderedHtml,
           Boolean(message.forceRescan),
           message.tabId || null,
           skipNetwork

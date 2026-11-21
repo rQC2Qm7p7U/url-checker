@@ -137,8 +137,12 @@ if (chrome.storage?.onChanged) {
 }
 
 openFullReportBtn.addEventListener("click", async () => {
-  const url = currentReportScanId
-    ? chrome.runtime.getURL(`dashboard.html?scan_id=${encodeURIComponent(currentReportScanId)}`)
+  const safeScanId =
+    typeof currentReportScanId === "string" && /^[A-Za-z0-9_-]{1,64}$/.test(currentReportScanId)
+      ? currentReportScanId
+      : "";
+  const url = safeScanId
+    ? chrome.runtime.getURL(`dashboard.html?scan_id=${encodeURIComponent(safeScanId)}`)
     : chrome.runtime.getURL("dashboard.html");
   await chrome.tabs.create({ url });
 });

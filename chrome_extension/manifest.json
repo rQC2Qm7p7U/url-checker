@@ -1,10 +1,13 @@
 {
   "manifest_version": 3,
   "name": "URL Checker — Deep Phishing & Exploit Scanner",
+  "short_name": "URL Checker",
   "version": "3.7.0",
-  "description": "Проверяет ссылки и контент страниц на фишинг, скрытые iframe, обфусцированный JS, ClickFix, BitB и криптодрейнеры через Native Messaging.",
+  "minimum_chrome_version": "109",
+  "description": "Проверяет ссылки и страницы на фишинг, вредоносные скрипты, скрытые фреймы, ClickFix и Web3-дрейнеры с локальным движком защиты.",
   "icons": {
     "16": "icons/icon-16.png",
+    "32": "icons/icon-32.png",
     "48": "icons/icon-48.png",
     "128": "icons/icon-128.png"
   },
@@ -13,12 +16,16 @@
     "default_popup": "popup.html",
     "default_icon": {
       "16": "icons/icon-16.png",
+      "32": "icons/icon-32.png",
       "48": "icons/icon-48.png",
       "128": "icons/icon-128.png"
     }
   },
   "background": {
     "service_worker": "background.js"
+  },
+  "content_security_policy": {
+    "extension_pages": "default-src 'self'; script-src 'self'; object-src 'none'; base-uri 'none'; frame-ancestors 'none'; form-action 'self'; img-src 'self' data:; style-src 'self';"
   },
   "permissions": [
     "nativeMessaging",

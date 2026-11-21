@@ -491,6 +491,10 @@
       }
     }
 
+    function resetAccelPollFailures() {
+      accelPollFailures = 0;
+    }
+
     return {
       renderSettingsFeedsAndSystem,
       renderAcceleratorsUI,
@@ -499,6 +503,7 @@
       startAcceleratorInstall,
       cancelAcceleratorInstall,
       stopAccelPolling,
+      resetAccelPollFailures,
     };
   }
 
