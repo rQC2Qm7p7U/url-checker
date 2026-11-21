@@ -1,0 +1,95 @@
+"""
+Пакет проверки репутации доменов и URL:
+- `quota.py` — универсальный персистентный лимитер квот (`PersistentQuotaLimiter`, `VirusTotalQuotaLimiter`, `UrlScanQuotaLimiter`);
+- `providers.py` — пассивные клиенты RDAP, VirusTotal, URLScan, Google Safe Browsing и privacy-фильтры;
+- `service.py` — оркестрация локальных фидов и параллельных онлайн-проверок (`check_domain_reputation`).
+"""
+
+from __future__ import annotations
+
+from backend.reputation.providers import (
+    _RDAP_CACHE,
+    _RDAP_MAX_ENTRIES,
+    _RDAP_TTL_SECONDS,
+    _SAFE_URL_OPENER,
+    _SafeSSRFRedirectHandler,
+    _URLSCAN_CACHE,
+    _URLSCAN_TTL_SECONDS,
+    _VT_CACHE,
+    _VT_TTL_SECONDS,
+    _parse_iso_date,
+    _parse_retry_after_seconds,
+    _rdap_cache_put,
+    _sync_check_google_safe_browsing,
+    _sync_check_urlscan_domain,
+    _sync_check_virustotal_domain,
+    _sync_query_rdap_domain_age,
+    _urlscan_cache_put,
+    _vt_cache_put,
+    is_safe_for_external_reputation_lookup,
+    sanitize_url_for_external_api,
+    verify_google_safe_browsing_key,
+    verify_urlscan_key,
+    verify_virustotal_key,
+)
+from backend.reputation.quota import (
+    CalendarBucketSpec,
+    PersistentQuotaLimiter,
+    URLSCAN_FREE_DAILY_LIMIT,
+    URLSCAN_FREE_HOURLY_LIMIT,
+    URLSCAN_FREE_PER_MINUTE_LIMIT,
+    URLSCAN_MINUTE_WINDOW_SECONDS,
+    UrlScanQuotaLimiter,
+    VT_FREE_DAILY_LIMIT,
+    VT_FREE_MONTHLY_LIMIT,
+    VT_FREE_PER_MINUTE_LIMIT,
+    VT_MINUTE_WINDOW_SECONDS,
+    VirusTotalQuotaLimiter,
+    urlscan_quota,
+    vt_quota,
+)
+from backend.reputation.service import ReputationResult, check_domain_reputation
+from backend.secrets_store import api_secrets
+
+__all__ = [
+    "CalendarBucketSpec",
+    "PersistentQuotaLimiter",
+    "ReputationResult",
+    "URLSCAN_FREE_DAILY_LIMIT",
+    "URLSCAN_FREE_HOURLY_LIMIT",
+    "URLSCAN_FREE_PER_MINUTE_LIMIT",
+    "URLSCAN_MINUTE_WINDOW_SECONDS",
+    "UrlScanQuotaLimiter",
+    "VT_FREE_DAILY_LIMIT",
+    "VT_FREE_MONTHLY_LIMIT",
+    "VT_FREE_PER_MINUTE_LIMIT",
+    "VT_MINUTE_WINDOW_SECONDS",
+    "VirusTotalQuotaLimiter",
+    "_RDAP_CACHE",
+    "_RDAP_MAX_ENTRIES",
+    "_RDAP_TTL_SECONDS",
+    "_SAFE_URL_OPENER",
+    "_SafeSSRFRedirectHandler",
+    "_URLSCAN_CACHE",
+    "_URLSCAN_TTL_SECONDS",
+    "_VT_CACHE",
+    "_VT_TTL_SECONDS",
+    "_parse_iso_date",
+    "_parse_retry_after_seconds",
+    "_rdap_cache_put",
+    "_sync_check_google_safe_browsing",
+    "_sync_check_urlscan_domain",
+    "_sync_check_virustotal_domain",
+    "_sync_query_rdap_domain_age",
+    "_urlscan_cache_put",
+    "_vt_cache_put",
+    "api_secrets",
+    "check_domain_reputation",
+    "is_safe_for_external_reputation_lookup",
+    "sanitize_url_for_external_api",
+    "urlscan_quota",
+    "verify_google_safe_browsing_key",
+    "verify_urlscan_key",
+    "verify_virustotal_key",
+    "vt_quota",
+]
