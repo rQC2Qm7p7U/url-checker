@@ -131,58 +131,44 @@
   let wasAccelInstalling = false;
   let toastTimer = null;
 
-  const VERDICT_COPY = {
-    SAFE: {
-      emoji: "🟢",
-      headline: "Безопасно — можно открывать",
-      advice: "Признаков фишинга, обмана или вредоносного кода не обнаружено.",
-      short: "Безопасно",
-    },
-    SUSPICIOUS: {
-      emoji: "🟡",
-      headline: "Будьте осторожны",
-      advice: "Есть сомнительные признаки. Убедитесь, что доверяете отправителю, и не вводите пароли.",
-      short: "Осторожно",
-    },
-    DANGEROUS: {
-      emoji: "🟠",
-      headline: "Опасно — высокий риск",
-      advice: "Сайт похож на фишинг или содержит опасные скрипты. Не вводите личные данные.",
-      short: "Опасно",
-    },
-    CRITICAL: {
-      emoji: "🔴",
-      headline: "Критическая угроза — не переходите",
-      advice: "Обнаружены явные признаки атаки, кражи данных или вредоносного ПО.",
-      short: "Угроза",
-    },
-    UNKNOWN: {
-      emoji: "⚪",
-      headline: "Не удалось проверить сайт",
-      advice: "Страница не ответила на запрос. Будьте осторожны при переходе.",
-      short: "Не проверено",
-    },
-    UNVERIFIED: {
-      emoji: "⚪",
-      headline: "Источник не подтверждён",
-      advice: "Недостаточно данных о сайте. Переходите с осторожностью.",
-      short: "Не проверено",
-    },
-  };
+  const {
+    VERDICT_COPY,
+    FEED_DISPLAY_NAMES,
+    formatRelativeTime,
+    formatBytes,
+  } = globalThis.UrlCheckerFormatters;
 
-  const SEVERITY_LABELS = {
-    critical: "Критично",
-    high: "Высокий риск",
-    medium: "Внимание",
-    low: "Инфо",
-  };
-
-  const FEED_DISPLAY_NAMES = {
-    tranco: "Tranco Top-100k",
-    openphish: "OpenPhish",
-    urlhaus: "URLhaus",
-    metamask: "MetaMask Web3",
-  };
+  const reportRenderer = globalThis.UrlCheckerReportRenderer.createReportRenderer({
+    formatters: globalThis.UrlCheckerFormatters,
+    els: {
+      welcomeState,
+      loadingState,
+      reportContainer,
+      verdictBanner,
+      verdictEmoji,
+      verdictHeadline,
+      verdictAdvice,
+      scoreChip,
+      reportTargetUrl,
+      trustFacts,
+      openSafeLinkBtn,
+      fetchErrorBanner,
+      checksSection,
+      checksSummaryBadges,
+      checksActiveGrid,
+      checksSkippedDetails,
+      checksSkippedSummary,
+      checksSkippedList,
+      checksConfigHint,
+      findingsHeading,
+      findingsList,
+      reportFinalUrl,
+      metricHttpIp,
+      metricPasswords,
+      metricScripts,
+      redirectChainList,
+    },
+  });
 
   function showSettingsToast(message = "✓ Настройки сохранены") {
     settingsToast.textContent = message;
@@ -227,39 +213,6 @@
     if (sectionName === "feeds") {
       refreshApiKeysStatus();
     }
-  }
-
-  function formatDomainAge(days) {
-    if (days == null) return null;
-    if (days >= 365) {
-      return `📅 Домену ${Math.floor(days / 365)} г.`;
-    }
-    if (days >= 30) {
-      return `📅 Домену ${Math.floor(days / 30)} мес.`;
-    }
-    return `⚠️ Молодой домен (${days} дн.)`;
-  }
-
-  function formatRelativeTime(isoOrEpochSec) {
-    let tsMs = 0;
-    if (typeof isoOrEpochSec === "number") {
-      if (!isoOrEpochSec) return "не обновлялась";
-      tsMs = isoOrEpochSec * 1000;
-    } else {
-      tsMs = new Date(isoOrEpochSec).getTime();
-    }
-    const diffSec = Math.max(0, Math.floor((Date.now() - tsMs) / 1000));
-    if (diffSec < 60) return "только что";
-    if (diffSec < 3600) return `${Math.floor(diffSec / 60)} мин назад`;
-    if (diffSec < 86400) return `${Math.floor(diffSec / 3600)} ч назад`;
-    return new Date(tsMs).toLocaleDateString("ru-RU", { day: "numeric", month: "short" });
-  }
-
-  function formatBytes(bytes) {
-    const b = Number(bytes || 0);
-    if (b >= 1024 * 1024) return `${(b / (1024 * 1024)).toFixed(1)} МБ`;
-    if (b >= 1024) return `${Math.round(b / 1024)} КБ`;
-    return `${b} Б`;
   }
 
   async function callNative(action, payload = {}) {
@@ -620,266 +573,9 @@
     }
   }
 
-  function addFactPill(text, tone = "neutral") {
-    const pill = document.createElement("span");
-    pill.className = "fact-pill";
-    pill.dataset.tone = tone;
-    pill.textContent = text;
-    trustFacts.appendChild(pill);
-  }
-
-  function deriveFallbackChecks(report) {
-    const items = [];
-    const findings = Array.isArray(report.findings) ? report.findings : [];
-    const hasCat = (cat) => findings.filter((f) => f.category === cat);
-    const statusOf = (list) => {
-      if (!list.length) return "pass";
-      return list.some((f) => f.severity === "critical" || f.severity === "high") ? "fail" : "warn";
-    };
-
-    if (report.network?.ssl_valid === true) {
-      items.push({ id: "ssl_tls", label: "SSL / HTTPS", status: "pass", group: "network", detail: "Действительный HTTPS-сертификат" });
-    } else if (report.network?.ssl_valid === false) {
-      items.push({ id: "ssl_tls", label: "SSL / HTTPS", status: "fail", group: "network", detail: report.network.ssl_error || "Ошибка SSL" });
-    }
-    if (report.network?.domain_age_days != null) {
-      const days = report.network.domain_age_days;
-      items.push({
-        id: "domain_age",
-        label: "Возраст домена",
-        status: days <= 14 ? "fail" : days <= 30 ? "warn" : "pass",
-        group: "network",
-        detail: `Возраст домена: ${days} дн.`,
-      });
-    }
-    const urlF = hasCat("url_spoofing");
-    items.push({ id: "url_heuristics", label: "Структура URL", status: statusOf(urlF), group: "content", detail: urlF[0]?.title || "Признаков спуфинга нет" });
-    const domF = hasCat("phishing");
-    items.push({ id: "dom_phishing", label: "DOM и формы", status: statusOf(domF), group: "content", detail: domF[0]?.title || "Фишинговых форм нет" });
-    const jsF = hasCat("exploit_js");
-    items.push({ id: "js_exploit", label: "JS и скрипты", status: statusOf(jsF), group: "content", detail: jsF[0]?.title || "Опасных скриптов нет" });
-    const w3F = hasCat("web3_drainer");
-    items.push({ id: "web3_drainer", label: "Web3-дрейнеры", status: statusOf(w3F), group: "content", detail: w3F[0]?.title || "Признаков дрейнеров нет" });
-    return items;
-  }
-
-  function renderChecksSection(report) {
-    if (!checksSection) return;
-    const rawChecks = Array.isArray(report.checks) && report.checks.length > 0
-      ? report.checks
-      : deriveFallbackChecks(report);
-
-    if (!rawChecks.length) {
-      checksSection.hidden = true;
-      return;
-    }
-
-    checksSection.hidden = false;
-    checksSummaryBadges.replaceChildren();
-    checksActiveGrid.replaceChildren();
-    checksSkippedList.replaceChildren();
-    checksSkippedDetails.open = false;
-
-    const failed = rawChecks.filter((c) => c.status === "fail");
-    const warned = rawChecks.filter((c) => c.status === "warn");
-    const passed = rawChecks.filter((c) => c.status === "pass");
-    const skipped = rawChecks.filter((c) => c.status === "skipped");
-
-    const addCounter = (status, text) => {
-      const badge = document.createElement("span");
-      badge.className = "checks-counter";
-      badge.dataset.status = status;
-      badge.textContent = text;
-      checksSummaryBadges.appendChild(badge);
-    };
-
-    if (failed.length > 0) addCounter("fail", `✕ ${failed.length} не пройдено`);
-    if (warned.length > 0) addCounter("warn", `! ${warned.length} внимание`);
-    if (passed.length > 0) addCounter("pass", `✓ ${passed.length} пройдено`);
-
-    const orderedActive = [...failed, ...warned, ...passed];
-    const iconByStatus = { pass: "✓", warn: "!", fail: "✕" };
-    const statusLabelRu = { pass: "пройдено", warn: "внимание", fail: "не пройдено" };
-
-    for (const item of orderedActive) {
-      const chip = document.createElement("span");
-      chip.className = "check-chip";
-      chip.dataset.status = item.status;
-      chip.setAttribute("role", "listitem");
-      const detailText = item.detail ? `${item.label} — ${item.detail}` : item.label;
-      chip.title = detailText;
-      chip.setAttribute("aria-label", `${item.label}: ${statusLabelRu[item.status] || item.status}${item.detail ? ` — ${item.detail}` : ""}`);
-
-      const icon = document.createElement("span");
-      icon.className = "check-chip-icon";
-      icon.setAttribute("aria-hidden", "true");
-      icon.textContent = iconByStatus[item.status] || "•";
-
-      const label = document.createElement("span");
-      label.textContent = item.label;
-
-      chip.append(icon, label);
-      checksActiveGrid.appendChild(chip);
-    }
-
-    if (skipped.length > 0) {
-      checksSkippedDetails.hidden = false;
-      const previewNames = skipped.map((c) => c.label).join(", ");
-      checksSkippedSummary.textContent = `Не выполнялись (${skipped.length}): ${previewNames}`;
-
-      let needsApiKey = false;
-      for (const item of skipped) {
-        const row = document.createElement("div");
-        row.className = "check-skipped-row";
-        row.setAttribute("role", "listitem");
-
-        const nameEl = document.createElement("span");
-        nameEl.className = "check-skipped-name";
-        nameEl.textContent = `— ${item.label}`;
-
-        const reasonEl = document.createElement("span");
-        reasonEl.className = "check-skipped-reason";
-        reasonEl.textContent = item.detail || "Не выполнялась";
-
-        row.append(nameEl, reasonEl);
-        checksSkippedList.appendChild(row);
-
-        if (item.detail && /API-ключ|Auth-Key/i.test(item.detail)) {
-          needsApiKey = true;
-        }
-      }
-      checksConfigHint.hidden = !needsApiKey;
-    } else {
-      checksSkippedDetails.hidden = true;
-      checksConfigHint.hidden = true;
-    }
-  }
-
   function renderReport(report) {
     currentReport = report;
-    welcomeState.hidden = true;
-    loadingState.hidden = true;
-    reportContainer.hidden = false;
-
-    const copy = VERDICT_COPY[report.verdict] || VERDICT_COPY.UNKNOWN;
-    verdictBanner.dataset.verdict = report.verdict;
-    verdictEmoji.textContent = copy.emoji;
-    verdictHeadline.textContent = copy.headline;
-    verdictAdvice.textContent = copy.advice;
-    scoreChip.textContent = `Риск ${report.risk_score}/100 • ${report.duration_ms} мс`;
-
-    reportTargetUrl.textContent = report.target_url;
-
-    trustFacts.replaceChildren();
-    if (report.network.is_trusted_domain) {
-      addFactPill("✅ Известный официальный сайт", "good");
-    }
-    if (report.network.ssl_valid === true) {
-      addFactPill("🔒 Защищённое соединение", "good");
-    } else if (report.network.ssl_valid === false) {
-      addFactPill("⚠️ Проблема с SSL-сертификатом", "bad");
-    }
-    const ageLabel = formatDomainAge(report.network.domain_age_days);
-    if (ageLabel) {
-      const tone = report.network.domain_age_days <= 30 ? "warn" : "good";
-      addFactPill(ageLabel, tone);
-    }
-    if (report.cached) {
-      addFactPill("⚡ Быстрый ответ из кэша", "neutral");
-    }
-
-    let safeHref = "";
-    if (report.verdict === "SAFE") {
-      try {
-        const u = new URL(report.final_url || report.target_url);
-        if (u.protocol === "http:" || u.protocol === "https:") {
-          safeHref = u.href;
-        }
-      } catch (_e) {
-        safeHref = "";
-      }
-    }
-    if (safeHref) {
-      openSafeLinkBtn.href = safeHref;
-      openSafeLinkBtn.hidden = false;
-    } else {
-      openSafeLinkBtn.hidden = true;
-    }
-
-    if (report.network.fetch_error) {
-      fetchErrorBanner.hidden = false;
-      fetchErrorBanner.textContent = `Примечание при загрузке: ${report.network.fetch_error}`;
-    } else {
-      fetchErrorBanner.hidden = true;
-    }
-
-    renderChecksSection(report);
-
-    findingsList.replaceChildren();
-    if (!report.findings || report.findings.length === 0) {
-      findingsHeading.textContent = "Результаты проверки";
-      const okMsg = document.createElement("p");
-      okMsg.className = "muted";
-      okMsg.textContent = "Никаких подозрительных элементов, скрытых скриптов или попыток обмана не найдено.";
-      findingsList.appendChild(okMsg);
-    } else {
-      findingsHeading.textContent = `На что обратить внимание (${report.findings.length})`;
-      for (const f of report.findings) {
-        const card = document.createElement("div");
-        card.className = "finding-card";
-        card.dataset.severity = f.severity;
-
-        const top = document.createElement("div");
-        top.className = "finding-top";
-
-        const title = document.createElement("span");
-        title.className = "finding-title";
-        title.textContent = f.title;
-
-        const sev = document.createElement("span");
-        sev.className = "severity-tag";
-        sev.textContent = SEVERITY_LABELS[f.severity] || f.severity;
-
-        top.append(title, sev);
-
-        const desc = document.createElement("p");
-        desc.className = "finding-desc";
-        desc.textContent = f.description;
-
-        card.append(top, desc);
-
-        if (f.evidence) {
-          const ev = document.createElement("pre");
-          ev.className = "finding-evidence";
-          ev.textContent = f.evidence;
-          card.appendChild(ev);
-        }
-        findingsList.appendChild(card);
-      }
-    }
-
-    reportFinalUrl.textContent = report.final_url || report.target_url;
-    const statusStr = report.network.status_code ? `HTTP ${report.network.status_code}` : "Без сети";
-    const ipStr = report.network.ip_address || "—";
-    const sslTag =
-      report.network.ssl_valid === false
-        ? " • SSL ERR"
-        : report.network.ssl_valid === true
-          ? " • SSL OK"
-          : "";
-    metricHttpIp.textContent = `${statusStr} (${ipStr})${sslTag}`;
-    metricPasswords.textContent = `${report.dom_stats.forms_count || 0} форм • ${report.dom_stats.password_inputs} пар. • ${report.dom_stats.seed_phrase_inputs} seed`;
-    metricScripts.textContent = `${report.dom_stats.external_scripts_scanned}/${report.dom_stats.external_scripts_total} JS • ${report.dom_stats.unpacked_blocks || 0} расп. • ${report.dom_stats.hidden_iframes} фрейм.`;
-
-    redirectChainList.replaceChildren();
-    const chain = report.network.redirect_chain?.length
-      ? report.network.redirect_chain
-      : [report.target_url];
-    for (const hop of chain) {
-      const li = document.createElement("li");
-      li.textContent = hop;
-      redirectChainList.appendChild(li);
-    }
+    reportRenderer.renderReport(report);
   }
 
   async function runScan(urlToScan, forceDeep = false) {

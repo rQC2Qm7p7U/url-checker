@@ -1,45 +1,15 @@
-importScripts("ext_utils.js");
+importScripts("ext_utils.js", "bg/native_client.js", "bg/dnr_manager.js");
 
 const {
-  stableRuleIdForUrl,
-  buildDnrUrlFilter,
   isOneTimeOrSensitiveUrl,
   isDomainAllowlisted,
   isValidScanId
 } = globalThis.UrlCheckerUtils;
 
-const NATIVE_HOST_NAME = "com.urlchecker.scanner";
 const MENU_SCAN_LINK_ID = "url-checker-scan-link";
 const MENU_SCAN_PAGE_ID = "url-checker-scan-page";
 const CACHE_TTL_MS = 5 * 60 * 1000;
-const NATIVE_REQUEST_TIMEOUT_MS = 25000;
-const PREEMPTIVE_DNR_BASE_ID = 500000;
-const PREEMPTIVE_DNR_MAX_RULES = 2000;
-const PER_URL_DNR_MIN_ID = 1000;
-const DNR_SYNC_ALARM_NAME = "url-checker-sync-dnr";
-const DNR_SYNC_PERIOD_MINUTES = 60;
 
-const ALLOWED_NATIVE_ACTIONS = new Set([
-  "health",
-  "scan",
-  "get_scan",
-  "history",
-  "clear_history",
-  "metrics",
-  "demos",
-  "dnr_blocklist",
-  "refresh_feeds",
-  "get_api_keys_status",
-  "set_api_key",
-  "delete_api_key",
-  "test_api_key",
-  "get_accelerators_status",
-  "install_accelerators",
-  "cancel_accelerators_install"
-]);
-
-let nativePort = null;
-const pendingNativeRequests = new Map();
 const storageLocks = new Map();
 
 function withStorageLock(lockKey, fn) {
@@ -78,141 +48,21 @@ async function clearProtectionErrorBadge() {
   }
 }
 
-function rejectAllPendingNative(reason) {
-  for (const [reqId, entry] of pendingNativeRequests.entries()) {
-    clearTimeout(entry.timer);
-    entry.reject(new Error(reason));
-    pendingNativeRequests.delete(reqId);
-  }
-}
+const { sendNativeRequest } = globalThis.UrlCheckerNativeClient.createNativeClient({
+  onHealthyResponse: clearProtectionErrorBadge
+});
 
-function getOrConnectNativePort() {
-  if (nativePort) {
-    return nativePort;
-  }
-  const port = chrome.runtime.connectNative(NATIVE_HOST_NAME);
-
-  port.onMessage.addListener((msg) => {
-    const reqId = msg?.id;
-    if (!reqId || !pendingNativeRequests.has(reqId)) {
-      return;
-    }
-    const entry = pendingNativeRequests.get(reqId);
-    pendingNativeRequests.delete(reqId);
-    clearTimeout(entry.timer);
-
-    if (msg.ok) {
-      clearProtectionErrorBadge();
-      entry.resolve(msg.data);
-    } else {
-      entry.reject(new Error(msg.error || "Ошибка выполнения запроса в Native Host."));
-    }
-  });
-
-  port.onDisconnect.addListener(() => {
-    const rawErr = chrome.runtime.lastError?.message || "";
-    nativePort = null;
-    const hint = rawErr.toLowerCase().includes("not found")
-      ? `Native Host не зарегистрирован. Выполните один раз: python3 install_native_host.py ${chrome.runtime.id}`
-      : `Соединение с Native Host закрыто${rawErr ? `: ${rawErr}` : "."}`;
-    rejectAllPendingNative(hint);
-  });
-
-  nativePort = port;
-  return nativePort;
-}
-
-async function sendNativeRequest(action, payload = {}) {
-  if (!ALLOWED_NATIVE_ACTIONS.has(action)) {
-    throw new Error(`Запрещённое действие Native Host: ${action}`);
-  }
-  const reqId = crypto.randomUUID();
-  return new Promise((resolve, reject) => {
-    const timer = setTimeout(() => {
-      pendingNativeRequests.delete(reqId);
-      reject(new Error("Превышено время ожидания ответа от Native Host."));
-    }, NATIVE_REQUEST_TIMEOUT_MS);
-
-    pendingNativeRequests.set(reqId, { resolve, reject, timer });
-
-    try {
-      const port = getOrConnectNativePort();
-      port.postMessage({ id: reqId, action, payload });
-    } catch (err) {
-      clearTimeout(timer);
-      pendingNativeRequests.delete(reqId);
-      nativePort = null;
-      reject(
-        new Error(
-          err?.message ||
-            `Не удалось подключиться к Native Host. Выполните: python3 install_native_host.py ${chrome.runtime.id}`
-        )
-      );
-    }
-  });
-}
-
-// Синхронизирует превентивные DNR-правила (0 мс блокировка ДО отправки TCP-запроса для известных угроз)
-async function syncPreemptiveDnrRules() {
-  if (!chrome.declarativeNetRequest?.updateDynamicRules) return;
-  try {
-    const { autoGuardEnabled = false, userAllowlistDomains = [] } = await chrome.storage.local.get([
-      "autoGuardEnabled",
-      "userAllowlistDomains"
-    ]);
-    const existing = await chrome.declarativeNetRequest.getDynamicRules();
-    const oldPreemptiveIds = existing
-      .map((r) => r.id)
-      .filter((id) => id >= PREEMPTIVE_DNR_BASE_ID && id < PREEMPTIVE_DNR_BASE_ID + PREEMPTIVE_DNR_MAX_RULES + 100);
-
-    if (!autoGuardEnabled) {
-      const allManagedIds = existing
-        .map((r) => r.id)
-        .filter((id) => id >= PER_URL_DNR_MIN_ID && id < PREEMPTIVE_DNR_BASE_ID + PREEMPTIVE_DNR_MAX_RULES + 100);
-      if (allManagedIds.length) {
-        await chrome.declarativeNetRequest.updateDynamicRules({ removeRuleIds: allManagedIds });
-      }
-      return;
-    }
-
-    const res = await sendNativeRequest("dnr_blocklist", { max_domains: PREEMPTIVE_DNR_MAX_RULES });
-    const rawDomains = Array.isArray(res?.domains) ? res.domains : [];
-    const safeDomains = rawDomains
-      .filter((d) => typeof d === "string" && d.includes(".") && !isDomainAllowlisted(d, userAllowlistDomains))
-      .slice(0, PREEMPTIVE_DNR_MAX_RULES);
-
-    const addRules = safeDomains.map((dom, idx) => ({
-      id: PREEMPTIVE_DNR_BASE_ID + idx,
-      priority: 1,
-      action: { type: "block" },
-      condition: {
-        requestDomains: [dom],
-        resourceTypes: ["main_frame"]
-      }
-    }));
-
-    await chrome.declarativeNetRequest.updateDynamicRules({
-      removeRuleIds: oldPreemptiveIds,
-      addRules
-    });
-  } catch (err) {
-    const { autoGuardEnabled = false } = await chrome.storage.local.get("autoGuardEnabled");
-    if (autoGuardEnabled) {
-      await setProtectionErrorBadge(err?.message);
-    }
-  }
-}
-
-async function ensureDnrSyncAlarm() {
-  if (!chrome.alarms?.create) return;
-  try {
-    await chrome.alarms.create(DNR_SYNC_ALARM_NAME, {
-      periodInMinutes: DNR_SYNC_PERIOD_MINUTES
-    });
-  } catch (_err) {
-    // Ignore alarm registration errors
-  }
-}
+const {
+  DNR_SYNC_ALARM_NAME,
+  syncPreemptiveDnrRules,
+  ensureDnrSyncAlarm,
+  registerSyncBlockRule,
+  removeSyncBlockRule
+} = globalThis.UrlCheckerDnrManager.createDnrManager({
+  sendNativeRequest,
+  onSyncError: setProtectionErrorBadge,
+  utils: globalThis.UrlCheckerUtils
+});
 
 if (chrome.alarms?.onAlarm?.addListener) {
   chrome.alarms.onAlarm.addListener(async (alarm) => {
@@ -424,44 +274,6 @@ async function armRuntimeGuardForTab(tabId, targetUrl, report) {
     type: "URL_CHECKER_ENABLE_RUNTIME_GUARD",
     guard: guardPayload
   });
-}
-
-async function registerSyncBlockRule(targetUrl) {
-  if (!chrome.declarativeNetRequest?.updateDynamicRules) return;
-  try {
-    const { cleanHost, safeUrlFilter } = buildDnrUrlFilter(targetUrl);
-    const ruleId = stableRuleIdForUrl(targetUrl);
-
-    await chrome.declarativeNetRequest.updateDynamicRules({
-      removeRuleIds: [ruleId],
-      addRules: [
-        {
-          id: ruleId,
-          priority: 1,
-          action: { type: "block" },
-          condition: {
-            urlFilter: safeUrlFilter,
-            requestDomains: [cleanHost],
-            resourceTypes: ["main_frame"]
-          }
-        }
-      ]
-    });
-  } catch (_err) {
-    // Игнорируем ограничения DNR на нестандартных URL
-  }
-}
-
-async function removeSyncBlockRule(targetUrl) {
-  if (!chrome.declarativeNetRequest?.updateDynamicRules) return;
-  try {
-    const ruleId = stableRuleIdForUrl(targetUrl);
-    await chrome.declarativeNetRequest.updateDynamicRules({
-      removeRuleIds: [ruleId]
-    });
-  } catch (_err) {
-    // Ignore
-  }
 }
 
 async function openDashboardTab(scanId = "") {

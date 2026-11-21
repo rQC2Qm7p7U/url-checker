@@ -161,9 +161,11 @@ function createBackgroundHarness({ nativeHandler, failNative = false, initialLoc
     setTimeout,
     clearTimeout,
     console,
-    importScripts: (scriptName) => {
-      const code = fs.readFileSync(path.join(EXT_DIR, scriptName), "utf8");
-      vm.runInContext(code, ctx, { filename: scriptName });
+    importScripts: (...scriptNames) => {
+      for (const scriptName of scriptNames) {
+        const code = fs.readFileSync(path.join(EXT_DIR, scriptName), "utf8");
+        vm.runInContext(code, ctx, { filename: scriptName });
+      }
     }
   };
   sandbox.globalThis = sandbox;
@@ -653,4 +655,25 @@ test("manifest.json: MV3 permissions and privacy hardening", () => {
   assert.ok(manifest.permissions.includes("alarms"));
   assert.deepEqual(manifest.optional_host_permissions, ["http://*/*", "https://*/*"]);
   assert.equal(manifest.web_accessible_resources, undefined);
+});
+
+test("ui/formatters.js: domain age, bytes, relative time, and fallback checks", () => {
+  const fmt = require("../chrome_extension/ui/formatters.js");
+  assert.equal(fmt.formatDomainAge(null), null);
+  assert.equal(fmt.formatDomainAge(5), "⚠️ Молодой домен (5 дн.)");
+  assert.equal(fmt.formatDomainAge(90), "📅 Домену 3 мес.");
+  assert.equal(fmt.formatDomainAge(800), "📅 Домену 2 г.");
+  assert.equal(fmt.formatBytes(512), "512 Б");
+  assert.equal(fmt.formatBytes(2048), "2 КБ");
+  assert.equal(fmt.formatBytes(2 * 1024 * 1024), "2.0 МБ");
+  assert.equal(fmt.formatRelativeTime(0), "не обновлялась");
+
+  const checks = fmt.deriveFallbackChecks({
+    network: { ssl_valid: true, domain_age_days: 10 },
+    findings: [{ category: "phishing", severity: "critical", title: "Fake form" }]
+  });
+  assert.equal(checks.find((c) => c.id === "ssl_tls")?.status, "pass");
+  assert.equal(checks.find((c) => c.id === "domain_age")?.status, "fail");
+  assert.equal(checks.find((c) => c.id === "dom_phishing")?.status, "fail");
+  assert.equal(checks.find((c) => c.id === "js_exploit")?.status, "pass");
 });
