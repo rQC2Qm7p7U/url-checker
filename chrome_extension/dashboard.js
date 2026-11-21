@@ -126,9 +126,6 @@
   let lastHealthInfo = null;
   let lastApiKeysStatus = {};
   let feedPollTimer = null;
-  let accelPollTimer = null;
-  let accelPollFailures = 0;
-  let wasAccelInstalling = false;
   let toastTimer = null;
 
   const {
@@ -291,245 +288,60 @@
     renderSettingsFeedsAndSystem();
   }
 
-  function renderSettingsFeedsAndSystem() {
-    const caps = lastHealthInfo?.capabilities || {};
-    const feeds = caps.feeds || {};
-    const buildFeedCardsFn = globalThis.UrlCheckerUtils?.buildFeedCards;
+  const settingsViewCtrl = globalThis.UrlCheckerSettingsView.createSettingsView({
+    els: {
+      settingsFeedsGrid,
+      settingsVersionText,
+      settingsDataDirText,
+      allowlistContainer,
+      apiKeysReputationHint,
+      apiKeysList,
+      accelAiodnsBadge,
+      accelAiodnsMeta,
+      installAiodnsBtn,
+      accelPlaywrightBadge,
+      accelPlaywrightMeta,
+      installPlaywrightBtn,
+      accelAutoBar,
+      installAllAccelBtn,
+      accelInstallPathCode,
+      accelAllReadyBanner,
+      accelReadyDetails,
+      accelProgressPanel,
+      accelProgressLabel,
+      accelProgressPct,
+      accelProgressFill,
+      cancelAccelInstallBtn,
+      accelErrorText,
+      accelLogDetails,
+      accelLogPre,
+      accelPythonPath,
+      accelManagedPath,
+      accelDefaultCachePath,
+      accelCmdAll,
+      accelCmdAiodns,
+      accelCmdPlaywright,
+    },
+    callNative,
+    formatters: globalThis.UrlCheckerFormatters,
+    getState: () => ({ lastHealthInfo, lastApiKeysStatus, appSettings }),
+    setLastApiKeysStatus: (st) => {
+      lastApiKeysStatus = st;
+    },
+    showToast: showSettingsToast,
+    showSetupHint,
+    refreshHealth,
+    loadMetrics,
+  });
 
-    settingsFeedsGrid.replaceChildren();
-    const cards = typeof buildFeedCardsFn === "function"
-      ? buildFeedCardsFn({
-          feeds,
-          apiKeysStatus: lastApiKeysStatus,
-          enableReputation: Boolean(appSettings.enableReputation),
-          formatRelativeTime,
-        })
-      : [];
-
-    for (const c of cards) {
-      const card = document.createElement("div");
-      card.className = "feed-stat-card";
-      if (c.kind) card.dataset.kind = c.kind;
-      if (c.state) card.dataset.state = c.state;
-      const label = document.createElement("span");
-      label.textContent = c.title;
-      const val = document.createElement("strong");
-      val.textContent = c.valueText;
-      const sub = document.createElement("div");
-      sub.className = "feed-stat-sub";
-      sub.textContent = c.subText;
-      card.append(label, val, sub);
-      if (c.error) {
-        const errEl = document.createElement("div");
-        errEl.className = "feed-stat-err";
-        errEl.textContent = `Ошибка: ${c.error}`;
-        card.appendChild(errEl);
-      }
-      settingsFeedsGrid.appendChild(card);
-    }
-
-    renderAcceleratorsUI(caps.accelerators, caps);
-    const extVer = chrome.runtime.getManifest?.().version || "";
-    const engVer = lastHealthInfo?.version || extVer;
-    if (settingsVersionText) {
-      settingsVersionText.textContent = `Движок v${engVer} • Расширение v${extVer} (Native Messaging)`;
-    }
-    settingsDataDirText.textContent = feeds.data_dir || "~/Library/Application Support/URLChecker/data";
-  }
-
-  function formatAccelSourceLabel(source) {
-    if (source === "managed") return "папка приложения";
-    if (source === "system") return "системный Python";
-    return "";
-  }
-
-  function stopAccelPolling() {
-    if (accelPollTimer) {
-      clearTimeout(accelPollTimer);
-      accelPollTimer = null;
-    }
-  }
-
-  function scheduleAccelPolling(delayMs = 1200) {
-    if (accelPollTimer) return;
-    accelPollTimer = setTimeout(async () => {
-      accelPollTimer = null;
-      try {
-        const acc = await callNative("get_accelerators_status");
-        accelPollFailures = 0;
-        if (lastHealthInfo?.capabilities) {
-          lastHealthInfo.capabilities.accelerators = acc;
-          lastHealthInfo.capabilities.aiodns = Boolean(acc?.aiodns?.installed);
-          lastHealthInfo.capabilities.playwright = Boolean(acc?.playwright?.installed);
-        }
-        renderAcceleratorsUI(acc, lastHealthInfo?.capabilities || {});
-        if (!acc?.install?.in_progress) {
-          await refreshHealth();
-        }
-      } catch (_err) {
-        accelPollFailures += 1;
-        if (accelPollFailures < 5) {
-          scheduleAccelPolling(2000);
-          return;
-        }
-        stopAccelPolling();
-        wasAccelInstalling = false;
-        if (accelErrorText) {
-          accelErrorText.textContent =
-            "Связь с установщиком временно прервалась (установка может продолжаться в фоне). Нажмите «🔄 Проверить» выше.";
-          accelErrorText.hidden = false;
-        }
-        if (installAllAccelBtn) installAllAccelBtn.disabled = false;
-        if (installAiodnsBtn) installAiodnsBtn.disabled = false;
-        if (installPlaywrightBtn) installPlaywrightBtn.disabled = false;
-      }
-    }, delayMs);
-  }
-
-  function renderAcceleratorsUI(accData, capsFallback = {}) {
-    if (!accelAiodnsBadge || !accelPlaywrightBadge) return;
-
-    const aiodns = accData?.aiodns || { installed: Boolean(capsFallback.aiodns), source: null };
-    const pw = accData?.playwright || {
-      installed: Boolean(capsFallback.playwright),
-      package_installed: Boolean(capsFallback.playwright),
-      chromium_installed: Boolean(capsFallback.playwright),
-      source: null,
-    };
-    const paths = accData?.paths || {};
-    const cmds = accData?.manual_commands || {};
-    const inst = accData?.install || { in_progress: false, stage: "idle", percent: 0, log_tail: [] };
-
-    const aiodnsOk = Boolean(aiodns.installed);
-    const pwOk = Boolean(pw.installed);
-    const pwPartial = Boolean(pw.package_installed && !pw.chromium_installed);
-    const inProgress = Boolean(inst.in_progress);
-
-    // Карточка 1: aiodns
-    accelAiodnsBadge.dataset.state = aiodnsOk ? "ready" : "missing";
-    accelAiodnsBadge.textContent = aiodnsOk ? "✓ Активен" : "Базовый DNS";
-    const aiodnsSrc = formatAccelSourceLabel(aiodns.source);
-    accelAiodnsMeta.textContent = aiodnsOk
-      ? `Установлен${aiodnsSrc ? ` (${aiodnsSrc})` : ""}`
-      : "~2 МБ • Python-библиотека";
-    installAiodnsBtn.hidden = aiodnsOk;
-    installAiodnsBtn.disabled = inProgress;
-
-    // Карточка 2: Playwright Chromium
-    if (pwOk) {
-      accelPlaywrightBadge.dataset.state = "ready";
-      accelPlaywrightBadge.textContent = "✓ Активен";
-      const pwSrc = formatAccelSourceLabel(pw.source);
-      accelPlaywrightMeta.textContent = `Установлен${pwSrc ? ` (${pwSrc})` : ""}`;
-    } else if (pwPartial) {
-      accelPlaywrightBadge.dataset.state = "partial";
-      accelPlaywrightBadge.textContent = "Нужен Chromium";
-      accelPlaywrightMeta.textContent = "Пакет Playwright найден • осталось скачать Chromium (~180–250 МБ)";
-    } else {
-      accelPlaywrightBadge.dataset.state = "missing";
-      accelPlaywrightBadge.textContent = "Не установлен";
-      accelPlaywrightMeta.textContent = "~180–250 МБ • отдельная копия Chromium";
-    }
-    installPlaywrightBtn.hidden = pwOk;
-    installPlaywrightBtn.disabled = inProgress;
-    installPlaywrightBtn.textContent = pwPartial ? "⬇️ Скачать Chromium" : "⬇️ Установить Chromium";
-
-    // Главная панель автоустановки vs баннер «Всё готово»
-    const bothReady = aiodnsOk && pwOk;
-    accelAutoBar.hidden = bothReady;
-    accelAllReadyBanner.hidden = !bothReady;
-    if (!bothReady) {
-      installAllAccelBtn.disabled = inProgress;
-      if (!aiodnsOk && !pwOk) {
-        installAllAccelBtn.textContent = inProgress
-          ? "⏳ Идёт установка..."
-          : "⬇️ Установить aiodns и Chromium автоматически";
-      } else if (!aiodnsOk) {
-        installAllAccelBtn.textContent = inProgress
-          ? "⏳ Установка aiodns..."
-          : "⬇️ Установить aiodns автоматически";
-      } else {
-        installAllAccelBtn.textContent = inProgress
-          ? "⏳ Установка Chromium..."
-          : pwPartial
-            ? "⬇️ Скачать Playwright Chromium автоматически"
-            : "⬇️ Установить Playwright Chromium автоматически";
-      }
-    } else if (accelReadyDetails) {
-      const sources = [];
-      if (aiodns.source) sources.push(`aiodns: ${formatAccelSourceLabel(aiodns.source)}`);
-      if (pw.source) sources.push(`Chromium: ${formatAccelSourceLabel(pw.source)}`);
-      accelReadyDetails.textContent = sources.length ? `(${sources.join(" • ")})` : "";
-    }
-
-    // Пути и команды для ручной установки
-    if (paths.accelerators_dir) {
-      accelInstallPathCode.textContent = paths.accelerators_dir;
-      accelManagedPath.textContent = paths.accelerators_dir;
-    }
-    if (paths.python_executable) {
-      accelPythonPath.textContent = paths.python_executable;
-    }
-    if (paths.default_playwright_cache) {
-      accelDefaultCachePath.textContent = paths.default_playwright_cache;
-    }
-    if (cmds.all) accelCmdAll.textContent = cmds.all;
-    if (cmds.aiodns) accelCmdAiodns.textContent = cmds.aiodns;
-    if (cmds.playwright) accelCmdPlaywright.textContent = cmds.playwright;
-
-    // Панель прогресса установки
-    const showProgress =
-      inProgress || inst.stage === "error" || inst.stage === "cancelled" || (inst.stage === "done" && wasAccelInstalling);
-    accelProgressPanel.hidden = !showProgress;
-    if (showProgress) {
-      const pct = Math.max(0, Math.min(100, Number(inst.percent) || 0));
-      accelProgressLabel.textContent = inst.stage_label || (inProgress ? "Установка..." : "Готово");
-      accelProgressPct.textContent = inst.stage === "error" ? "Ошибка" : inst.stage === "cancelled" ? "Отменено" : `${pct}%`;
-      if (inProgress && pct <= 12) {
-        accelProgressFill.dataset.indeterminate = "true";
-        accelProgressFill.style.width = "";
-      } else {
-        accelProgressFill.dataset.indeterminate = "false";
-        accelProgressFill.style.width = `${pct}%`;
-      }
-      cancelAccelInstallBtn.hidden = !inProgress;
-      cancelAccelInstallBtn.disabled = inst.stage === "cancelling";
-
-      if (inst.error) {
-        accelErrorText.textContent = inst.error;
-        accelErrorText.hidden = false;
-      } else {
-        accelErrorText.hidden = true;
-      }
-
-      const logs = Array.isArray(inst.log_tail) ? inst.log_tail : [];
-      if (logs.length > 0) {
-        accelLogDetails.hidden = false;
-        accelLogPre.textContent = logs.join("\n");
-        accelLogPre.scrollTop = accelLogPre.scrollHeight;
-      } else {
-        accelLogDetails.hidden = true;
-      }
-    }
-
-    // Управление поллингом и тост по завершении
-    if (inProgress) {
-      wasAccelInstalling = true;
-      scheduleAccelPolling();
-    } else {
-      stopAccelPolling();
-      if (wasAccelInstalling) {
-        wasAccelInstalling = false;
-        if (inst.stage === "done") {
-          showSettingsToast("✅ Ускорители установлены и сразу активированы");
-        } else if (inst.stage === "cancelled") {
-          showSettingsToast("Установка ускорителей отменена");
-        } else if (inst.stage === "error") {
-          showSettingsToast("⚠ Не удалось установить ускорители — см. журнал");
-        }
-      }
-    }
-  }
+  const {
+    renderSettingsFeedsAndSystem,
+    renderAcceleratorsUI,
+    renderAllowlist,
+    renderApiKeys,
+    startAcceleratorInstall,
+    cancelAcceleratorInstall,
+  } = settingsViewCtrl;
 
   async function refreshHealth() {
     try {
@@ -755,209 +567,6 @@
     showSettingsToast(toastMsg);
   }
 
-  async function renderAllowlist() {
-    const { userAllowlistDomains = [] } = await chrome.storage.local.get("userAllowlistDomains");
-    allowlistContainer.replaceChildren();
-    if (!userAllowlistDomains.length) {
-      const empty = document.createElement("p");
-      empty.className = "muted";
-      empty.textContent = "Список исключений пуст. Добавьте доверенные рабочие или личные домены выше.";
-      allowlistContainer.appendChild(empty);
-      return;
-    }
-    for (const dom of userAllowlistDomains) {
-      const row = document.createElement("div");
-      row.className = "allowlist-row";
-
-      const label = document.createElement("span");
-      label.className = "allowlist-domain";
-      label.textContent = dom;
-
-      const delBtn = document.createElement("button");
-      delBtn.type = "button";
-      delBtn.className = "btn btn-ghost btn-sm";
-      delBtn.textContent = "Удалить";
-      delBtn.addEventListener("click", async () => {
-        const next = userAllowlistDomains.filter((d) => d !== dom);
-        await chrome.storage.local.set({ userAllowlistDomains: next });
-        await renderAllowlist();
-        showSettingsToast(`Удалено из исключений: ${dom}`);
-      });
-
-      row.append(label, delBtn);
-      allowlistContainer.appendChild(row);
-    }
-  }
-
-  const API_KEY_CATALOG = [
-    {
-      id: "virustotal_api_key",
-      title: "VirusTotal API v3",
-      desc: "Пассивная проверка домена по 70+ антивирусам. Лимиты бесплатного API (4/мин, 500/день, 15.5K/мес) соблюдаются автоматически + кэш 6 ч.",
-      placeholder: "Вставьте VirusTotal API Key...",
-    },
-    {
-      id: "google_safe_browsing_key",
-      title: "Google Safe Browsing v4",
-      desc: "Проверка URL по базе угроз Google (query-параметры вырезаются перед отправкой).",
-      placeholder: "Вставьте Google Safe Browsing Key...",
-    },
-    {
-      id: "urlscan_api_key",
-      title: "URLScan.io API Key",
-      desc: "Повышает лимиты пассивного поиска по доменам (120/мин, 1000/час, 1000/день, кэш 6 ч). Без ключа базовый поиск уже работает; у новых аккаунтов URLScan действует антиспам-карантин 1–7 дней перед выпуском ключа.",
-      placeholder: "Вставьте URLScan API Key...",
-    },
-    {
-      id: "urlhaus_auth_key",
-      title: "URLhaus Auth-Key (abuse.ch)",
-      desc: "Бесплатный личный Auth-Key с auth.abuse.ch — загружает официальный дамп recent.csv (лимит платформы: не чаще 1 раза в 5 мин).",
-      placeholder: "Вставьте abuse.ch Auth-Key...",
-    },
-  ];
-
-  async function renderApiKeys() {
-    if (apiKeysReputationHint) {
-      apiKeysReputationHint.hidden = Boolean(appSettings.enableReputation);
-    }
-    let statusMap = {};
-    try {
-      statusMap = await callNative("get_api_keys_status");
-    } catch (_err) {
-      statusMap = {};
-    }
-    lastApiKeysStatus = statusMap;
-    renderSettingsFeedsAndSystem();
-
-    apiKeysList.replaceChildren();
-    for (const item of API_KEY_CATALOG) {
-      const st = statusMap[item.id] || { configured: false, masked: "", source: "none" };
-      const card = document.createElement("div");
-      card.className = "apikey-card";
-
-      const header = document.createElement("div");
-      header.className = "apikey-header";
-
-      const title = document.createElement("div");
-      title.className = "setting-title";
-      title.textContent = item.title;
-
-      const badge = document.createElement("span");
-      badge.className = "apikey-status";
-      badge.dataset.configured = st.configured ? "true" : "false";
-      badge.textContent = st.configured
-        ? `Подключён (${st.masked}${st.source === "env" ? ", env" : ""})`
-        : "Не задан";
-
-      header.append(title, badge);
-
-      const desc = document.createElement("div");
-      desc.className = "setting-desc";
-      desc.textContent = item.desc;
-
-      let quotaEl = null;
-      if (item.id === "virustotal_api_key" && st.quota && typeof st.quota === "object") {
-        const q = st.quota;
-        quotaEl = document.createElement("div");
-        quotaEl.className = "setting-desc";
-        const cdNote = q.cooldown_remaining_sec > 0 ? ` · пауза ${q.cooldown_remaining_sec}с` : "";
-        quotaEl.textContent = `Квота: ${q.minute_used}/${q.minute_limit} мин · ${q.day_used}/${q.day_limit} день · ${q.month_used}/${q.month_limit} мес${cdNote}`;
-      } else if (item.id === "urlscan_api_key" && st.quota && typeof st.quota === "object") {
-        const q = st.quota;
-        quotaEl = document.createElement("div");
-        quotaEl.className = "setting-desc";
-        const cdNote = q.cooldown_remaining_sec > 0 ? ` · пауза ${q.cooldown_remaining_sec}с` : "";
-        quotaEl.textContent = `Квота Search: ${q.minute_used}/${q.minute_limit} мин · ${q.hour_used}/${q.hour_limit} час · ${q.day_used}/${q.day_limit} день${cdNote}`;
-      }
-
-      const form = document.createElement("form");
-      form.className = "apikey-form";
-      form.autocomplete = "off";
-
-      const input = document.createElement("input");
-      input.type = "password";
-      input.className = "url-input";
-      input.placeholder = st.configured ? "Введите новый ключ для замены..." : item.placeholder;
-
-      const saveBtn = document.createElement("button");
-      saveBtn.type = "submit";
-      saveBtn.className = "btn btn-primary btn-sm";
-      saveBtn.textContent = "Сохранить";
-
-      form.append(input, saveBtn);
-
-      if (
-        (item.id === "google_safe_browsing_key" ||
-          item.id === "virustotal_api_key" ||
-          item.id === "urlscan_api_key") &&
-        st.configured
-      ) {
-        const testBtn = document.createElement("button");
-        testBtn.type = "button";
-        testBtn.className = "btn btn-secondary btn-sm";
-        testBtn.textContent = "Проверить";
-        testBtn.addEventListener("click", async () => {
-          testBtn.disabled = true;
-          testBtn.textContent = "Проверка...";
-          try {
-            const res = await callNative("test_api_key", { key_id: item.id });
-            showSettingsToast(res.valid ? `✓ ${res.message}` : `⚠️ ${res.message}`);
-            if (item.id === "virustotal_api_key" || item.id === "urlscan_api_key") {
-              await renderApiKeys();
-            }
-          } catch (err) {
-            showSetupHint(err.message);
-          } finally {
-            testBtn.disabled = false;
-            testBtn.textContent = "Проверить";
-          }
-        });
-        form.appendChild(testBtn);
-      }
-
-      if (st.configured && st.source === "file") {
-        const delBtn = document.createElement("button");
-        delBtn.type = "button";
-        delBtn.className = "btn btn-ghost btn-sm";
-        delBtn.textContent = "Удалить";
-        delBtn.addEventListener("click", async () => {
-          try {
-            await callNative("delete_api_key", { key_id: item.id });
-            showSettingsToast(`Ключ ${item.title} удалён`);
-            await renderApiKeys();
-            await loadMetrics();
-          } catch (err) {
-            showSetupHint(err.message);
-          }
-        });
-        form.appendChild(delBtn);
-      }
-
-      form.addEventListener("submit", async (e) => {
-        e.preventDefault();
-        const val = input.value.trim();
-        if (!val) return;
-        try {
-          await callNative("set_api_key", { key_id: item.id, value: val });
-          input.value = "";
-          showSettingsToast(`✓ Ключ ${item.title} сохранён (0600)`);
-          await renderApiKeys();
-          await refreshHealth();
-          await loadMetrics();
-        } catch (err) {
-          showSetupHint(err.message);
-        }
-      });
-
-      if (quotaEl) {
-        card.append(header, desc, quotaEl, form);
-      } else {
-        card.append(header, desc, form);
-      }
-      apiKeysList.appendChild(card);
-    }
-  }
-
   // Навигация Дашборд <-> Настройки
   openSettingsBtn.addEventListener("click", () => {
     showView(settingsView.hidden ? "settings" : "scanner");
@@ -1079,33 +688,6 @@
 
   refreshFeedsBtn.addEventListener("click", triggerFeedRefresh);
   settingsRefreshFeedsBtn.addEventListener("click", triggerFeedRefresh);
-
-  async function startAcceleratorInstall(target) {
-    try {
-      wasAccelInstalling = true;
-      const res = await callNative("install_accelerators", { target });
-      if (res?.accelerators) {
-        renderAcceleratorsUI(res.accelerators, lastHealthInfo?.capabilities || {});
-      }
-      if (res?.started) {
-        showSettingsToast("⏳ Установка ускорителей запущена");
-      }
-    } catch (err) {
-      wasAccelInstalling = false;
-      showSettingsToast(`⚠ Ошибка: ${err.message}`);
-    }
-  }
-
-  async function cancelAcceleratorInstall() {
-    try {
-      const res = await callNative("cancel_accelerators_install");
-      if (res?.accelerators) {
-        renderAcceleratorsUI(res.accelerators, lastHealthInfo?.capabilities || {});
-      }
-    } catch (err) {
-      showSettingsToast(`⚠ Не удалось отменить: ${err.message}`);
-    }
-  }
 
   installAllAccelBtn?.addEventListener("click", () => startAcceleratorInstall("all"));
   installAiodnsBtn?.addEventListener("click", () => startAcceleratorInstall("aiodns"));
