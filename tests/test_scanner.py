@@ -607,25 +607,25 @@ class TestUrlCheckerEngine(unittest.TestCase):
 
         with tempfile.TemporaryDirectory() as tmpdir:
             db_file = Path(tmpdir) / "test_history.db"
-            store = ScanStorage(db_path=db_file, max_rows=5)
-            for i in range(10):
-                rep = ScanReport(
-                    scan_id=f"id-{i}",
-                    target_url=f"https://example.com/{i}",
-                    final_url=f"https://example.com/{i}",
-                    timestamp="2026-11-18T00:00:00Z",
-                    risk_score=10,
-                    verdict="SAFE",
-                    summary="OK",
-                    network=NetworkInfo(status_code=200),
-                    findings=[],
-                    dom_stats=DomStats(),
-                )
-                store.save_report(f"https://example.com/{i}", rep)
+            with ScanStorage(db_path=db_file, max_rows=5) as store:
+                for i in range(10):
+                    rep = ScanReport(
+                        scan_id=f"id-{i}",
+                        target_url=f"https://example.com/{i}",
+                        final_url=f"https://example.com/{i}",
+                        timestamp="2026-11-18T00:00:00Z",
+                        risk_score=10,
+                        verdict="SAFE",
+                        summary="OK",
+                        network=NetworkInfo(status_code=200),
+                        findings=[],
+                        dom_stats=DomStats(),
+                    )
+                    store.save_report(f"https://example.com/{i}", rep)
 
-            history = store.list_history(limit=20)
-            self.assertEqual(len(history), 5)
-            self.assertEqual(history[0].scan_id, "id-9")
+                history = store.list_history(limit=20)
+                self.assertEqual(len(history), 5)
+                self.assertEqual(history[0].scan_id, "id-9")
 
     # =========================================================================
     # 10. Тест безопасности локального API (bootstrap закрыт по умолчанию)
@@ -933,22 +933,22 @@ class TestUrlCheckerEngine(unittest.TestCase):
 
         # 4) Временные ошибки UNKNOWN не должны возвращаться из кэша SQLite
         with tempfile.TemporaryDirectory() as tmpdir:
-            store = ScanStorage(db_path=Path(tmpdir) / "cache_test.db")
-            unk_report = ScanReport(
-                scan_id="unk-1",
-                target_url="https://flaky.example/",
-                final_url="https://flaky.example/",
-                timestamp="2026-11-19T00:00:00Z",
-                risk_score=0,
-                verdict="UNKNOWN",
-                summary="Network timeout",
-                network=NetworkInfo(fetch_error="Timeout"),
-                findings=[],
-                dom_stats=DomStats(),
-            )
-            key = build_cache_key("https://flaky.example/")
-            store.save_report(key, unk_report)
-            self.assertIsNone(store.get_cached_report(key))
+            with ScanStorage(db_path=Path(tmpdir) / "cache_test.db") as store:
+                unk_report = ScanReport(
+                    scan_id="unk-1",
+                    target_url="https://flaky.example/",
+                    final_url="https://flaky.example/",
+                    timestamp="2026-11-19T00:00:00Z",
+                    risk_score=0,
+                    verdict="UNKNOWN",
+                    summary="Network timeout",
+                    network=NetworkInfo(fetch_error="Timeout"),
+                    findings=[],
+                    dom_stats=DomStats(),
+                )
+                key = build_cache_key("https://flaky.example/")
+                store.save_report(key, unk_report)
+                self.assertIsNone(store.get_cached_report(key))
 
         # 5) Лимит отслеживаемых IP в _AuthBruteForceGuard
         bf = _AuthBruteForceGuard(max_tracked_ips=50)
@@ -1175,10 +1175,10 @@ class TestUrlCheckerEngine(unittest.TestCase):
         # 3) Проверка статических инвариантов безопасности расширения Chrome MV3
         ext_dir = Path(__file__).resolve().parent.parent / "chrome_extension"
         manifest = json.loads((ext_dir / "manifest.json").read_text(encoding="utf-8"))
-        self.assertTrue(manifest["web_accessible_resources"][0].get("use_dynamic_url"))
+        self.assertNotIn("web_accessible_resources", manifest)
         self.assertIn("nativeMessaging", manifest["permissions"])
         self.assertNotIn("host_permissions", manifest)
-        self.assertNotIn("dashboard.html", manifest["web_accessible_resources"][0].get("resources", []))
+        self.assertIn("optional_host_permissions", manifest)
 
         content_js = (ext_dir / "content.js").read_text(encoding="utf-8")
         self.assertIn("sender.id !== chrome.runtime.id", content_js)
@@ -1891,6 +1891,7 @@ class TestUrlCheckerEngine(unittest.TestCase):
                 hdrs={},
                 fp=io.BytesIO(b'{"error":{"message":"Quota exceeded"}}'),
             )
+            self.addCleanup(err_429.close)
             with patch.object(reputation, "vt_quota", test_limiter), patch.object(
                 reputation._SAFE_URL_OPENER, "open", side_effect=err_429
             ):
@@ -2038,6 +2039,7 @@ class TestUrlCheckerEngine(unittest.TestCase):
                 hdrs={},
                 fp=io.BytesIO(b'{"message":"Rate limit exceeded"}'),
             )
+            self.addCleanup(err_429.close)
             with patch.object(reputation, "urlscan_quota", test_limiter), patch.object(
                 reputation._SAFE_URL_OPENER, "open", side_effect=err_429
             ):
@@ -2055,6 +2057,7 @@ class TestUrlCheckerEngine(unittest.TestCase):
                 hdrs={},
                 fp=io.BytesIO(b'{"message":"Your account is too new to perform this action"}'),
             )
+            self.addCleanup(err_403.close)
             with patch.object(reputation, "urlscan_quota", test_limiter_403), patch.object(
                 reputation._SAFE_URL_OPENER, "open", side_effect=err_403
             ):

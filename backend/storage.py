@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import atexit
 import hashlib
 import json
 import os
@@ -8,6 +9,7 @@ import sys
 import threading
 import time
 import urllib.parse
+import weakref
 from pathlib import Path
 from typing import Optional
 
@@ -118,8 +120,37 @@ class ScanStorage:
         self.max_rows = max_rows
         self._local = threading.local()
         self._write_lock = threading.Lock()
+        self._conns_lock = threading.Lock()
+        self._conns: list[sqlite3.Connection] = []
         ensure_private_data_dir(self.db_path.parent)
         self._init_db()
+        ref = weakref.ref(self)
+        atexit.register(self._atexit_close, ref)
+
+    @staticmethod
+    def _atexit_close(ref: "weakref.ReferenceType[ScanStorage]") -> None:
+        instance = ref()
+        if instance is not None:
+            instance.close()
+
+    def close(self) -> None:
+        """Закрывает все открытые соединения SQLite, связанные с этим экземпляром."""
+        with self._conns_lock:
+            conns = list(self._conns)
+            self._conns.clear()
+        for conn in conns:
+            try:
+                conn.close()
+            except Exception:
+                pass
+        if getattr(self._local, "conn", None) is not None:
+            self._local.conn = None
+
+    def __enter__(self) -> "ScanStorage":
+        return self
+
+    def __exit__(self, exc_type, exc_val, exc_tb) -> None:
+        self.close()
 
     def _get_conn(self) -> sqlite3.Connection:
         conn: Optional[sqlite3.Connection] = getattr(self._local, "conn", None)
@@ -130,6 +161,8 @@ class ScanStorage:
             conn.execute("PRAGMA synchronous=NORMAL")
             conn.execute("PRAGMA temp_store=MEMORY")
             self._local.conn = conn
+            with self._conns_lock:
+                self._conns.append(conn)
             try:
                 os.chmod(self.db_path, 0o600)
             except OSError:
