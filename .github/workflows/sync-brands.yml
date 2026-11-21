@@ -1,0 +1,52 @@
+name: Daily Financial Brand Registry Sync
+
+on:
+  schedule:
+    # Run once daily at 04:00 UTC
+    - cron: "0 4 * * *"
+  workflow_dispatch:
+
+permissions:
+  contents: write
+  pull-requests: write
+
+jobs:
+  sync-brands:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up Python 3.12
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: Set up Node.js 22
+        uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+
+      - name: Run financial registry sync (FDIC + GLEIF + MISP candidates)
+        run: |
+          python3 -B scripts/sync_brands.py --apply --report /tmp/brand_sync_report.md
+
+      - name: Run full verification suite
+        run: |
+          python3 -B scripts/verify.py
+
+      - name: Upload sync report artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: brand-registry-sync-report
+          path: /tmp/brand_sync_report.md
+          retention-days: 14
+
+      - name: Open Pull Request if brands.json changed
+        uses: peter-evans/create-pull-request@v7
+        with:
+          commit-message: "Update brands.json from daily financial registry sync"
+          branch: "chore/daily-brand-registry-sync"
+          title: "chore: daily financial brand registry sync"
+          body-path: /tmp/brand_sync_report.md
+          delete-branch: true

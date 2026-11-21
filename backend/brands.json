@@ -391,5 +391,23 @@
     "mozilla.org", "www.mozilla.org",
     "openai.com", "chatgpt.com",
     "stackoverflow.com", "npmjs.com", "www.npmjs.com", "pypi.org", "python.org", "www.python.org"
-  ]
+  ],
+  "registry_meta": {
+    "jpmorgan": { "country": "US", "fdic_cert": "628", "lei": "7H6GLXDRUGQFU57RNE97" },
+    "bankofamerica": { "country": "US", "fdic_cert": "3510", "lei": "B4TYDEB6GKMZO031MB27" },
+    "wellsfargo": { "country": "US", "fdic_cert": "3511", "lei": "KB1H1DSPRFMYMCUFXT09" },
+    "citibank": { "country": "US", "fdic_cert": "7213", "lei": "E57ODZWZ7FF32TWEFA76" },
+    "usbank": { "country": "US", "fdic_cert": "6548", "lei": "6BYL5QZYBDK8S7L73M02" },
+    "capitalone": { "country": "US", "fdic_cert": "4297", "lei": "207PHNKHDYKZCFUYIU89" },
+    "hsbc": { "country": "GB", "lei": "MP6I5ZYZBEU3UXPYFY54" },
+    "barclays": { "country": "GB", "lei": "G5GSEF7VJP5I7OUK5573" },
+    "deutschebank": { "country": "DE", "lei": "7LTWFZYICNSX8D621K86" },
+    "bnpparibas": { "country": "FR", "lei": "R0MUWSFPU8MPRO8K5P83" },
+    "santander": { "country": "ES", "lei": "5493006QMFDDMYWIAM13" },
+    "unicredit": { "country": "IT", "lei": "549300TRUWO2CD2G5692" },
+    "ingdirect": { "country": "NL", "lei": "3TK20IVIUJ8J3ZU0QE75" },
+    "ubsgroup": { "country": "CH", "lei": "BFM8T61CT2L1QCEMIK50" },
+    "nordea": { "country": "FI", "lei": "529900ODI3047E2LIV03" }
+  },
+  "revoked_domains": {}
 }

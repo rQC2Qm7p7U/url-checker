@@ -13,7 +13,7 @@ from backend.models import Finding
 _BRANDS_JSON_PATH = Path(__file__).resolve().parent.parent / "brands.json"
 
 
-def _load_brands_config() -> tuple[dict[str, set[str]], set[str]]:
+def _load_brands_config() -> tuple[dict[str, set[str]], set[str], dict[str, dict[str, str]]]:
     if _BRANDS_JSON_PATH.is_file():
         try:
             raw = json.loads(_BRANDS_JSON_PATH.read_text(encoding="utf-8"))
@@ -22,8 +22,15 @@ def _load_brands_config() -> tuple[dict[str, set[str]], set[str]]:
                 for k, v in raw.get("brands", {}).items()
             }
             exact_hosts = {h.lower().strip() for h in raw.get("exact_trusted_hosts", [])}
+            raw_revoked = raw.get("revoked_domains", {})
+            revoked_map: dict[str, dict[str, str]] = {}
+            if isinstance(raw_revoked, dict):
+                for dom, meta in raw_revoked.items():
+                    clean_dom = str(dom or "").strip().lower().rstrip(".")
+                    if clean_dom and isinstance(meta, dict):
+                        revoked_map[clean_dom] = {str(k): str(v) for k, v in meta.items()}
             if brands_map and exact_hosts:
-                return brands_map, exact_hosts
+                return brands_map, exact_hosts, revoked_map
         except Exception:
             pass
 
@@ -50,10 +57,10 @@ def _load_brands_config() -> tuple[dict[str, set[str]], set[str]]:
         "github.com", "www.github.com", "microsoft.com", "login.microsoftonline.com",
         "python.org", "www.python.org", "wikipedia.org", "en.wikipedia.org",
     }
-    return default_brands, default_trusted
+    return default_brands, default_trusted, {}
 
 
-BRAND_OFFICIAL_DOMAINS, EXACT_TRUSTED_HOSTS = _load_brands_config()
+BRAND_OFFICIAL_DOMAINS, EXACT_TRUSTED_HOSTS, REVOKED_INSTITUTION_DOMAINS = _load_brands_config()
 
 # Многосоставные суффиксы из Public Suffix List (IANA / ICANN + популярные приватные суффиксы)
 MULTI_PART_PUBLIC_SUFFIXES: set[str] = {
@@ -336,9 +343,24 @@ def _cert_san_proves_brand_ownership(
     return page_reg_domain in san_reg_domains and bool(san_reg_domains & official_set)
 
 
+def get_revoked_institution_info(hostname: str) -> dict[str, str] | None:
+    """Возвращает метаданные, если домен принадлежит банку/организации с отозванной лицензией."""
+    host = (hostname or "").lower().strip(".")
+    if not host or not REVOKED_INSTITUTION_DOMAINS:
+        return None
+    if host in REVOKED_INSTITUTION_DOMAINS:
+        return REVOKED_INSTITUTION_DOMAINS[host]
+    reg = get_registrable_domain(host)
+    if reg and reg in REVOKED_INSTITUTION_DOMAINS:
+        return REVOKED_INSTITUTION_DOMAINS[reg]
+    return None
+
+
 def is_trusted_hostname(hostname: str) -> bool:
     host = (hostname or "").lower().strip(".")
     if not host:
+        return False
+    if get_revoked_institution_info(host) is not None:
         return False
     if _is_ugc_or_ddns_host(host):
         return False
@@ -352,6 +374,8 @@ def is_trusted_hostname(hostname: str) -> bool:
 def is_soft_reputable_hostname(hostname: str) -> bool:
     host = (hostname or "").lower().strip(".")
     if not host or _is_ugc_or_ddns_host(host):
+        return False
+    if get_revoked_institution_info(host) is not None:
         return False
     if host in EXACT_TRUSTED_HOSTS:
         return True
@@ -840,6 +864,26 @@ def analyze_url(
         pass
 
     open_redirect_finding = _detect_open_redirect(checked_urls, hostname)
+
+    revoked_info = get_revoked_institution_info(hostname)
+    if revoked_info is not None:
+        res.has_suspicious_tld_or_host = True
+        reason_txt = revoked_info.get("reason") or "Организация закрыта или лицензия отозвана"
+        source_txt = revoked_info.get("source") or "registry"
+        res.findings.append(
+            Finding(
+                id="URL_REVOKED_FINANCIAL_INSTITUTION",
+                category="network",
+                severity="medium",
+                score_impact=30,
+                title="Домен закрытой финансовой организации / отозванной лицензии",
+                description=(
+                    f"По данным официального реестра ({source_txt}), организация для домена '{hostname}' "
+                    f"неактивна ({reason_txt}). Доверие к домену снято из-за риска перехвата (drop-catching)."
+                ),
+                evidence=f"Host: {hostname} | Source: {source_txt} | {reason_txt}",
+            )
+        )
 
     res.is_trusted_domain = is_trusted_hostname(hostname) and (open_redirect_finding is None)
     res.is_soft_reputable_domain = (
