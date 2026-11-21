@@ -213,7 +213,13 @@
 
   function switchSettingsSection(sectionName) {
     for (const btn of settingsNavBtns) {
-      btn.dataset.active = btn.dataset.section === sectionName ? "true" : "false";
+      const isActive = btn.dataset.section === sectionName;
+      btn.dataset.active = isActive ? "true" : "false";
+      if (isActive) {
+        btn.setAttribute("aria-current", "page");
+      } else {
+        btn.removeAttribute("aria-current");
+      }
     }
     for (const panel of settingsSections) {
       panel.hidden = panel.dataset.sectionPanel !== sectionName;
@@ -1284,9 +1290,24 @@
   }
 
   // Обработчики переключателей настроек (мгновенное автосохранение)
-  setAutoGuard.addEventListener("change", () =>
-    saveSettingsPatch({ autoGuardEnabled: setAutoGuard.checked })
-  );
+  setAutoGuard.addEventListener("change", async () => {
+    const enabled = setAutoGuard.checked;
+    let hostAccessGranted = true;
+    if (enabled && chrome.permissions?.request) {
+      try {
+        hostAccessGranted = await chrome.permissions.request({
+          origins: ["http://*/*", "https://*/*"]
+        });
+      } catch (_err) {
+        hostAccessGranted = false;
+      }
+    }
+    const toastMsg =
+      enabled && !hostAccessGranted
+        ? "✓ Автозащита DNR включена (без доступа к сайтам Runtime Guard неактивен)"
+        : "✓ Настройки сохранены";
+    await saveSettingsPatch({ autoGuardEnabled: enabled }, toastMsg);
+  });
   setDefaultMode.addEventListener("change", () => {
     const val = setDefaultMode.value === "deep" ? "deep" : "smart";
     if (val === "deep") modeDeep.checked = true;
@@ -1309,20 +1330,23 @@
   });
 
   if (chrome.storage?.onChanged) {
-    chrome.storage.onChanged.addListener((changes, area) => {
+    chrome.storage.onChanged.addListener(async (changes, area) => {
       if (area !== "local") return;
-      const settingKeys = Object.keys(DEFAULT_SETTINGS);
-      if (settingKeys.some((k) => k in changes)) {
-        loadSettings().then(() => {
+      try {
+        const settingKeys = Object.keys(DEFAULT_SETTINGS);
+        if (settingKeys.some((k) => k in changes)) {
+          await loadSettings();
           if (apiKeysReputationHint) {
             apiKeysReputationHint.hidden = Boolean(appSettings.enableReputation);
           }
           renderSettingsFeedsAndSystem();
-          loadMetrics();
-        });
-      }
-      if ("userAllowlistDomains" in changes) {
-        renderAllowlist();
+          await loadMetrics();
+        }
+        if ("userAllowlistDomains" in changes) {
+          await renderAllowlist();
+        }
+      } catch (_err) {
+        // Ignore transient storage sync errors
       }
     });
   }
@@ -1476,14 +1500,18 @@
   filterAllBtn.addEventListener("click", () => {
     historyFilter = "all";
     filterAllBtn.dataset.active = "true";
+    filterAllBtn.setAttribute("aria-selected", "true");
     filterRiskyBtn.dataset.active = "false";
+    filterRiskyBtn.setAttribute("aria-selected", "false");
     renderHistory();
   });
 
   filterRiskyBtn.addEventListener("click", () => {
     historyFilter = "risky";
     filterAllBtn.dataset.active = "false";
+    filterAllBtn.setAttribute("aria-selected", "false");
     filterRiskyBtn.dataset.active = "true";
+    filterRiskyBtn.setAttribute("aria-selected", "true");
     renderHistory();
   });
 

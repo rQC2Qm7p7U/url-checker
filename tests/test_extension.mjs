@@ -23,8 +23,10 @@ function createBackgroundHarness({ nativeHandler, failNative = false, initialLoc
     onBeforeNavigate: [],
     onContextMenuClicked: [],
     onTabRemoved: [],
-    onMessage: []
+    onMessage: [],
+    onAlarm: []
   };
+  const alarmsCreated = [];
   const badgeState = { text: "", color: "", title: "" };
   const tabUpdates = [];
   const tabsCreated = [];
@@ -143,6 +145,12 @@ function createBackgroundHarness({ nativeHandler, failNative = false, initialLoc
       async executeScript() {
         return [];
       }
+    },
+    alarms: {
+      async create(name, info) {
+        alarmsCreated.push({ name, ...info });
+      },
+      onAlarm: { addListener: (fn) => listeners.onAlarm.push(fn) }
     }
   };
 
@@ -173,7 +181,8 @@ function createBackgroundHarness({ nativeHandler, failNative = false, initialLoc
     tabUpdates,
     tabsCreated,
     tabMessages,
-    nativeCalls
+    nativeCalls,
+    alarmsCreated
   };
 }
 
@@ -576,4 +585,72 @@ test("buildFeedCards dynamically includes configured online threat DBs (URLScan,
     assert.equal(card.valueText, "Приостановлена");
     assert.equal(card.subText, "Онлайн-репутация выключена в настройках");
   }
+});
+
+test("background.js: disabling Auto-Guard clears both preemptive and per-URL DNR rules, alarms sync DNR, and tabReports live in session storage", async () => {
+  const h = createBackgroundHarness({
+    initialLocal: { autoGuardEnabled: true },
+    nativeHandler: (msg) => {
+      if (msg.action === "dnr_blocklist") {
+        return {
+          id: msg.id,
+          ok: true,
+          data: { domains: ["preemptive-phish.xyz"] }
+        };
+      }
+      if (msg.action === "scan") {
+        return {
+          id: msg.id,
+          ok: true,
+          data: {
+            scan_id: "scan-crit-1",
+            target_url: msg.payload.url,
+            final_url: msg.payload.url,
+            verdict: "CRITICAL",
+            risk_score: 96,
+            summary: "Critical phishing",
+            findings: []
+          }
+        };
+      }
+      return { id: msg.id, ok: true, data: {} };
+    }
+  });
+
+  // 1) onInstalled creates periodic DNR sync alarm and installs preemptive rule
+  await h.listeners.onInstalled[0]();
+  assert.ok(h.alarmsCreated.some((a) => a.name === "url-checker-sync-dnr" && a.periodInMinutes === 60));
+  assert.equal(h.dynamicRules.size, 1);
+
+  // 2) CRITICAL navigation adds a per-URL rule (1000..499999) and stores tabReports in session storage
+  const evilUrl = "https://per-url-block.xyz/login";
+  await h.listeners.onBeforeNavigate[0]({ frameId: 0, tabId: 42, url: evilUrl });
+  const perUrlRuleId = utils.stableRuleIdForUrl(evilUrl);
+  assert.ok(h.dynamicRules.has(perUrlRuleId));
+  assert.equal(h.dynamicRules.size, 2);
+  assert.equal(h.localStore.tabReports, undefined);
+  assert.equal(h.sessionStore.tabReports["42"].scan_id, "scan-crit-1");
+
+  // 3) Alarm triggers DNR resync
+  const beforeAlarmCalls = h.nativeCalls.filter((c) => c.action === "dnr_blocklist").length;
+  await h.listeners.onAlarm[0]({ name: "url-checker-sync-dnr" });
+  const afterAlarmCalls = h.nativeCalls.filter((c) => c.action === "dnr_blocklist").length;
+  assert.equal(afterAlarmCalls, beforeAlarmCalls + 1);
+
+  // 4) Disabling Auto-Guard clears ALL managed DNR rules (both preemptive and per-URL)
+  h.localStore.autoGuardEnabled = false;
+  await h.listeners.onStorageChanged[0]({ autoGuardEnabled: { oldValue: true, newValue: false } }, "local");
+  assert.equal(h.dynamicRules.size, 0);
+
+  // 5) Closing tab removes its session report
+  await h.listeners.onTabRemoved[0](42);
+  assert.equal("42" in h.sessionStore.tabReports, false);
+});
+
+test("manifest.json: MV3 permissions and privacy hardening", () => {
+  const manifest = JSON.parse(fs.readFileSync(path.join(EXT_DIR, "manifest.json"), "utf8"));
+  assert.equal(manifest.manifest_version, 3);
+  assert.ok(manifest.permissions.includes("alarms"));
+  assert.deepEqual(manifest.optional_host_permissions, ["http://*/*", "https://*/*"]);
+  assert.equal(manifest.web_accessible_resources, undefined);
 });

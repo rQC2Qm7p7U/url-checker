@@ -154,7 +154,9 @@
     brand.className = "brand";
     brand.textContent = "🛡️ URL Checker — Сканирование...";
     const closeBtn = document.createElement("button");
+    closeBtn.type = "button";
     closeBtn.className = "close-btn";
+    closeBtn.setAttribute("aria-label", "Закрыть");
     closeBtn.textContent = "✕";
     closeBtn.addEventListener("click", removeWidget);
     header.append(brand, closeBtn);
@@ -171,7 +173,7 @@
     root.append(style, card);
   }
 
-  function renderResultToast(report, dashboardUrl) {
+  function renderResultToast(report) {
     const root = ensureClosedShadowContainer();
     root.replaceChildren();
 
@@ -187,7 +189,9 @@
     brand.className = "brand";
     brand.textContent = "🛡️ URL Checker — Результат";
     const closeBtn = document.createElement("button");
+    closeBtn.type = "button";
     closeBtn.className = "close-btn";
+    closeBtn.setAttribute("aria-label", "Закрыть");
     closeBtn.textContent = "✕";
     closeBtn.addEventListener("click", removeWidget);
     header.append(brand, closeBtn);
@@ -256,7 +260,9 @@
     brand.className = "brand";
     brand.textContent = "⚠️ URL Checker — Ошибка связи";
     const closeBtn = document.createElement("button");
+    closeBtn.type = "button";
     closeBtn.className = "close-btn";
+    closeBtn.setAttribute("aria-label", "Закрыть");
     closeBtn.textContent = "✕";
     closeBtn.addEventListener("click", removeWidget);
     header.append(brand, closeBtn);
@@ -321,7 +327,9 @@
     brand.className = "brand";
     brand.textContent = title;
     const closeBtn = document.createElement("button");
+    closeBtn.type = "button";
     closeBtn.className = "close-btn";
+    closeBtn.setAttribute("aria-label", "Закрыть");
     closeBtn.textContent = "✕";
     closeBtn.addEventListener("click", removeWidget);
     header.append(brand, closeBtn);
@@ -461,7 +469,7 @@
     if (message?.type === "URL_CHECKER_TOAST_LOADING") {
       renderLoadingToast(message.url);
     } else if (message?.type === "URL_CHECKER_TOAST_RESULT") {
-      renderResultToast(message.report, message.dashboardUrl);
+      renderResultToast(message.report);
     } else if (message?.type === "URL_CHECKER_TOAST_ERROR") {
       renderErrorToast(message.url, message.error);
     }

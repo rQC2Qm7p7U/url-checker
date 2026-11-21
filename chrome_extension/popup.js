@@ -103,7 +103,21 @@ async function triggerScan(url, renderedHtml = null, forceRescan = true, tabId =
 }
 
 autoGuardCheckbox.addEventListener("change", async () => {
-  await chrome.storage.local.set({ autoGuardEnabled: autoGuardCheckbox.checked });
+  const enabled = autoGuardCheckbox.checked;
+  let hostAccessGranted = true;
+  if (enabled && chrome.permissions?.request) {
+    try {
+      hostAccessGranted = await chrome.permissions.request({
+        origins: ["http://*/*", "https://*/*"]
+      });
+    } catch (_err) {
+      hostAccessGranted = false;
+    }
+  }
+  await chrome.storage.local.set({ autoGuardEnabled: enabled });
+  if (enabled && !hostAccessGranted) {
+    showStatus("Автозащита DNR включена, но без доступа к сайтам Runtime Guard на подозрительных страницах работать не сможет.");
+  }
 });
 
 openSettingsBtn.addEventListener("click", async () => {
@@ -180,14 +194,9 @@ customUrlForm.addEventListener("submit", async (e) => {
 
 (async () => {
   const [tab] = await chrome.tabs.query({ active: true, currentWindow: true });
-  const {
-    autoGuardEnabled = false,
-    tabReports = {},
-    lastScanReport
-  } = await chrome.storage.local.get([
-    "autoGuardEnabled",
-    "tabReports",
-    "lastScanReport"
+  const [{ autoGuardEnabled = false, lastScanReport }, { tabReports = {} }] = await Promise.all([
+    chrome.storage.local.get(["autoGuardEnabled", "lastScanReport"]),
+    chrome.storage.session ? chrome.storage.session.get("tabReports") : Promise.resolve({})
   ]);
   autoGuardCheckbox.checked = Boolean(autoGuardEnabled);
 

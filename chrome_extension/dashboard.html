@@ -186,8 +186,8 @@
           <button id="clearHistoryBtn" type="button" class="btn btn-ghost">Очистить</button>
         </div>
         <div class="filter-tabs" role="tablist">
-          <button type="button" id="filterAllBtn" class="filter-tab" data-active="true">Все</button>
-          <button type="button" id="filterRiskyBtn" class="filter-tab" data-active="false">⚠️ С риском</button>
+          <button type="button" id="filterAllBtn" class="filter-tab" role="tab" aria-selected="true" data-active="true">Все</button>
+          <button type="button" id="filterRiskyBtn" class="filter-tab" role="tab" aria-selected="false" data-active="false">⚠️ С риском</button>
         </div>
         <div id="historyList" class="history-list">
           <p class="muted">История проверок пока пуста.</p>
@@ -230,7 +230,7 @@
 
     <div class="settings-grid">
       <nav class="settings-nav" aria-label="Разделы настроек">
-        <button type="button" class="settings-nav-btn" data-section="protection" data-active="true">
+        <button type="button" class="settings-nav-btn" data-section="protection" data-active="true" aria-current="page">
           🛡️ Защита и сканирование
         </button>
         <button type="button" class="settings-nav-btn" data-section="allowlist" data-active="false">
@@ -336,7 +336,7 @@
 
           <div id="settingsFeedsGrid" class="feeds-cards-grid"></div>
 
-          <div class="report-actions" style="margin-bottom: 18px;">
+          <div class="report-actions feeds-refresh-actions">
             <button type="button" id="settingsRefreshFeedsBtn" class="btn btn-primary btn-sm">
               🔄 Обновить базы сейчас
             </button>
@@ -502,7 +502,7 @@
               (внутри <code>Application Support</code>) и никогда не отображаются обратно в открытом виде.
             </p>
           </div>
-          <div id="apiKeysReputationHint" class="setup-banner" style="margin-bottom: 14px;" hidden>
+          <div id="apiKeysReputationHint" class="setup-banner apikeys-reputation-hint" hidden>
             Онлайн-репутация сейчас отключена в разделе «Защита и сканирование» — ключи VirusTotal, URLScan и Google Safe Browsing не используются при проверке ссылок.
           </div>
           <div id="apiKeysList" class="apikeys-list"></div>
@@ -557,7 +557,7 @@
     </div>
   </section>
 
-  <div id="settingsToast" class="settings-toast" hidden>✓ Настройки сохранены</div>
+  <div id="settingsToast" class="settings-toast" role="status" aria-live="polite" hidden>✓ Настройки сохранены</div>
 
   <script src="ext_utils.js" defer></script>
   <script src="dashboard.js" defer></script>

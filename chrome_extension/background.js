@@ -15,6 +15,9 @@ const CACHE_TTL_MS = 5 * 60 * 1000;
 const NATIVE_REQUEST_TIMEOUT_MS = 25000;
 const PREEMPTIVE_DNR_BASE_ID = 500000;
 const PREEMPTIVE_DNR_MAX_RULES = 2000;
+const PER_URL_DNR_MIN_ID = 1000;
+const DNR_SYNC_ALARM_NAME = "url-checker-sync-dnr";
+const DNR_SYNC_PERIOD_MINUTES = 60;
 
 const ALLOWED_NATIVE_ACTIONS = new Set([
   "health",
@@ -37,6 +40,19 @@ const ALLOWED_NATIVE_ACTIONS = new Set([
 
 let nativePort = null;
 const pendingNativeRequests = new Map();
+const storageLocks = new Map();
+
+function withStorageLock(lockKey, fn) {
+  const prev = storageLocks.get(lockKey) || Promise.resolve();
+  const next = prev.catch(() => {}).then(fn);
+  const tracked = next.finally(() => {
+    if (storageLocks.get(lockKey) === tracked) {
+      storageLocks.delete(lockKey);
+    }
+  });
+  storageLocks.set(lockKey, tracked);
+  return next;
+}
 
 async function setProtectionErrorBadge(reason) {
   try {
@@ -150,8 +166,11 @@ async function syncPreemptiveDnrRules() {
       .filter((id) => id >= PREEMPTIVE_DNR_BASE_ID && id < PREEMPTIVE_DNR_BASE_ID + PREEMPTIVE_DNR_MAX_RULES + 100);
 
     if (!autoGuardEnabled) {
-      if (oldPreemptiveIds.length) {
-        await chrome.declarativeNetRequest.updateDynamicRules({ removeRuleIds: oldPreemptiveIds });
+      const allManagedIds = existing
+        .map((r) => r.id)
+        .filter((id) => id >= PER_URL_DNR_MIN_ID && id < PREEMPTIVE_DNR_BASE_ID + PREEMPTIVE_DNR_MAX_RULES + 100);
+      if (allManagedIds.length) {
+        await chrome.declarativeNetRequest.updateDynamicRules({ removeRuleIds: allManagedIds });
       }
       return;
     }
@@ -184,8 +203,27 @@ async function syncPreemptiveDnrRules() {
   }
 }
 
+async function ensureDnrSyncAlarm() {
+  if (!chrome.alarms?.create) return;
+  try {
+    await chrome.alarms.create(DNR_SYNC_ALARM_NAME, {
+      periodInMinutes: DNR_SYNC_PERIOD_MINUTES
+    });
+  } catch (_err) {
+    // Ignore alarm registration errors
+  }
+}
+
+if (chrome.alarms?.onAlarm?.addListener) {
+  chrome.alarms.onAlarm.addListener(async (alarm) => {
+    if (alarm?.name === DNR_SYNC_ALARM_NAME) {
+      await syncPreemptiveDnrRules();
+    }
+  });
+}
+
 chrome.runtime.onInstalled.addListener(async () => {
-  await chrome.storage.local.remove("extensionScanCache");
+  await chrome.storage.local.remove(["extensionScanCache", "tabReports"]);
   await chrome.contextMenus.removeAll();
 
   chrome.contextMenus.create({
@@ -200,10 +238,13 @@ chrome.runtime.onInstalled.addListener(async () => {
     contexts: ["page"]
   });
 
+  await ensureDnrSyncAlarm();
   await syncPreemptiveDnrRules();
 });
 
 chrome.runtime.onStartup.addListener(async () => {
+  await chrome.storage.local.remove("tabReports");
+  await ensureDnrSyncAlarm();
   await syncPreemptiveDnrRules();
 });
 
@@ -265,13 +306,15 @@ async function getCachedExtensionReport(url) {
 }
 
 async function setCachedExtensionReport(url, report) {
-  const { extensionScanCache = {} } = await chrome.storage.local.get("extensionScanCache");
-  extensionScanCache[url] = { ts: Date.now(), report };
-  const keys = Object.keys(extensionScanCache);
-  if (keys.length > 100) {
-    delete extensionScanCache[keys[0]];
-  }
-  await chrome.storage.local.set({ extensionScanCache });
+  await withStorageLock("extensionScanCache", async () => {
+    const { extensionScanCache = {} } = await chrome.storage.local.get("extensionScanCache");
+    extensionScanCache[url] = { ts: Date.now(), report };
+    const keys = Object.keys(extensionScanCache);
+    if (keys.length > 100) {
+      delete extensionScanCache[keys[0]];
+    }
+    await chrome.storage.local.set({ extensionScanCache });
+  });
 }
 
 async function performBackendScan(
@@ -307,13 +350,15 @@ async function performBackendScan(
     await setCachedExtensionReport(url, report);
   }
 
-  const { tabReports = {} } = await chrome.storage.local.get("tabReports");
   if (tabId) {
-    tabReports[String(tabId)] = report;
+    await withStorageLock("tabReports", async () => {
+      const { tabReports = {} } = await chrome.storage.session.get("tabReports");
+      tabReports[String(tabId)] = report;
+      await chrome.storage.session.set({ tabReports });
+    });
   }
   await chrome.storage.local.set({
-    lastScanReport: report,
-    tabReports
+    lastScanReport: report
   });
   await updateTabBadge(tabId, report.verdict, report.risk_score);
   return report;
@@ -332,25 +377,27 @@ function resolveRecommendedAction(report) {
 
 async function createWarningEntry(targetUrl, report, actionMode = "hard_block") {
   const warningId = crypto.randomUUID();
-  const { warningPayloads = {} } = await chrome.storage.session.get("warningPayloads");
   const topFindings = Array.isArray(report?.findings)
     ? report.findings.slice(0, 3).map((f) => String(f?.title || "").slice(0, 140)).filter(Boolean)
     : [];
-  warningPayloads[warningId] = {
-    url: targetUrl,
-    verdict: report.verdict,
-    score: report.risk_score,
-    summary: String(report.summary || "").slice(0, 400),
-    scan_id: report.scan_id,
-    action_mode: actionMode,
-    top_findings: topFindings,
-    createdAt: Date.now()
-  };
-  const keys = Object.keys(warningPayloads);
-  if (keys.length > 50) {
-    delete warningPayloads[keys[0]];
-  }
-  await chrome.storage.session.set({ warningPayloads });
+  await withStorageLock("warningPayloads", async () => {
+    const { warningPayloads = {} } = await chrome.storage.session.get("warningPayloads");
+    warningPayloads[warningId] = {
+      url: targetUrl,
+      verdict: report.verdict,
+      score: report.risk_score,
+      summary: String(report.summary || "").slice(0, 400),
+      scan_id: report.scan_id,
+      action_mode: actionMode,
+      top_findings: topFindings,
+      createdAt: Date.now()
+    };
+    const keys = Object.keys(warningPayloads);
+    if (keys.length > 50) {
+      delete warningPayloads[keys[0]];
+    }
+    await chrome.storage.session.set({ warningPayloads });
+  });
   return warningId;
 }
 
@@ -367,9 +414,11 @@ async function armRuntimeGuardForTab(tabId, targetUrl, report) {
     scan_id: report.scan_id || "",
     top_findings: topFindings
   };
-  const { tabRuntimeGuards = {} } = await chrome.storage.session.get("tabRuntimeGuards");
-  tabRuntimeGuards[String(tabId)] = guardPayload;
-  await chrome.storage.session.set({ tabRuntimeGuards });
+  await withStorageLock("tabRuntimeGuards", async () => {
+    const { tabRuntimeGuards = {} } = await chrome.storage.session.get("tabRuntimeGuards");
+    tabRuntimeGuards[String(tabId)] = guardPayload;
+    await chrome.storage.session.set({ tabRuntimeGuards });
+  });
 
   await sendToastToTab(tabId, {
     type: "URL_CHECKER_ENABLE_RUNTIME_GUARD",
@@ -429,9 +478,11 @@ chrome.webNavigation.onBeforeNavigate.addListener(async (details) => {
   const targetUrl = details.url || "";
   if (!targetUrl.startsWith("http://") && !targetUrl.startsWith("https://")) return;
 
-  const { tabLatestNavUrl = {} } = await chrome.storage.session.get("tabLatestNavUrl");
-  tabLatestNavUrl[String(details.tabId)] = targetUrl;
-  await chrome.storage.session.set({ tabLatestNavUrl });
+  await withStorageLock("tabLatestNavUrl", async () => {
+    const { tabLatestNavUrl = {} } = await chrome.storage.session.get("tabLatestNavUrl");
+    tabLatestNavUrl[String(details.tabId)] = targetUrl;
+    await chrome.storage.session.set({ tabLatestNavUrl });
+  });
 
   const {
     autoGuardEnabled = false,
@@ -557,21 +608,29 @@ chrome.contextMenus.onClicked.addListener(async (info, tab) => {
 
 chrome.tabs.onRemoved.addListener(async (tabId) => {
   const key = String(tabId);
-  const { tabReports = {} } = await chrome.storage.local.get("tabReports");
-  if (key in tabReports) {
-    delete tabReports[key];
-    await chrome.storage.local.set({ tabReports });
-  }
-  const { tabLatestNavUrl = {} } = await chrome.storage.session.get("tabLatestNavUrl");
-  if (key in tabLatestNavUrl) {
-    delete tabLatestNavUrl[key];
-    await chrome.storage.session.set({ tabLatestNavUrl });
-  }
-  const { tabRuntimeGuards = {} } = await chrome.storage.session.get("tabRuntimeGuards");
-  if (key in tabRuntimeGuards) {
-    delete tabRuntimeGuards[key];
-    await chrome.storage.session.set({ tabRuntimeGuards });
-  }
+  await Promise.all([
+    withStorageLock("tabReports", async () => {
+      const { tabReports = {} } = await chrome.storage.session.get("tabReports");
+      if (key in tabReports) {
+        delete tabReports[key];
+        await chrome.storage.session.set({ tabReports });
+      }
+    }),
+    withStorageLock("tabLatestNavUrl", async () => {
+      const { tabLatestNavUrl = {} } = await chrome.storage.session.get("tabLatestNavUrl");
+      if (key in tabLatestNavUrl) {
+        delete tabLatestNavUrl[key];
+        await chrome.storage.session.set({ tabLatestNavUrl });
+      }
+    }),
+    withStorageLock("tabRuntimeGuards", async () => {
+      const { tabRuntimeGuards = {} } = await chrome.storage.session.get("tabRuntimeGuards");
+      if (key in tabRuntimeGuards) {
+        delete tabRuntimeGuards[key];
+        await chrome.storage.session.set({ tabRuntimeGuards });
+      }
+    })
+  ]);
 });
 
 chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
@@ -591,8 +650,12 @@ chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
       return false;
     }
     (async () => {
-      await removeSyncBlockRule(message.url);
-      sendResponse({ ok: true });
+      try {
+        await removeSyncBlockRule(message.url);
+        sendResponse({ ok: true });
+      } catch (err) {
+        sendResponse({ ok: false, error: err?.message || "Failed to remove block rule" });
+      }
     })();
     return true;
   }
@@ -626,8 +689,12 @@ chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
 
   if (message?.type === "URL_CHECKER_OPEN_DASHBOARD") {
     (async () => {
-      await openDashboardTab(message.scanId || "");
-      sendResponse({ ok: true });
+      try {
+        await openDashboardTab(message.scanId || "");
+        sendResponse({ ok: true });
+      } catch (err) {
+        sendResponse({ ok: false, error: err?.message || "Failed to open dashboard" });
+      }
     })();
     return true;
   }
