@@ -7,6 +7,8 @@ import tempfile
 import unittest
 from pathlib import Path
 
+import tests.helpers  # noqa: F401  (sets isolated URL_CHECKER_DATA_DIR before backend imports)
+
 from backend.app_service import ScannerService
 from backend.common.atomic_io import atomic_write_json, atomic_write_text
 from backend.common.cache import TTLLRUCache
