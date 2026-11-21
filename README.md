@@ -25,7 +25,10 @@
    - Авторизация веб-панели через `HttpOnly; SameSite=Strict` cookie + обязательный `X-Scanner-Client` + блокировка `Sec-Fetch-Site: same-site` (изоляция от других локальных портов) + `Cache-Control: no-store` на всех API-ответах;
    - Изоляция страниц `/demo/*` через `Content-Security-Policy: sandbox` (opaque origin, нулевой доступ к скриптам и cookie панели);
    - `BoundedThreadPoolHTTPServer` (32 потока), Slowloris-таймаут сокета (10с), атомарная запись токена (`0o600`), ротация токена и защита от перебора (`429`);
-   - Chrome Extension MV3: `use_dynamic_url: true`, проверка `sender.id`, очистка `input`/`textarea`/`[contenteditable]` и лимит DOM-слепка `1.5 МБ`, без подстановки токена в DOM-поле popup.
+   - Chrome Extension MV3: без `web_accessible_resources` (нулевая поверхность фингерпринтинга), `optional_host_permissions`, `alarms` для периодической синхронизации DNR, проверка `sender.id`, очистка `input`/`textarea`/`[contenteditable]` и лимит DOM-слепка `1.5 МБ`, без подстановки токена в DOM-поле popup.
+4. **Автоматическая сверка финансовых реестров (`backend/brand_registry_sync.py`, `scripts/sync_brands.py`, `.github/workflows/sync-brands.yml`)**:
+   - Ежедневная сверка `backend/brands.json` с официальными открытыми реестрами **FDIC BankFind Suite API** (США) и **GLEIF LEI API** (глобально, CC0), плюс отбор кандидатов из **MISP `bank-website`**;
+   - Асимметричная политика безопасности: при отзыве лицензии / закрытии банка домен автоматически снимается из `exact_trusted_hosts` и помечается в `revoked_domains` (`URL_REVOKED_FINANCIAL_INSTITUTION`), но сам бренд остаётся под защитой от фишинга; новые домены никогда не добавляются в доверенные вслепую (только через PR-отчёт).
 
 ---
 
@@ -67,8 +70,12 @@ playwright install chromium
 - `URL_CHECKER_HEADLESS_PROXY=http://127.0.0.1:8118` — направить трафик Headless Chromium через отдельный фильтрующий egress-прокси;
 - `URL_CHECKER_HEADLESS_NO_SANDBOX=1` — включать **только** внутри изолированного Docker-контейнера без user namespaces.
 
-### 3. Запуск автотестов
+### 3. Запуск автотестов и сверки финансовых реестров
 
 ```bash
-python3 -B -m unittest discover -s tests -v
+# Полная верификация: Python unittest (-W error::ResourceWarning) + JS syntax + Node MV3 tests
+python3 -B scripts/verify.py
+
+# Проверка актуальности банков в backend/brands.json (безопасный dry-run)
+python3 -B scripts/sync_brands.py
 ```

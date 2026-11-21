@@ -8,7 +8,7 @@
 flowchart TD
     Start(["Пользователь открывает URL<br/>(Переход Auto-Guard / ПКМ / Popup / Веб-панель)"]) --> EntryMode{"Источник запуска?"}
 
-    EntryMode -- "Веб-панель / HTTP API" --> ApiGuard["Защита локального API (main.py):<br/>Host (DNS Rebinding), Origin, Sec-Fetch-Site,<br/>Brute-Force Guard, Token/HttpOnly Cookie<br/>+ SCAN_SEMAPHORE (до 8 сканов)"]
+    EntryMode -- "Веб-панель / HTTP API" --> ApiGuard["Защита локального API (server/security.py, http_server.py):<br/>Host (DNS Rebinding), Origin, Sec-Fetch-Site,<br/>Brute-Force Guard, Token/HttpOnly Cookie<br/>+ SCAN_SEMAPHORE (до 8 сканов) -> ScannerService"]
     EntryMode -- "Расширение: ПКМ по странице" --> DomSnap["Захват живого DOM-снимка<br/>(rendered_html через content.js)"]
     EntryMode -- "Расширение: Auto-Guard / ПКМ по ссылке" --> PreDNR{"Превентивный блок DNR<br/>(база известных доменов угроз)?"}
 
@@ -57,7 +57,7 @@ flowchart TD
     ExplicitHL -- "Нет" --> RepStage
     RunHL1 --> RepStage
 
-    subgraph S2 ["Этап 2: Репутация и фиды угроз (backend/reputation.py, intel_feeds.py)"]
+    subgraph S2 ["Этап 2: Репутация и фиды угроз (backend/reputation/, intel_feeds.py)"]
         RepStage["Уровень 0 (локально, 0 мс) + фоновое обновление фидов:<br/>OpenPhish, URLhaus, MetaMask eth-phishing-detect, Tranco"]
         RepStage --> RepExtCheck{"Домен доверенный<br/>или приватный / localhost<br/>или enable_reputation=false?"}
         RepExtCheck -- "Да" --> RepSkip["Пропуск внешних онлайн-запросов"]
@@ -68,7 +68,7 @@ flowchart TD
     RepOnline --> UrlAnalyze
 
     subgraph S3 ["Этап 3: Статический анализ контента (backend/analyzers/)"]
-        UrlAnalyze["URL-анализатор (url_analyzer.py)<br/>доверенные домены/Tranco, бренды, гомоглифы, TLD, редиректы"]
+        UrlAnalyze["URL-анализатор (url_analyzer.py)<br/>доверенные домены/Tranco, отозванные лицензии (revoked_domains),<br/>бренды, гомоглифы, TLD, редиректы"]
         UrlAnalyze --> Unpack["Пре-декодер / Unpacker (unpacker.py)<br/>распаковка atob, hex/unicode, конкатенации, скрытых пейлоадов"]
         Unpack --> DomAnalyze["DOM-анализатор (dom_analyzer.py)<br/>пароли/seed, AiTM, BitB, ClickFix, эксфильтрация (TG/Discord/Slack)"]
         Unpack --> JsAnalyze["JS-анализатор (js_analyzer.py)<br/>обфускация, eval, pastejacking, drive-by, HTML smuggling"]
@@ -120,10 +120,10 @@ flowchart TD
 
 | № | Этап | Основные модули | Что происходит |
 | :-: | :--- | :--- | :--- |
-| **0** | **Перехват, приватность и защита API** | `chrome_extension/background.js`, `chrome_extension/content.js`, `backend/main.py` | Превентивная блокировка известных угроз через DNR (0 мс), проверка `userAllowlistDomains` и `allowedOnceUrls`, захват живого DOM при ПКМ по странице, защита одноразовых ссылок (`skip_network_fetch`), кэш расширения (5 мин). Для HTTP API: защита от DNS Rebinding/CSRF/Brute-force и `SCAN_SEMAPHORE` (до 8 одновременных сканов). |
-| **1** | **Безопасная загрузка** | `backend/fetcher.py` | Пропуск сети для не-HTTP схем, `/demo/*`, `rendered_html` и `skip_network_fetch`. Для остальных: DNS-резолв (`aiodns`) с SSRF-защитой на каждом редиректе (до 7 хопов), проверка валидности и возраста TLS-сертификата, обрыв прямой загрузки бинарников (`.exe`, `.dmg`, `.apk` и др.), пропуск тяжёлых медиа, извлечение HTML, `<script>`, `on*`-атрибутов, `javascript:`-ссылок и до 12 внешних JS. |
-| **2** | **Репутация и фиды угроз** | `backend/reputation.py`, `backend/intel_feeds.py` | Уровень 0 (локально, 0 мс): OpenPhish, URLhaus, MetaMask `eth-phishing-detect` + фоновое обновление Tranco. Уровень 2 (параллельно, таймаут 3 с, пропускается для доверенных и локальных хостов): возраст домена через RDAP, **URLScan.io**, **VirusTotal v3** (с квотой) и **Google Safe Browsing v4**. |
-| **3** | **Статический анализ** | `backend/unpacker.py`, `backend/analyzers/*` | Разбор URL, пре-декодирование обфусцированных фрагментов (`atob`, hex/unicode, конкатенация), анализ DOM (пароли/seed, AiTM, BitB, ClickFix, эксфильтрация), JS (обфускация, pastejacking, drive-by, HTML smuggling) и Web3-дрейнеров. |
+| **0** | **Перехват, приватность и защита API** | `chrome_extension/background.js`, `chrome_extension/bg/*`, `chrome_extension/content.js`, `backend/server/*`, `backend/app_service.py` | Превентивная блокировка известных угроз через DNR (0 мс), проверка `userAllowlistDomains` и `allowedOnceUrls`, захват живого DOM при ПКМ по странице, защита одноразовых ссылок (`skip_network_fetch`), кэш расширения (5 мин). Для HTTP API: защита от DNS Rebinding/CSRF/Brute-force и `SCAN_SEMAPHORE` (до 8 одновременных сканов). Оба транспорта делегируют команды в `ScannerService`. |
+| **1** | **Безопасная загрузка** | `backend/fetcher.py`, `backend/scanner/engine.py` | Пропуск сети для не-HTTP схем, `/demo/*`, `rendered_html` и `skip_network_fetch`. Для остальных: DNS-резолв (`aiodns`) с SSRF-защитой на каждом редиректе (до 7 хопов), проверка валидности и возраста TLS-сертификата, обрыв прямой загрузки бинарников (`.exe`, `.dmg`, `.apk` и др.), пропуск тяжёлых медиа, извлечение HTML, `<script>`, `on*`-атрибутов, `javascript:`-ссылок и до 12 внешних JS. |
+| **2** | **Репутация и фиды угроз** | `backend/reputation/*`, `backend/intel_feeds.py` | Уровень 0 (локально, 0 мс): OpenPhish, URLhaus, MetaMask `eth-phishing-detect` + фоновое обновление Tranco Top-100k. Уровень 2 (параллельно, таймаут 3 с, пропускается для доверенных и локальных хостов): возраст домена через RDAP, **URLScan.io**, **VirusTotal v3** (с `PersistentQuotaLimiter`) и **Google Safe Browsing v4**. |
+| **3** | **Статический анализ** | `backend/unpacker.py`, `backend/analyzers/*`, `backend/brands.json` | Разбор URL (включая проверку `revoked_domains` закрытых финансовых организаций с ежедневной сверкой через `scripts/sync_brands.py`), пре-декодирование обфусцированных фрагментов (`atob`, hex/unicode, конкатенация), анализ DOM (пароли/seed, AiTM, BitB, ClickFix, эксфильтрация), JS (обфускация, pastejacking, drive-by, HTML smuggling) и Web3-дрейнеров. |
 | **4** | **Динамическая песочница** | `backend/headless.py` | Явный (`enable_headless`) или автоматический (для пустых SPA `< 40` симв. или обфусцированного JS на недоверенном домене) запуск Playwright, сбор отрендеренного DOM, динамических скриптов и runtime-улик с повторным прогоном Unpacker + DOM + JS + Web3. |
 | **5** | **Контекстный скоринг** | `backend/analyzers/scorer.py` | Комбинированные правила (Compound Multipliers), учёт свежего TLS (`<= 48 ч`), дедупликация findings, лимит суммы `low`-сигналов (`<= 25`), смягчение шума для зрелых доменов (`>= 365` дн. + валидный SSL), расчёт `risk_score` (`0–100`) и вердикта (`SAFE`, `UNKNOWN`, `SUSPICIOUS`, `DANGEROUS`, `CRITICAL`). |
 | **6** | **Реакция расширения** | `chrome_extension/background.js`, `warning.html`, `content.js` | Проверка `tabLatestNavUrl` (защита от гонки вкладок) и применение `recommended_action`: `hard_block` (`warning.html` + DNR), `soft_warn` (`warning.html` без DNR), `runtime_guard` (мониторинг опасных действий в `content.js`) или `allow`. При отказе Native Host выставляется красный бейдж `!`. |
