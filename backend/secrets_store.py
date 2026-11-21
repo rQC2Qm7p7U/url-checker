@@ -2,13 +2,12 @@ from __future__ import annotations
 
 import json
 import os
-import secrets
 import threading
 from pathlib import Path
 from typing import Optional
 
 from backend.common.atomic_io import atomic_write_json
-from backend.storage import DATA_DIR, ensure_private_data_dir
+from backend.storage import DATA_DIR
 
 # Белый список поддерживаемых ключей интеграций: key_id -> ENV_VAR_NAME
 SUPPORTED_API_KEYS: dict[str, str] = {

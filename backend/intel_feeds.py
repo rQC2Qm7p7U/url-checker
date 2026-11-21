@@ -4,7 +4,6 @@ import csv
 import io
 import json
 import os
-import secrets
 import threading
 import time
 import urllib.parse
@@ -17,7 +16,7 @@ from backend.common.atomic_io import atomic_write_text
 from backend.common.ssrf_http import SSRFRedirectHandler as _FeedSSRFRedirectHandler, build_ssrf_safe_opener
 from backend.fetcher import SSRFBlockedError, validate_and_resolve_url
 from backend.secrets_store import api_secrets
-from backend.storage import DATA_DIR, canonicalize_url, ensure_private_data_dir
+from backend.storage import DATA_DIR, canonicalize_url
 from backend.version import APP_VERSION
 
 TRANCO_URL = "https://tranco-list.eu/top-1m.csv.zip"

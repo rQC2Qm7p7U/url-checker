@@ -5,10 +5,7 @@ import urllib.parse
 from dataclasses import dataclass, field
 
 from backend.analyzers.shared_rules import (
-    AWS_COGNITO_HOST_RE as _AWS_COGNITO_HOST_RE,
     THIRD_PARTY_EXFIL_WEBHOOK_RE as _THIRD_PARTY_EXFIL_WEBHOOK_RE,
-    TRUSTED_AUTH_API_HOSTS as _TRUSTED_AUTH_API_HOSTS,
-    TRUSTED_AUTH_PROVIDER_REG_DOMAINS as _TRUSTED_AUTH_PROVIDER_REG_DOMAINS,
     is_trusted_auth_endpoint as _is_trusted_auth_endpoint,
 )
 from backend.analyzers.url_analyzer import (
@@ -444,17 +441,11 @@ def _detect_webhook_exfiltration(ctx: _DomScanContext, res: DomAnalysisResult) -
         )
 
 
-def _detect_password_and_seed_inputs(ctx: _DomScanContext, res: DomAnalysisResult) -> None:
-    forms = ctx.doc.find_all("form")
-    res.stats.forms_count = len(forms)
-
-    all_inputs = ctx.doc.find_all(["input", "textarea"])
-    password_inputs = [
-        inp for inp in all_inputs if inp.tag == "input" and inp.get("type").lower() == "password"
-    ]
-    res.stats.password_inputs = len(password_inputs)
-
-    # Проверяем поля <input type="text">, замаскированные под пароль через -webkit-text-security
+def _detect_disguised_and_dynamic_passwords(
+    ctx: _DomScanContext,
+    all_inputs: list,
+    res: DomAnalysisResult,
+) -> None:
     for inp in all_inputs:
         if inp.tag != "input" or inp.get("type").lower() == "password":
             continue
@@ -486,7 +477,6 @@ def _detect_password_and_seed_inputs(ctx: _DomScanContext, res: DomAnalysisResul
             )
             break
 
-    # Проверяем динамическое создание поля пароля через JS (например, input.type = "pass"+"word")
     dyn_pwd_match = _DYNAMIC_PASSWORD_JS_RE.search(ctx.normalized_scripts_blob)
     if dyn_pwd_match and not ctx.is_trusted_domain:
         if res.stats.password_inputs == 0:
@@ -507,7 +497,13 @@ def _detect_password_and_seed_inputs(ctx: _DomScanContext, res: DomAnalysisResul
             )
         )
 
-    # Поиск seed-фраз и 12/24-польных сеток
+
+def _detect_seed_phrase_inputs(
+    ctx: _DomScanContext,
+    forms: list,
+    all_inputs: list,
+    res: DomAnalysisResult,
+) -> None:
     seed_related_inputs = sum(
         1
         for inp in all_inputs
@@ -558,7 +554,12 @@ def _detect_password_and_seed_inputs(ctx: _DomScanContext, res: DomAnalysisResul
                 )
             )
 
-    # Анализ форм с паролями, их action и JS-отправки через fetch/XHR
+
+def _detect_credential_exfiltration(
+    ctx: _DomScanContext,
+    forms: list,
+    res: DomAnalysisResult,
+) -> None:
     if res.stats.password_inputs > 0 and not ctx.is_trusted_domain:
         cross_origin_found = False
         for form in forms:
@@ -653,7 +654,6 @@ def _detect_password_and_seed_inputs(ctx: _DomScanContext, res: DomAnalysisResul
                 )
             )
 
-    # Сторонние webhook-приёмники строго в паре с полем пароля или seed-фразой
     if not ctx.is_trusted_domain and (res.stats.password_inputs > 0 or res.stats.seed_phrase_inputs > 0):
         tp_exfil = _THIRD_PARTY_EXFIL_WEBHOOK_RE.search(ctx.normalized_full_source)
         if tp_exfil:
@@ -673,31 +673,53 @@ def _detect_password_and_seed_inputs(ctx: _DomScanContext, res: DomAnalysisResul
                 )
             )
 
-    # Контекстная детекция 1-го шага входа (email / tel / OTP без поля пароля)
-    if res.stats.password_inputs == 0 and not ctx.is_trusted_domain:
-        has_first_step_input = False
-        for inp in all_inputs:
-            if inp.tag != "input":
-                continue
-            itype = inp.get("type", "text").lower()
-            ac = inp.get("autocomplete", "").lower()
-            hints = " ".join(inp.get(a, "") for a in ("name", "id", "placeholder", "aria-label"))
-            if (
-                itype in {"email", "tel"}
-                or ac in {"username", "email", "tel", "one-time-code"}
-                or (itype in {"text", ""} and _FIRST_STEP_INPUT_HINT_RE.search(hints))
-            ):
-                has_first_step_input = True
-                break
-        if has_first_step_input:
-            title_el = ctx.doc.find("title")
-            t_txt = title_el.get_text(" ", strip=True) if title_el else ""
-            ctl_txt = " ".join(
-                el.get_text(" ", strip=True) for el in ctx.doc.find_all(["h1", "h2", "h3", "button", "label"])
-            )
-            intent_blob = f"{t_txt} {ctl_txt}"
-            if _LOGIN_INTENT_RE.search(intent_blob) and not _NEWSLETTER_INTENT_RE.search(intent_blob):
-                res.has_first_step_login_form = True
+
+def _detect_first_step_login_form(
+    ctx: _DomScanContext,
+    all_inputs: list,
+    res: DomAnalysisResult,
+) -> None:
+    if res.stats.password_inputs != 0 or ctx.is_trusted_domain:
+        return
+    has_first_step_input = False
+    for inp in all_inputs:
+        if inp.tag != "input":
+            continue
+        itype = inp.get("type", "text").lower()
+        ac = inp.get("autocomplete", "").lower()
+        hints = " ".join(inp.get(a, "") for a in ("name", "id", "placeholder", "aria-label"))
+        if (
+            itype in {"email", "tel"}
+            or ac in {"username", "email", "tel", "one-time-code"}
+            or (itype in {"text", ""} and _FIRST_STEP_INPUT_HINT_RE.search(hints))
+        ):
+            has_first_step_input = True
+            break
+    if has_first_step_input:
+        title_el = ctx.doc.find("title")
+        t_txt = title_el.get_text(" ", strip=True) if title_el else ""
+        ctl_txt = " ".join(
+            el.get_text(" ", strip=True) for el in ctx.doc.find_all(["h1", "h2", "h3", "button", "label"])
+        )
+        intent_blob = f"{t_txt} {ctl_txt}"
+        if _LOGIN_INTENT_RE.search(intent_blob) and not _NEWSLETTER_INTENT_RE.search(intent_blob):
+            res.has_first_step_login_form = True
+
+
+def _detect_password_and_seed_inputs(ctx: _DomScanContext, res: DomAnalysisResult) -> None:
+    forms = ctx.doc.find_all("form")
+    res.stats.forms_count = len(forms)
+
+    all_inputs = ctx.doc.find_all(["input", "textarea"])
+    password_inputs = [
+        inp for inp in all_inputs if inp.tag == "input" and inp.get("type").lower() == "password"
+    ]
+    res.stats.password_inputs = len(password_inputs)
+
+    _detect_disguised_and_dynamic_passwords(ctx, all_inputs, res)
+    _detect_seed_phrase_inputs(ctx, forms, all_inputs, res)
+    _detect_credential_exfiltration(ctx, forms, res)
+    _detect_first_step_login_form(ctx, all_inputs, res)
 
 
 def _detect_aitm_canonical_mismatch(ctx: _DomScanContext, res: DomAnalysisResult, has_any_login_form: bool) -> None:
