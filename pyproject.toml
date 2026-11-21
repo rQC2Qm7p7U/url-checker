@@ -1,0 +1,47 @@
+[project]
+name = "url-checker"
+version = "3.7.0"
+description = "Local proactive phishing, exploit, ClickFix, BitB, and Web3 drainer URL scanner with zero mandatory runtime dependencies."
+readme = "README.md"
+requires-python = ">=3.11"
+dependencies = []
+
+[project.optional-dependencies]
+accelerators = [
+    "aiodns>=3.2.0",
+    "playwright>=1.42.0",
+]
+dev = [
+    "ruff>=0.8.0",
+    "mypy>=1.13.0",
+]
+
+[tool.ruff]
+target-version = "py311"
+line-length = 120
+src = ["backend", "tests", "scripts"]
+
+[tool.ruff.lint]
+select = ["E", "F", "W", "I", "B", "UP", "C90"]
+ignore = [
+    "E501",  # Long regexes and Russian UI strings
+    "B008",
+]
+
+[tool.ruff.lint.mccabe]
+max-complexity = 25
+
+[tool.mypy]
+python_version = "3.11"
+warn_unused_configs = true
+warn_redundant_casts = true
+ignore_missing_imports = true
+files = [
+    "backend/models.py",
+    "backend/common",
+    "backend/demos.py",
+    "backend/app_service.py",
+    "backend/scanner",
+    "backend/server",
+    "backend/reputation",
+]

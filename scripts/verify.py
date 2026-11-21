@@ -42,6 +42,18 @@ def main() -> int:
         print("\n[!] Node.js not found on PATH; skipping Chrome extension tests.", file=sys.stderr)
         return 1
 
+    js_files = sorted(
+        [
+            *(ROOT_DIR / "chrome_extension").rglob("*.js"),
+            *(ROOT_DIR / "web_dashboard").rglob("*.js"),
+        ]
+    )
+    for js_file in js_files:
+        rc = subprocess.run([node_bin, "--check", str(js_file)], cwd=str(ROOT_DIR)).returncode
+        if rc != 0:
+            print(f"\n[!] JS syntax check failed: {js_file.relative_to(ROOT_DIR)}", file=sys.stderr)
+            return rc
+
     js_rc = _run_step(
         "Chrome Extension MV3 test suite (Node)",
         [node_bin, "--test", "tests/test_extension.mjs"],
