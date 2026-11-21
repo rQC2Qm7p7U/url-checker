@@ -5,6 +5,7 @@ __pycache__/
 
 # Runtime data, SQLite databases & tokens
 data/
+dist/
 *.db
 *.db-wal
 *.db-shm

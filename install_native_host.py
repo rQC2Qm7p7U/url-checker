@@ -56,8 +56,11 @@ def get_launcher_path() -> Path:
     return home / ".local/share/url_checker/native_host.sh"
 
 
+EXPECTED_EXTENSION_NAME = "URL Checker — Deep Phishing & Exploit Scanner"
+
+
 def detect_installed_extension_id() -> Optional[str]:
-    """Пытается автоматически найти ID распакованного расширения URL Checker в профилях Chrome."""
+    """Пытается автоматически найти ID расширения URL Checker в профилях Chrome (распакованного или из CWS)."""
     home = Path.home()
     chrome_root = (
         home / "Library/Application Support/Google/Chrome"
@@ -69,6 +72,7 @@ def detect_installed_extension_id() -> Optional[str]:
 
     target_path_str = str(EXTENSION_DIR)
     profile_dirs = [chrome_root / "Default", *sorted(chrome_root.glob("Profile *"))]
+    cws_match: Optional[str] = None
     for prof in profile_dirs:
         for pref_name in ("Secure Preferences", "Preferences"):
             pref_file = prof / pref_name
@@ -80,15 +84,17 @@ def detect_installed_extension_id() -> Optional[str]:
                 if not isinstance(settings, dict):
                     continue
                 for ext_id, meta in settings.items():
-                    if not isinstance(meta, dict):
+                    if not isinstance(meta, dict) or not is_valid_extension_id(ext_id):
                         continue
                     ext_path = str(meta.get("path", ""))
                     if ext_path and Path(ext_path).resolve() == Path(target_path_str):
-                        if is_valid_extension_id(ext_id):
-                            return ext_id.lower()
+                        return ext_id.lower()
+                    manifest_name = str((meta.get("manifest") or {}).get("name", ""))
+                    if not cws_match and manifest_name == EXPECTED_EXTENSION_NAME:
+                        cws_match = ext_id.lower()
             except Exception:
                 continue
-    return None
+    return cws_match
 
 
 def build_native_manifest(extension_id: str, launcher_path: Path) -> dict[str, object]:
