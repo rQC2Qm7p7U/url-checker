@@ -4,6 +4,7 @@
   "short_name": "URL Checker",
   "version": "3.7.0",
   "minimum_chrome_version": "109",
+  "homepage_url": "https://github.com/rQC2Qm7p7U/url-checker",
   "description": "Проверяет ссылки и страницы на фишинг, вредоносные скрипты, скрытые фреймы, ClickFix и Web3-дрейнеры с локальным движком защиты.",
   "icons": {
     "16": "icons/icon-16.png",

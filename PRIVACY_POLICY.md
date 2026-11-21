@@ -68,4 +68,4 @@ If URL Checker's data practices change in future versions, this Privacy Policy w
 
 ## 7. Contact
 
-For privacy questions or security reports, contact: **[REPLACE_WITH_YOUR_CONTACT_EMAIL]** or open an issue at **[REPLACE_WITH_YOUR_SUPPORT_URL]**.
+For privacy questions or security reports, contact: **leonschwarzebart@gmail.com** or open an issue at **https://github.com/rQC2Qm7p7U/url-checker/issues**.

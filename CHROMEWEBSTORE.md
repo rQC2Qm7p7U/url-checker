@@ -30,7 +30,7 @@ URL Checker проверяет подозрительные ссылки и ве
 Анализ выполняется локально на вашем компьютере. Введённые вами данные в полях ввода и формах автоматически очищаются перед проверкой страницы и никогда не сохраняются на диск. Расширение не использует облачную синхронизацию, телеметрию и стороннюю аналитику. Внешние проверки репутации доменов (без query-параметров и локальных адресов) полностью опциональны и отключаются в настройках.
 
 ПОДДЕРЖКА
-Нашли ошибку или есть предложение? Напишите на [REPLACE_WITH_YOUR_CONTACT_EMAIL] или создайте обращение на [REPLACE_WITH_YOUR_SUPPORT_URL].
+Нашли ошибку или есть предложение? Напишите на leonschwarzebart@gmail.com или создайте обращение на https://github.com/rQC2Qm7p7U/url-checker/issues.
 
 Версия 3.7.0 — Усилена политика безопасности страниц расширения, добавлена проверка параметров и обновлён комплект иконок для публикации в Chrome Web Store.
 
@@ -50,7 +50,7 @@ Russian (ru)
 | Asset | Dimensions | Status | Filename |
 |-------|-----------|--------|----------|
 | Store Icon [REQUIRED] | 128×128 PNG | ✅ Ready | `chrome_extension/icons/icon-128.png` |
-| Screenshot 1 [REQUIRED] | 1280×800 or 640×400 | ⬜ Not created | `store-assets/screenshot-1-popup.png` |
+| Screenshot 1 [REQUIRED] | 1280×800 PNG | ✅ Ready | `store-assets/screenshot-1-dashboard.png` |
 | Screenshot 2 [RECOMMENDED] | 1280×800 or 640×400 | ⬜ Not created | `store-assets/screenshot-2-dashboard.png` |
 | Screenshot 3 [RECOMMENDED] | 1280×800 or 640×400 | ⬜ Not created | `store-assets/screenshot-3-warning.png` |
 | Screenshot 4 | 1280×800 or 640×400 | ⬜ Not created | `store-assets/screenshot-4-settings.png` |
@@ -110,7 +110,7 @@ Russian (ru)
 ## Privacy Policy
 
 **Privacy Policy URL** [REQUIRED]
-`[REPLACE_WITH_PUBLIC_URL_TO_PRIVACY_POLICY]` (source ready in [PRIVACY_POLICY.md](file:///Users/nata/Desktop/Леонид%20Временная/URL%20Checker/PRIVACY_POLICY.md) — host via GitHub Pages or public repository URL before submitting)
+https://rqc2qm7p7u.github.io/url-checker/privacy.html
 
 ---
 
@@ -122,16 +122,16 @@ Russian (ru)
 ## Developer Info
 
 **Publisher Name** [REQUIRED]
-`[REPLACE_WITH_PUBLISHER_NAME]`
+Leo
 
 **Contact Email** [REQUIRED]
-`[REPLACE_WITH_YOUR_CONTACT_EMAIL]`
+leonschwarzebart@gmail.com
 
 **Support URL / Email** [RECOMMENDED]
-`[REPLACE_WITH_YOUR_SUPPORT_URL]`
+https://github.com/rQC2Qm7p7U/url-checker/issues
 
 **Homepage URL** [RECOMMENDED]
-`[REPLACE_WITH_YOUR_HOMEPAGE_URL]`
+https://github.com/rQC2Qm7p7U/url-checker
 
 ---
 

@@ -1,0 +1,177 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Privacy Policy — URL Checker</title>
+  <style>
+    :root {
+      color-scheme: dark light;
+      --bg: #0b1120;
+      --card: #111827;
+      --border: #1f2937;
+      --text: #e5e7eb;
+      --muted: #9ca3af;
+      --accent: #38bdf8;
+    }
+    * { box-sizing: border-box; }
+    body {
+      margin: 0;
+      padding: 32px 16px 64px;
+      font-family: system-ui, -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif;
+      background: var(--bg);
+      color: var(--text);
+      line-height: 1.65;
+    }
+    main {
+      max-width: 820px;
+      margin: 0 auto;
+      background: var(--card);
+      border: 1px solid var(--border);
+      border-radius: 16px;
+      padding: 36px 40px;
+    }
+    h1 { margin-top: 0; font-size: 1.75rem; color: #f8fafc; }
+    h2 { margin-top: 2rem; font-size: 1.2rem; color: #f8fafc; border-bottom: 1px solid var(--border); padding-bottom: 6px; }
+    .meta { color: var(--muted); font-size: 0.92rem; margin-bottom: 1.5rem; }
+    a { color: var(--accent); text-decoration: none; }
+    a:hover { text-decoration: underline; }
+    code {
+      background: #020617;
+      padding: 2px 6px;
+      border-radius: 4px;
+      font-family: ui-monospace, SFMono-Regular, Menlo, monospace;
+      font-size: 0.9em;
+    }
+    ul, ol { padding-left: 1.4rem; }
+    li { margin-bottom: 0.45rem; }
+    @media (max-width: 600px) {
+      main { padding: 24px 20px; }
+    }
+  </style>
+</head>
+<body>
+  <main>
+    <h1>Privacy Policy — URL Checker — Deep Phishing &amp; Exploit Scanner</h1>
+    <p class="meta">Last updated: 2026-11-21 &middot; <a href="https://github.com/rQC2Qm7p7U/url-checker">Project Repository</a></p>
+
+    <p>
+      URL Checker — Deep Phishing &amp; Exploit Scanner ("URL Checker") is a local-first security browser extension
+      that analyzes links and web pages for phishing, obfuscated malicious scripts, hidden iframes,
+      ClickFix/pastejacking attacks, and Web3 drainers using a local companion engine installed on your computer.
+    </p>
+
+    <h2>1. What Data We Process</h2>
+    <p>URL Checker processes only the minimum data needed to evaluate link and page safety:</p>
+    <ul>
+      <li>
+        <strong>URLs you scan or navigate to:</strong> When you manually paste a link, click "Scan active tab", or use
+        the right-click context menu ("Scan link" / "Scan current page"), that URL is sent to your local URL Checker
+        companion engine. If you explicitly enable <strong>Auto-Guard</strong> (off by default), top-level
+        <code>http://</code> and <code>https://</code> navigations are checked locally against threat lists and
+        heuristics. <strong>One-time link protection</strong> (enabled by default) checks URLs with sensitive tokens
+        (password reset, magic-link, email verification, OAuth callbacks) passively without making a background HTTP
+        fetch so single-use tokens are never consumed or exposed.
+      </li>
+      <li>
+        <strong>Sanitized page markup (only on explicit page scan):</strong> When you explicitly request a scan of the
+        active tab, the extension captures a temporary DOM snapshot (capped at 1.5 MB). Before leaving the page, all
+        user-entered values in <code>&lt;input&gt;</code>, <code>&lt;textarea&gt;</code>, and
+        <code>[contenteditable]</code> elements are stripped. Rendered page snapshots are processed in memory by the
+        local companion engine and are <strong>never saved</strong> to disk or to the local scan history database.
+      </li>
+      <li>
+        <strong>Local settings and preferences:</strong> Your protection toggles, domain allowlist, and a temporary
+        5-minute local scan cache.
+      </li>
+      <li>
+        <strong>Optional third-party API keys (stored locally only):</strong> If you configure your own API keys for
+        VirusTotal, Google Safe Browsing, URLScan.io, or URLhaus, they are stored exclusively on your local disk
+        (<code>api_keys.json</code> with <code>0600</code> owner-only permissions) and never sent to us or to any
+        service other than the respective API provider you configured.
+      </li>
+    </ul>
+    <p>
+      URL Checker does <strong>not</strong> collect personally identifiable information, health information,
+      financial/payment information, authentication credentials, personal communications, or geolocation data. It does
+      <strong>not</strong> use analytics, telemetry, tracking cookies, or advertising SDKs.
+    </p>
+
+    <h2>2. How Data Is Stored</h2>
+    <ul>
+      <li>
+        <strong>Strictly local storage:</strong> Extension settings, allowlists, and temporary caches are stored only
+        in <code>chrome.storage.local</code> and <code>chrome.storage.session</code> on your device. URL Checker does
+        <strong>not</strong> use <code>chrome.storage.sync</code> and does <strong>not</strong> sync your browsing data
+        or settings to cloud servers.
+      </li>
+      <li>
+        <strong>Local companion database:</strong> Scan summaries and verdicts (without page HTML) are stored locally
+        in an SQLite database inside your user application support directory with owner-only permissions
+        (<code>0700</code> directory / <code>0600</code> files).
+      </li>
+    </ul>
+
+    <h2>3. Third-Party Services &amp; Network Requests</h2>
+    <p>
+      The extension itself makes <strong>no direct network requests</strong> (<code>fetch</code> /
+      <code>XMLHttpRequest</code>) to external servers. All network activity happens only inside your local companion
+      engine, under your control:
+    </p>
+    <ol>
+      <li>
+        <strong>Direct target inspection (when scanning a URL):</strong> The local companion engine fetches the target
+        URL (with SSRF protections blocking localhost and private/LAN networks) to inspect headers, TLS certificate,
+        HTML, and linked scripts.
+      </li>
+      <li>
+        <strong>Public threat feed updates (periodic background download):</strong> Downloads public lists from
+        <a href="https://tranco-list.eu/">Tranco</a>,
+        <a href="https://openphish.com/">OpenPhish</a>,
+        <a href="https://urlhaus.abuse.ch/">URLhaus (abuse.ch)</a>, and
+        <a href="https://github.com/MetaMask/eth-phishing-detect">MetaMask eth-phishing-detect</a>.
+        These downloads only retrieve public lists and do not send your browsing history.
+      </li>
+      <li>
+        <strong>Optional online reputation lookups (user-controllable in Settings):</strong> When "Online Reputation"
+        is enabled, the local companion engine may query RDAP registries (domain name only),
+        <a href="https://urlscan.io/about-api/">URLScan.io</a> (domain name only),
+        <a href="https://docs.virustotal.com/docs/privacy-policy">VirusTotal</a> (if API key configured — domain name
+        only), and <a href="https://policies.google.com/privacy">Google Safe Browsing</a> (if API key configured — URL
+        with query parameters stripped). Query parameters, URL fragments, private/internal addresses, and rendered page
+        HTML are never transmitted to online reputation providers.
+      </li>
+    </ol>
+
+    <h2>4. Data Sharing</h2>
+    <p>
+      We do <strong>not</strong> sell, rent, trade, or share user data with third parties, advertisers, data brokers,
+      or credit/lending services. We operate no central backend servers that receive your browsing history or scan
+      results.
+    </p>
+
+    <h2>5. Data Retention and User Controls</h2>
+    <ul>
+      <li><strong>Clear extension cache:</strong> Settings &rarr; Data &amp; Privacy &rarr; "Clear cache"</li>
+      <li><strong>Delete scan history:</strong> Dashboard or Settings &rarr; Data &amp; Privacy &rarr; "Clear history"</li>
+      <li><strong>Disable online reputation:</strong> Settings &rarr; Protection &amp; Scanning &rarr; toggle off "Online Reputation"</li>
+      <li><strong>Remove API keys:</strong> Settings &rarr; API Keys &rarr; "Delete"</li>
+      <li><strong>Uninstall cleanly:</strong> Remove the extension in Chrome and run <code>python3 install_native_host.py --uninstall</code></li>
+    </ul>
+
+    <h2>6. Changes to This Policy</h2>
+    <p>
+      If URL Checker's data practices change in future versions, this Privacy Policy will be updated with a new
+      "Last updated" date and reflected in the Chrome Web Store listing before release.
+    </p>
+
+    <h2>7. Contact</h2>
+    <p>
+      For privacy questions or security reports, contact
+      <a href="mailto:leonschwarzebart@gmail.com">leonschwarzebart@gmail.com</a>
+      or open an issue at
+      <a href="https://github.com/rQC2Qm7p7U/url-checker/issues">github.com/rQC2Qm7p7U/url-checker/issues</a>.
+    </p>
+  </main>
+</body>
+</html>
