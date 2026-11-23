@@ -42,6 +42,14 @@
     proceedBtn.textContent = "Открыть один раз";
   }
 
+  if (entry.is_user_blocklist) {
+    proceedBtn.hidden = true;
+    proceedBtn.disabled = true;
+    if (trustBtn) {
+      trustBtn.textContent = "Убрать из чёрного списка и доверять";
+    }
+  }
+
   const safeHttpUrl =
     typeof sanitizeHttpNavUrl === "function" ? sanitizeHttpNavUrl(entry.url || "") : "";
 

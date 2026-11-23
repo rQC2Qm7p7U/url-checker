@@ -64,7 +64,7 @@
   const DOMAIN_LABEL_RE = /^[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?$/;
   const IPV4_RE = /^(?:\d{1,3}\.){3}\d{1,3}$/;
 
-  const PUBLIC_SUFFIX_AND_SHARED_HOSTS = new Set([
+  const MULTI_PART_PUBLIC_SUFFIXES = new Set([
     "co.uk", "org.uk", "me.uk", "gov.uk", "ac.uk", "net.uk", "plc.uk", "ltd.uk",
     "com.au", "net.au", "org.au", "edu.au", "gov.au", "asn.au", "id.au",
     "co.jp", "ne.jp", "or.jp", "ac.jp", "go.jp", "com.br", "net.br", "org.br",
@@ -74,7 +74,10 @@
     "com.tw", "co.kr", "co.nz", "co.za", "com.mx", "com.tr", "com.sg",
     "co.il", "com.ar", "com.pl", "com.hk", "com.my", "com.ph", "com.vn",
     "co.th", "co.id", "com.co", "com.pe", "com.ng", "com.eg", "com.sa", "co.ae",
-    "eu.org", "us.com", "uk.com", "de.com", "ru.com",
+    "eu.org", "us.com", "uk.com", "de.com", "ru.com"
+  ]);
+
+  const SHARED_HOSTING_AND_DDNS_HOSTS = new Set([
     "github.io", "githubusercontent.com", "gitlab.io", "bitbucket.io",
     "vercel.app", "pages.dev", "workers.dev", "netlify.app", "web.app",
     "firebaseapp.com", "ngrok.io", "ngrok-free.app", "trycloudflare.com",
@@ -85,8 +88,13 @@
     "no-ip.org", "zapto.org", "r2.dev", "ipfs.io", "dweb.link"
   ]);
 
+  const PUBLIC_SUFFIX_AND_SHARED_HOSTS = new Set([
+    ...MULTI_PART_PUBLIC_SUFFIXES,
+    ...SHARED_HOSTING_AND_DDNS_HOSTS
+  ]);
+
   const SHORTENER_AND_UGC_HOSTS = new Set([
-    ...PUBLIC_SUFFIX_AND_SHARED_HOSTS,
+    ...SHARED_HOSTING_AND_DDNS_HOSTS,
     "bit.ly", "bitly.com", "t.co", "tinyurl.com", "goo.gl", "ow.ly",
     "is.gd", "v.gd", "buff.ly", "cutt.ly", "rebrand.ly", "shorturl.at",
     "rb.gy", "clck.ru", "vk.cc", "s.id", "lnkd.in", "tiny.cc", "short.io",

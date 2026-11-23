@@ -28,11 +28,17 @@ python3 install_native_host.py --doctor "$@"
 DOCTOR_RC=$?
 
 echo ""
+FINAL_RC=0
 if [ "$INSTALL_RC" -eq 0 ] && [ "$DOCTOR_RC" -eq 0 ]; then
   echo "✅ Готово! Вернитесь в Chrome и нажмите «Проверить подключение»."
 else
   echo "⚠️  Завершено с кодами: install=$INSTALL_RC, doctor=$DOCTOR_RC."
+  if [ "$INSTALL_RC" -ne 0 ]; then
+    FINAL_RC="$INSTALL_RC"
+  else
+    FINAL_RC="$DOCTOR_RC"
+  fi
 fi
 echo ""
 read -r -p "Нажмите Enter, чтобы закрыть окно..."
-exit "$DOCTOR_RC"
+exit "$FINAL_RC"

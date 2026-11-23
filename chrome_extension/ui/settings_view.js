@@ -47,7 +47,7 @@
         showDoctorHint: false,
       };
     }
-    if (lower.includes("not found")) {
+    if (lower.includes("not found") || lower.includes("не зарегистрирован")) {
       return {
         code: "not_found",
         title: "Native Host не зарегистрирован",

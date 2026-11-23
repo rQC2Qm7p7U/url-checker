@@ -551,6 +551,7 @@ async function performScanWithFallback(
         engine_mode: rawReport?.engine_mode || "deep"
       };
       await markNativeAvailable();
+      await maybeInitialMergeSyncUserRules();
 
       if (!renderedHtml) {
         await setCachedExtensionReport(url, report);
@@ -589,6 +590,9 @@ async function createWarningEntry(targetUrl, report, actionMode = "hard_block") 
   const topFindings = Array.isArray(report?.findings)
     ? report.findings.slice(0, 3).map((f) => String(f?.title || "").slice(0, 140)).filter(Boolean)
     : [];
+  const isUserBlocklist =
+    Array.isArray(report?.findings) &&
+    report.findings.some((f) => f?.id === "USER_BLOCKLIST_MATCH");
   await withStorageLock("warningPayloads", async () => {
     const { warningPayloads = {} } = await chrome.storage.session.get("warningPayloads");
     warningPayloads[warningId] = {
@@ -599,6 +603,7 @@ async function createWarningEntry(targetUrl, report, actionMode = "hard_block") 
       scan_id: report.scan_id,
       engine_mode: report.engine_mode || "deep",
       action_mode: actionMode,
+      is_user_blocklist: isUserBlocklist,
       top_findings: topFindings,
       createdAt: Date.now()
     };
@@ -935,6 +940,9 @@ async function handleNativeCallWithFallback(action, payload = {}) {
       const data = await sendNativeRequest("health", {});
       await markNativeAvailable();
       await maybeInitialMergeSyncUserRules();
+      if (forceReconnect) {
+        void syncPreemptiveDnrRules();
+      }
       return { ...data, engine_mode: "deep" };
     } catch (err) {
       if (err?.isNativeUnavailable === true) {
@@ -1213,8 +1221,10 @@ chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
         const nextAllow = effective.allowlist_domains.includes(host)
           ? effective.allowlist_domains
           : [...effective.allowlist_domains, host].slice(-USER_RULES_LIMITS.allowlist_domains);
-        // Удаляем домен (и любые точные/родительские совпадения, если совпадает) из blocklist_domains
-        const nextBlock = effective.blocklist_domains.filter((d) => d !== host);
+        // Удаляем домен и любые родительские правила из blocklist_domains (иначе blocklist > allowlist снова заблокирует хост)
+        const nextBlock = effective.blocklist_domains.filter(
+          (d) => !(host === d || host.endsWith(`.${d}`))
+        );
         const nextPayload = {
           schema_version: 1,
           allowlist_domains: nextAllow,

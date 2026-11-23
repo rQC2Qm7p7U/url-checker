@@ -1251,3 +1251,145 @@ test("settings_view.js: reconnectDeepEngine calls health with force_reconnect: t
   assert.equal(reconnectBtn.disabled, false);
   assert.ok(toasts.some((t) => t.includes("Deep Engine подключён")));
 });
+
+test("ext_utils.js: normalizeUserRuleDomain allows multi-part public suffixes for brands while blocking UGC/shorteners", () => {
+  assert.equal(utils.normalizeUserRuleDomain("mybank.co.uk", { forBrand: true }), "mybank.co.uk");
+  assert.equal(utils.normalizeUserRuleDomain("company.com.ua", { forBrand: true }), "company.com.ua");
+  assert.equal(utils.normalizeUserRuleDomain("corp.com.ru", { forBrand: true }), "corp.com.ru");
+
+  assert.throws(() => utils.normalizeUserRuleDomain("co.uk", { forBrand: true }), /публичный суффикс/i);
+  assert.throws(() => utils.normalizeUserRuleDomain("com.ua", { forBrand: false }), /публичный суффикс/i);
+  assert.throws(() => utils.normalizeUserRuleDomain("evil.github.io", { forBrand: true }), /UGC\/сокращателям/i);
+  assert.throws(() => utils.normalizeUserRuleDomain("foo.duckdns.org", { forBrand: true }), /UGC\/сокращателям/i);
+  assert.throws(() => utils.normalizeUserRuleDomain("bit.ly", { forBrand: true }), /UGC\/сокращателям/i);
+});
+
+test("background.js: URL_CHECKER_TRUST_DOMAIN removes parent blocklist rule and warningPayload marks is_user_blocklist", async () => {
+  const h = createBackgroundHarness({
+    initialLocal: {
+      autoGuardEnabled: true,
+      userRules: {
+        schema_version: 1,
+        updated_at: 1763940000,
+        synced: false,
+        allowlist_domains: [],
+        blocklist_domains: ["blocked-parent.xyz", "unrelated.xyz"],
+        custom_brands: {}
+      }
+    },
+    failNative: true
+  });
+
+  await h.listeners.onBeforeNavigate[0]({
+    frameId: 0,
+    tabId: 77,
+    url: "https://sub.blocked-parent.xyz/login"
+  });
+  const payloadEntries = Object.values(h.sessionStore.warningPayloads || {});
+  assert.equal(payloadEntries.length, 1);
+  assert.equal(payloadEntries[0].is_user_blocklist, true);
+
+  const warningSender = { id: h.EXT_ID, url: `chrome-extension://${h.EXT_ID}/warning.html?id=1` };
+  const trustResp = await new Promise((resolve) => {
+    h.listeners.onMessage[0](
+      { type: "URL_CHECKER_TRUST_DOMAIN", url: "https://sub.blocked-parent.xyz/login" },
+      warningSender,
+      resolve
+    );
+  });
+  assert.equal(trustResp.ok, true);
+  assert.ok(h.localStore.userRules.allowlist_domains.includes("sub.blocked-parent.xyz"));
+  assert.ok(!h.localStore.userRules.blocklist_domains.includes("blocked-parent.xyz"));
+  assert.ok(h.localStore.userRules.blocklist_domains.includes("unrelated.xyz"));
+});
+
+test("background.js: scan triggers Initial Merge Sync and health force_reconnect triggers preemptive DNR sync", async () => {
+  const h = createBackgroundHarness({
+    initialLocal: {
+      autoGuardEnabled: true,
+      userRules: {
+        schema_version: 1,
+        updated_at: 1763940000,
+        synced: false,
+        allowlist_domains: ["local-only.example"],
+        blocklist_domains: [],
+        custom_brands: {}
+      }
+    },
+    nativeHandler: (msg) => {
+      if (msg.action === "scan") {
+        return {
+          id: msg.id,
+          ok: true,
+          data: {
+            scan_id: "deep-1",
+            target_url: msg.payload.url,
+            final_url: msg.payload.url,
+            verdict: "SAFE",
+            risk_score: 0,
+            recommended_action: "allow",
+            findings: [],
+            network: {},
+            dom_stats: {}
+          }
+        };
+      }
+      if (msg.action === "import_user_rules") {
+        return {
+          id: msg.id,
+          ok: true,
+          data: {
+            rules: {
+              schema_version: 1,
+              updated_at: 1763950000,
+              allowlist_domains: ["local-only.example"],
+              blocklist_domains: [],
+              custom_brands: {}
+            },
+            summary: { mode: "merge", added_allowlist: 1, added_blocklist: 0, added_brands: 0, skipped_invalid: [] }
+          }
+        };
+      }
+      if (msg.action === "health") {
+        return { id: msg.id, ok: true, data: { status: "ok", version: "3.7.0", capabilities: { feeds: {} } } };
+      }
+      if (msg.action === "dnr_blocklist") {
+        return { id: msg.id, ok: true, data: { domains: ["feed-evil.xyz"] } };
+      }
+      return { id: msg.id, ok: true, data: {} };
+    }
+  });
+
+  const dashSender = { id: h.EXT_ID, url: `chrome-extension://${h.EXT_ID}/dashboard.html` };
+  const scanRes = await new Promise((resolve) => {
+    h.listeners.onMessage[0](
+      { type: "URL_CHECKER_NATIVE_CALL", action: "scan", payload: { url: "https://example.org/" } },
+      dashSender,
+      resolve
+    );
+  });
+  assert.equal(scanRes.ok, true);
+  assert.ok(h.nativeCalls.some((c) => c.action === "import_user_rules"));
+  assert.equal(h.localStore.userRules.synced, true);
+
+  const healthRes = await new Promise((resolve) => {
+    h.listeners.onMessage[0](
+      { type: "URL_CHECKER_NATIVE_CALL", action: "health", payload: { force_reconnect: true } },
+      dashSender,
+      resolve
+    );
+  });
+  assert.equal(healthRes.ok, true);
+  await new Promise((r) => setTimeout(r, 10));
+  assert.ok(h.nativeCalls.some((c) => c.action === "dnr_blocklist"));
+  assert.ok(Array.from(h.dynamicRules.values()).some((r) => r.id >= 500000 && r.id < 600000));
+});
+
+test("settings_view.js: classifyNativeHostError recognizes translated Russian not-found message from native_client.js", () => {
+  const { classifyNativeHostError } = loadSettingsViewModule();
+  const res = classifyNativeHostError(
+    "Native Host не зарегистрирован. Выполните один раз: python3 install_native_host.py abcdefghijklmnopabcdefghijklmnop"
+  );
+  assert.equal(res.code, "not_found");
+  assert.equal(res.showDoctorHint, false);
+});
