@@ -2,7 +2,10 @@
 <html lang="ru">
 <head>
   <meta charset="utf-8">
+  <meta name="color-scheme" content="light dark">
+  <script src="ui/theme.js"></script>
   <title>URL Checker</title>
+  <link rel="stylesheet" href="styles/tokens.css">
   <link rel="stylesheet" href="popup.css">
 </head>
 <body>
@@ -15,6 +18,10 @@
       </div>
     </div>
     <div class="header-actions">
+      <button type="button" class="theme-toggle-btn popup-theme-btn" data-theme-toggle title="Переключить тему оформления">
+        <span class="theme-option-dark"><span aria-hidden="true">🌙</span><span class="sr-only">Переключить на тёмную тему</span></span>
+        <span class="theme-option-light"><span aria-hidden="true">☀️</span><span class="sr-only">Переключить на светлую тему</span></span>
+      </button>
       <button id="openSettingsBtn" type="button" class="icon-btn" title="Открыть настройки" aria-label="Открыть настройки">
         ⚙️
       </button>

@@ -3,6 +3,8 @@
 <head>
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1">
+  <meta name="color-scheme" content="light dark">
+  <script src="ui/theme.js"></script>
   <title>URL Checker — Проверка ссылок</title>
   <link rel="stylesheet" href="styles/tokens.css">
   <link rel="stylesheet" href="dashboard.css">
@@ -23,6 +25,10 @@
           <span class="status-dot" aria-hidden="true"></span>
           <span id="apiStatusText">Подключение...</span>
         </div>
+        <button type="button" class="theme-toggle-btn" data-theme-toggle title="Переключить тему оформления">
+          <span class="theme-option-dark"><span aria-hidden="true">🌙</span><span class="sr-only">Переключить на тёмную тему</span></span>
+          <span class="theme-option-light"><span aria-hidden="true">☀️</span><span class="sr-only">Переключить на светлую тему</span></span>
+        </button>
         <button type="button" id="openSettingsBtn" class="btn btn-secondary btn-sm">
           ⚙️ Настройки
         </button>

@@ -3,6 +3,8 @@
 <head>
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1">
+  <meta name="color-scheme" content="light dark">
+  <script src="/theme.js"></script>
   <title>URL Checker v3.7 — Аналитическая панель проверки ссылок</title>
   <link rel="stylesheet" href="/styles.css">
 </head>
@@ -30,6 +32,10 @@
           <button id="logoutBtn" type="button" class="btn btn-ghost btn-sm" hidden title="Завершить текущую HttpOnly-сессию">Выйти</button>
           <button id="rotateTokenBtn" type="button" class="btn btn-ghost btn-sm" title="Сгенерировать новый токен и сбросить старые сессии">🔄 Ротация</button>
         </div>
+        <button type="button" class="theme-toggle-btn" data-theme-toggle title="Переключить тему оформления">
+          <span class="theme-option-dark"><span aria-hidden="true">🌙</span><span class="sr-only">Переключить на тёмную тему</span></span>
+          <span class="theme-option-light"><span aria-hidden="true">☀️</span><span class="sr-only">Переключить на светлую тему</span></span>
+        </button>
         <a href="/demo/safe-page" target="_blank" rel="noopener noreferrer" class="btn btn-secondary">
           🧪 Полигон ссылок
         </a>
