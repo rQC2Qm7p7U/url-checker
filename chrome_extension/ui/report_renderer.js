@@ -124,6 +124,9 @@
       els.reportTargetUrl.textContent = report.target_url;
 
       els.trustFacts.replaceChildren();
+      if (report.engine_mode === "lite") {
+        addFactPill("⚡ Lite-анализ в браузере", "neutral");
+      }
       if (report.network.is_trusted_domain) {
         addFactPill("✅ Известный официальный сайт", "good");
       }
@@ -173,7 +176,14 @@
         els.findingsHeading.textContent = "Результаты проверки";
         const okMsg = document.createElement("p");
         okMsg.className = "muted";
-        okMsg.textContent = "Никаких подозрительных элементов, скрытых скриптов или попыток обмана не найдено.";
+        const domCheck = Array.isArray(report.checks)
+          ? report.checks.find((c) => c.id === "dom_content")
+          : null;
+        if (domCheck && domCheck.status === "skipped") {
+          okMsg.textContent = "Признаков подделки в URL не найдено; содержимое страницы не проверялось.";
+        } else {
+          okMsg.textContent = "Никаких подозрительных элементов, скрытых скриптов или попыток обмана не найдено.";
+        }
         els.findingsList.appendChild(okMsg);
       } else {
         els.findingsHeading.textContent = `На что обратить внимание (${report.findings.length})`;

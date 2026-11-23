@@ -224,16 +224,64 @@
     return resp.data;
   }
 
+  function isLiteMode() {
+    return lastHealthInfo?.engine_mode === "lite";
+  }
+
   function showSetupHint(errMsg) {
     setupBanner.hidden = false;
+    setupBanner.dataset.tone = "warn";
     setupBanner.textContent =
       `${errMsg} — Выполните один раз в терминале: python3 install_native_host.py ${chrome.runtime.id}`;
     apiStatusBadge.dataset.state = "error";
     apiStatusText.textContent = "Требуется настройка";
   }
 
+  function showLiteBanner(brandsCount = 0) {
+    setupBanner.hidden = false;
+    setupBanner.dataset.tone = "lite";
+    setupBanner.replaceChildren();
+
+    const textWrap = document.createElement("span");
+    textWrap.className = "setup-banner-text";
+    textWrap.textContent =
+      `⚡ Активен автономный Lite-режим (в браузере, встроенные бренды: ${brandsCount}). ` +
+      `Для RDAP, фидов угроз и песочницы Playwright подключите Deep Engine.`;
+
+    const reconnectBtn = document.createElement("button");
+    reconnectBtn.type = "button";
+    reconnectBtn.className = "btn btn-secondary btn-sm";
+    reconnectBtn.textContent = "Переподключить Deep Engine";
+    reconnectBtn.addEventListener("click", async () => {
+      reconnectBtn.disabled = true;
+      reconnectBtn.textContent = "Подключение...";
+      try {
+        const h = await callNative("health", { force_reconnect: true });
+        if (h?.engine_mode === "deep") {
+          showSettingsToast("✓ Deep Engine подключён");
+          await refreshHealth();
+          await refreshApiKeysStatus();
+          await loadDemos();
+          await loadHistory();
+          await loadMetrics();
+        } else {
+          showSettingsToast("Deep Engine не найден. Установите Native Host.");
+          reconnectBtn.disabled = false;
+          reconnectBtn.textContent = "Переподключить Deep Engine";
+        }
+      } catch (_err) {
+        showSettingsToast("Не удалось подключиться к Deep Engine");
+        reconnectBtn.disabled = false;
+        reconnectBtn.textContent = "Переподключить Deep Engine";
+      }
+    });
+
+    setupBanner.append(textWrap, reconnectBtn);
+  }
+
   function hideSetupHint() {
     setupBanner.hidden = true;
+    delete setupBanner.dataset.tone;
   }
 
   function updateFeedProgressUI(feeds) {
@@ -348,7 +396,33 @@
     try {
       const h = await callNative("health");
       lastHealthInfo = h;
+
+      if (h?.engine_mode === "lite") {
+        feedProgressBanner.hidden = true;
+        apiStatusBadge.dataset.state = "lite";
+        apiStatusText.textContent = "Lite-режим";
+        apiStatusBadge.title =
+          `Автономный Lite-анализ в браузере • Встроенные бренды: ${h.brands_count || 0} • ` +
+          `Фиды и Playwright требуют Deep Engine`;
+        showLiteBanner(h.brands_count || 0);
+        if (modeDeep?.parentElement) {
+          modeDeep.parentElement.title = "Требуется Deep Engine (Playwright)";
+        }
+        if (deepRescanBtn) {
+          deepRescanBtn.title = "Требуется Deep Engine (Playwright)";
+        }
+        renderSettingsFeedsAndSystem();
+        return;
+      }
+
       hideSetupHint();
+      if (modeDeep?.parentElement) {
+        modeDeep.parentElement.title =
+          "Глубокая проверка в изолированном браузере Chromium без использования кэша";
+      }
+      if (deepRescanBtn) {
+        deepRescanBtn.title = "Запустить глубокий анализ в Chromium";
+      }
 
       const caps = h.capabilities || {};
       const feeds = caps.feeds || {};
@@ -486,6 +560,21 @@
     try {
       const m = await callNative("metrics");
       telemetrySummary.replaceChildren();
+
+      if (m?.engine_mode === "lite" || isLiteMode()) {
+        const brandsCount = m?.brands_count || lastHealthInfo?.brands_count || 0;
+        const liteRows = [
+          `Режим: Lite (встроенные бренды: ${brandsCount}) • Фиды и Playwright требуют Deep Engine`,
+          `Проверок в локальной истории: ${m?.total_scans ?? 0}`,
+          `Среднее время ответа: ${m?.avg_duration_ms ?? 0} мс`,
+        ];
+        for (const text of liteRows) {
+          const div = document.createElement("div");
+          div.textContent = text;
+          telemetrySummary.appendChild(div);
+        }
+        return;
+      }
 
       const caps = lastHealthInfo?.capabilities || {};
       const feeds = caps.feeds || {};
@@ -754,8 +843,25 @@
     }
   });
 
-  deepRescanBtn.addEventListener("click", () => {
-    if (currentReport?.target_url) runScan(currentReport.target_url, true);
+  deepRescanBtn.addEventListener("click", async () => {
+    if (!currentReport?.target_url) return;
+    if (isLiteMode()) {
+      try {
+        const h = await callNative("health", { force_reconnect: true });
+        if (h?.engine_mode === "deep") {
+          await refreshHealth();
+          await runScan(currentReport.target_url, true);
+          return;
+        }
+      } catch (_err) {
+        // Still unavailable
+      }
+      showSettingsToast(
+        `Требуется Deep Engine (Playwright). Выполните: python3 install_native_host.py ${chrome.runtime.id}`
+      );
+      return;
+    }
+    runScan(currentReport.target_url, true);
   });
 
   copyReportBtn.addEventListener("click", async () => {

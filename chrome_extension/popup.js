@@ -15,6 +15,7 @@ const findingsContainer = document.getElementById("findingsContainer");
 const openFullReportBtn = document.getElementById("openFullReportBtn");
 
 let currentReportScanId = null;
+let currentEngineMode = "deep";
 
 function showStatus(text) {
   statusBanner.hidden = false;
@@ -42,7 +43,15 @@ function renderPopupReport(report) {
   scoreBadge.dataset.verdict = report.verdict;
   scoreBadge.textContent = `${report.risk_score} / 100`;
 
-  verdictLabel.textContent = POPUP_VERDICT_LABELS[report.verdict] || report.verdict;
+  verdictLabel.replaceChildren();
+  verdictLabel.append(document.createTextNode(POPUP_VERDICT_LABELS[report.verdict] || report.verdict));
+  const modeBadge = document.createElement("span");
+  const isLite = report.engine_mode === "lite";
+  modeBadge.className = "engine-mode-badge";
+  modeBadge.dataset.mode = isLite ? "lite" : "deep";
+  modeBadge.textContent = isLite ? "Lite" : "Deep";
+  verdictLabel.appendChild(modeBadge);
+
   scannedUrlText.textContent = report.final_url || report.target_url;
   summaryText.textContent = report.summary;
 
@@ -70,6 +79,28 @@ async function checkNativeHostStatus() {
     payload: {}
   });
   if (resp?.ok) {
+    if (resp.data?.engine_mode === "lite") {
+      currentEngineMode = "lite";
+      hostStatusBar.dataset.state = "lite";
+      hostStatusBar.replaceChildren();
+
+      const labelSpan = document.createElement("span");
+      labelSpan.textContent = "● Lite-режим (в браузере)";
+
+      const linkBtn = document.createElement("button");
+      linkBtn.type = "button";
+      linkBtn.className = "host-status-link";
+      linkBtn.textContent = "Подключить Deep →";
+      linkBtn.addEventListener("click", async () => {
+        await chrome.tabs.create({ url: chrome.runtime.getURL("dashboard.html#settings") });
+      });
+
+      hostStatusBar.append(labelSpan, linkBtn);
+      hostStatusBar.title = `Автономный анализ в браузере (брендов: ${resp.data?.brands_count || 0}). Для RDAP, фидов и Playwright подключите Deep Engine.`;
+      return;
+    }
+
+    currentEngineMode = "deep";
     const caps = resp.data?.capabilities || {};
     const feeds = caps.feeds || {};
     const trancoPart = feeds.tranco_count ? ` • Tranco ${Math.round(feeds.tranco_count / 1000)}k` : "";
@@ -77,6 +108,7 @@ async function checkNativeHostStatus() {
     hostStatusBar.textContent = `● Защита активна${trancoPart}`;
     hostStatusBar.title = `DNS: ${caps.aiodns ? "aiodns" : "stdlib"} • Chromium: ${caps.playwright ? "активен" : "не установлен"}`;
   } else {
+    currentEngineMode = "lite";
     hostStatusBar.dataset.state = "error";
     hostStatusBar.textContent = `⚠️ Выполните 1 раз: python3 install_native_host.py ${chrome.runtime.id}`;
   }
@@ -84,7 +116,11 @@ async function checkNativeHostStatus() {
 
 async function triggerScan(url, renderedHtml = null, forceRescan = true, tabId = null) {
   resultSection.hidden = true;
-  showStatus("Выполняется глубокий анализ ссылки и контента...");
+  showStatus(
+    currentEngineMode === "lite"
+      ? "Выполняется локальная проверка..."
+      : "Выполняется глубокий анализ ссылки и контента..."
+  );
 
   const response = await chrome.runtime.sendMessage({
     type: "URL_CHECKER_RUN_SCAN",

@@ -348,6 +348,62 @@ h1 {
   background: var(--safe-bg);
 }
 
+.host-status[data-state="lite"] {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  border-color: var(--accent-border);
+  color: var(--accent-text);
+  background: var(--accent-soft);
+  word-break: normal;
+}
+
+.host-status-link {
+  background: transparent;
+  border: none;
+  padding: 0;
+  font: inherit;
+  font-size: 11px;
+  font-weight: 700;
+  color: var(--accent-text);
+  cursor: pointer;
+  text-decoration: underline;
+  text-underline-offset: 2px;
+  flex-shrink: 0;
+}
+
+.host-status-link:hover {
+  opacity: 0.85;
+}
+
+.engine-mode-badge {
+  display: inline-flex;
+  align-items: center;
+  margin-left: 6px;
+  padding: 1px 6px;
+  border-radius: 999px;
+  font-size: 10px;
+  font-weight: 700;
+  letter-spacing: 0.02em;
+  vertical-align: middle;
+  border: 1px solid var(--glass-border);
+  background: var(--glass-bg-soft);
+  color: var(--text-soft);
+}
+
+.engine-mode-badge[data-mode="lite"] {
+  border-color: var(--accent-border);
+  background: var(--accent-soft);
+  color: var(--accent-text);
+}
+
+.engine-mode-badge[data-mode="deep"] {
+  border-color: var(--safe-border);
+  background: var(--safe-bg);
+  color: var(--safe-text);
+}
+
 .host-status[data-state="error"] {
   border-color: var(--suspicious-border);
   color: var(--suspicious-text);

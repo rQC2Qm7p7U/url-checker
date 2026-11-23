@@ -282,7 +282,12 @@
       const extVer = chrome.runtime.getManifest?.().version || "";
       const engVer = lastHealthInfo?.version || extVer;
       if (els.settingsVersionText) {
-        els.settingsVersionText.textContent = `Движок v${engVer} • Расширение v${extVer} (Native Messaging)`;
+        if (lastHealthInfo?.engine_mode === "lite") {
+          els.settingsVersionText.textContent =
+            `Lite-режим (в браузере, брендов: ${lastHealthInfo?.brands_count || 0}) • Расширение v${extVer}`;
+        } else {
+          els.settingsVersionText.textContent = `Движок v${engVer} • Расширение v${extVer} (Native Messaging)`;
+        }
       }
       els.settingsDataDirText.textContent = feeds.data_dir || "~/Library/Application Support/URLChecker/data";
     }
