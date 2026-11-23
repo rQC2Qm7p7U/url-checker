@@ -127,6 +127,24 @@ async def handle_native_request(msg: dict[str, Any]) -> dict[str, Any]:
         if action == "clear_history":
             return {"id": req_id, "ok": True, "data": default_scanner_service.clear_history()}
 
+        if action == "get_user_rules":
+            return {"id": req_id, "ok": True, "data": default_scanner_service.get_user_rules()}
+
+        if action == "save_user_rules":
+            return {"id": req_id, "ok": True, "data": default_scanner_service.save_user_rules(payload)}
+
+        if action == "import_user_rules":
+            mode = str(payload.get("mode", "merge")).strip().lower()
+            rules_payload = payload.get("rules") if "rules" in payload else payload
+            return {
+                "id": req_id,
+                "ok": True,
+                "data": default_scanner_service.import_user_rules(rules_payload, mode=mode),
+            }
+
+        if action == "export_user_rules":
+            return {"id": req_id, "ok": True, "data": default_scanner_service.export_user_rules()}
+
         if action == "get_scan":
             scan_id = str(payload.get("scan_id", "")).strip()
             if not scan_id:

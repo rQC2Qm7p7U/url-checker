@@ -16,6 +16,7 @@ from backend.metrics import metrics_registry
 from backend.models import ScanRequest
 from backend.scanner.engine import SCAN_SEMAPHORE
 from backend.server.async_bridge import run_async_task
+from backend.user_rules import MAX_IMPORT_BYTES
 from backend.server.security import (
     DASHBOARD_CSP,
     SESSION_COOKIE_NAME,
@@ -182,6 +183,14 @@ class UrlCheckerHTTPRequestHandler(BaseHTTPRequestHandler):
             self._send_json(200, default_scanner_service.list_demos())
             return
 
+        if path == "/api/v1/user-rules":
+            self._send_json(200, default_scanner_service.get_user_rules())
+            return
+
+        if path == "/api/v1/user-rules/export":
+            self._send_json(200, default_scanner_service.export_user_rules())
+            return
+
         if path == "/api/v1/history":
             qs = urllib.parse.parse_qs(parsed.query)
             raw_limit = qs.get("limit", ["25"])[0]
@@ -320,6 +329,63 @@ class UrlCheckerHTTPRequestHandler(BaseHTTPRequestHandler):
         finally:
             SCAN_SEMAPHORE.release()
 
+    def _read_json_body(self, max_bytes: int) -> Optional[dict]:
+        try:
+            length = int(self.headers.get("Content-Length", "0"))
+        except ValueError:
+            self._send_json(400, {"detail": "Некорректный заголовок Content-Length."})
+            return None
+
+        if length <= 0:
+            self._send_json(400, {"detail": "Пустое тело запроса."})
+            return None
+        if length > max_bytes:
+            self._send_json(413, {"detail": f"Размер тела запроса превышает лимит {max_bytes // 1024} КБ."})
+            return None
+
+        try:
+            raw_body = self.rfile.read(length)
+        except TimeoutError:
+            self._send_json(408, {"detail": "Превышено время чтения тела запроса."})
+            return None
+        except OSError:
+            self._send_json(400, {"detail": "Ошибка чтения тела запроса."})
+            return None
+
+        try:
+            payload = json.loads(raw_body.decode("utf-8"))
+        except (UnicodeDecodeError, json.JSONDecodeError):
+            self._send_json(400, {"detail": "Тело запроса должно быть валидным JSON."})
+            return None
+
+        if not isinstance(payload, dict):
+            self._send_json(400, {"detail": "JSON-запрос должен быть объектом."})
+            return None
+        return payload
+
+    def _handle_user_rules_save(self) -> None:
+        payload = self._read_json_body(MAX_IMPORT_BYTES)
+        if payload is None:
+            return
+        try:
+            saved = default_scanner_service.save_user_rules(payload)
+            self._send_json(200, saved)
+        except ValueError as exc:
+            self._send_json(400, {"detail": str(exc)})
+
+    def _handle_user_rules_import(self, query_string: str) -> None:
+        payload = self._read_json_body(MAX_IMPORT_BYTES)
+        if payload is None:
+            return
+        qs = urllib.parse.parse_qs(query_string)
+        mode = str(payload.get("mode") or qs.get("mode", ["merge"])[0]).strip().lower()
+        rules_payload = payload.get("rules") if "rules" in payload else payload
+        try:
+            result = default_scanner_service.import_user_rules(rules_payload, mode=mode)
+            self._send_json(200, result)
+        except ValueError as exc:
+            self._send_json(400, {"detail": str(exc)})
+
     def do_POST(self) -> None:
         parsed = urllib.parse.urlsplit(self.path)
         if not self._enforce_security(parsed.path, "POST"):
@@ -345,6 +411,14 @@ class UrlCheckerHTTPRequestHandler(BaseHTTPRequestHandler):
 
         if parsed.path == "/api/v1/scan":
             self._handle_scan_post()
+            return
+
+        if parsed.path == "/api/v1/user-rules":
+            self._handle_user_rules_save()
+            return
+
+        if parsed.path == "/api/v1/user-rules/import":
+            self._handle_user_rules_import(parsed.query)
             return
 
         self._send_json(404, {"detail": "Эндпоинт не найден"})

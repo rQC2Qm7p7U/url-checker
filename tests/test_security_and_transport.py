@@ -959,6 +959,174 @@ class TestSecurityAndTransport(unittest.TestCase):
                 for forbidden in ("CHROMEWEBSTORE.md", "PRIVACY_POLICY.md", "README.md", ".DS_Store"):
                     self.assertNotIn(forbidden, names)
 
+    def test_user_rules_http_api_and_native_rpc(self) -> None:
+        import io
+        import json
+        from unittest.mock import patch
+        from backend.native_host import handle_native_request
+        from backend.server.http_server import UrlCheckerHTTPRequestHandler
+        from backend.server.security import get_api_token
+        from backend.user_rules import MAX_IMPORT_BYTES, UserRulesStore
+
+        class _DummyHandler(UrlCheckerHTTPRequestHandler):
+            def __init__(self, path: str, headers_dict: dict[str, str], body: bytes = b"") -> None:
+                self.path = path
+                self.headers = headers_dict  # type: ignore[assignment]
+                self.client_address = ("127.0.0.1", 55555)
+                self.sent_status = 0
+                self.sent_headers: dict[str, str] = {}
+                self.rfile = io.BytesIO(body)
+                self.wfile = io.BytesIO()
+
+            def send_response(self, code: int, message=None) -> None:
+                self.sent_status = code
+
+            def send_header(self, keyword: str, value: str) -> None:
+                self.sent_headers[keyword.lower()] = value
+
+            def end_headers(self) -> None:
+                return
+
+        token = get_api_token()
+        auth_headers = {
+            "Host": "127.0.0.1:8000",
+            "Origin": "http://127.0.0.1:8000",
+            "Sec-Fetch-Site": "same-origin",
+            "X-Scanner-Token": token,
+        }
+
+        with tempfile.TemporaryDirectory() as tmpdir:
+            isolated_store = UserRulesStore(file_path=Path(tmpdir) / "user_rules.json")
+            with patch("backend.app_service.user_rules", isolated_store):
+                # 1) Без авторизации и с чужим Origin / Sec-Fetch-Site — отказ
+                h_unauth = _DummyHandler("/api/v1/user-rules", {"Host": "127.0.0.1:8000"})
+                h_unauth.do_GET()
+                self.assertIn(h_unauth.sent_status, (401, 403))
+
+                h_bad_origin = _DummyHandler(
+                    "/api/v1/user-rules",
+                    {
+                        "Host": "127.0.0.1:8000",
+                        "Origin": "https://evil.example",
+                        "Sec-Fetch-Site": "cross-site",
+                        "X-Scanner-Token": token,
+                    },
+                )
+                h_bad_origin.do_GET()
+                self.assertEqual(h_bad_origin.sent_status, 403)
+
+                # 2) POST /api/v1/user-rules (сохранение) + Cache-Control: no-store
+                save_body = json.dumps(
+                    {
+                        "allowlist_domains": ["intranet.company.example"],
+                        "blocklist_domains": ["scam.example"],
+                        "custom_brands": {"mycorp": ["mycorp.io"]},
+                    }
+                ).encode("utf-8")
+                h_save = _DummyHandler(
+                    "/api/v1/user-rules",
+                    {**auth_headers, "Content-Length": str(len(save_body))},
+                    body=save_body,
+                )
+                h_save.do_POST()
+                self.assertEqual(h_save.sent_status, 200)
+                self.assertEqual(h_save.sent_headers.get("cache-control"), "no-store")
+                saved_json = json.loads(h_save.wfile.getvalue().decode("utf-8"))
+                self.assertEqual(saved_json["allowlist_domains"], ["intranet.company.example"])
+                self.assertEqual(saved_json["blocklist_domains"], ["scam.example"])
+
+                # 3) GET /api/v1/user-rules
+                h_get = _DummyHandler("/api/v1/user-rules", auth_headers)
+                h_get.do_GET()
+                self.assertEqual(h_get.sent_status, 200)
+                self.assertEqual(h_get.sent_headers.get("cache-control"), "no-store")
+                got_json = json.loads(h_get.wfile.getvalue().decode("utf-8"))
+                self.assertEqual(got_json["custom_brands"], {"mycorp": ["mycorp.io"]})
+
+                # 4) POST /api/v1/user-rules/import (merge)
+                imp_body = json.dumps(
+                    {
+                        "mode": "merge",
+                        "rules": {
+                            "schema_version": 1,
+                            "blocklist_domains": ["new-bad.example"],
+                            "allowlist_domains": ["com"],
+                        },
+                    }
+                ).encode("utf-8")
+                h_imp = _DummyHandler(
+                    "/api/v1/user-rules/import",
+                    {**auth_headers, "Content-Length": str(len(imp_body))},
+                    body=imp_body,
+                )
+                h_imp.do_POST()
+                self.assertEqual(h_imp.sent_status, 200)
+                imp_json = json.loads(h_imp.wfile.getvalue().decode("utf-8"))
+                self.assertEqual(imp_json["rules"]["blocklist_domains"], ["new-bad.example", "scam.example"])
+                self.assertEqual(imp_json["summary"]["added_blocklist"], 1)
+                self.assertEqual(len(imp_json["summary"]["skipped_invalid"]), 1)
+
+                # 5) Превышение лимита 256 КБ -> 413
+                h_big = _DummyHandler(
+                    "/api/v1/user-rules/import",
+                    {**auth_headers, "Content-Length": str(MAX_IMPORT_BYTES + 10)},
+                    body=b"{}",
+                )
+                h_big.do_POST()
+                self.assertEqual(h_big.sent_status, 413)
+
+                # 6) GET /api/v1/user-rules/export
+                h_exp = _DummyHandler("/api/v1/user-rules/export", auth_headers)
+                h_exp.do_GET()
+                self.assertEqual(h_exp.sent_status, 200)
+                exp_json = json.loads(h_exp.wfile.getvalue().decode("utf-8"))
+                self.assertEqual(exp_json["schema_version"], 1)
+                self.assertIn("exported_at", exp_json)
+                self.assertNotIn("token", exp_json)
+
+                # 7) Native Host RPC: get_user_rules, save_user_rules, import_user_rules, export_user_rules
+                rpc_get = asyncio.run(handle_native_request({"id": "ur-1", "action": "get_user_rules"}))
+                self.assertTrue(rpc_get["ok"])
+                self.assertEqual(rpc_get["data"]["custom_brands"], {"mycorp": ["mycorp.io"]})
+
+                rpc_save = asyncio.run(
+                    handle_native_request(
+                        {
+                            "id": "ur-2",
+                            "action": "save_user_rules",
+                            "payload": {
+                                "allowlist_domains": ["trusted.example"],
+                                "blocklist_domains": ["blocked.example"],
+                                "custom_brands": {"acme": ["acme.org"]},
+                            },
+                        }
+                    )
+                )
+                self.assertTrue(rpc_save["ok"])
+                self.assertEqual(rpc_save["data"]["allowlist_domains"], ["trusted.example"])
+
+                rpc_imp = asyncio.run(
+                    handle_native_request(
+                        {
+                            "id": "ur-3",
+                            "action": "import_user_rules",
+                            "payload": {
+                                "mode": "merge",
+                                "rules": {"blocklist_domains": ["extra-bad.example"]},
+                            },
+                        }
+                    )
+                )
+                self.assertTrue(rpc_imp["ok"])
+                self.assertEqual(
+                    rpc_imp["data"]["rules"]["blocklist_domains"],
+                    ["blocked.example", "extra-bad.example"],
+                )
+
+                rpc_exp = asyncio.run(handle_native_request({"id": "ur-4", "action": "export_user_rules"}))
+                self.assertTrue(rpc_exp["ok"])
+                self.assertEqual(rpc_exp["data"]["custom_brands"], {"acme": ["acme.org"]})
+
 
 if __name__ == "__main__":
     unittest.main()

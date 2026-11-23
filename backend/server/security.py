@@ -308,6 +308,8 @@ def verify_api_request_security(
         or path == "/api/v1/history"
         or path == "/api/v1/metrics"
         or path == "/api/v1/auth/rotate-token"
+        or path == "/api/v1/user-rules"
+        or path.startswith("/api/v1/user-rules/")
         or (path.startswith("/api/v1/scan/") and method != "OPTIONS")
     )
     if protected_api:

@@ -14,6 +14,7 @@ from backend.models import ScanReport, ScanRequest
 from backend.scanner.engine import execute_scan as _engine_execute_scan, get_default_storage
 from backend.secrets_store import api_secrets
 from backend.storage import ScanStorage
+from backend.user_rules import user_rules
 from backend.version import APP_VERSION
 
 
@@ -133,6 +134,22 @@ class ScannerService:
     def get_scan_by_id(self, scan_id: str) -> Optional[dict[str, Any]]:
         rep = self.storage.get_by_id(scan_id)
         return rep.model_dump() if rep else None
+
+    def get_user_rules(self) -> dict[str, Any]:
+        return user_rules.get_rules()
+
+    def save_user_rules(self, payload: dict[str, Any]) -> dict[str, Any]:
+        return user_rules.save_rules(payload)
+
+    def import_user_rules(
+        self,
+        payload: dict[str, Any] | bytes | str,
+        mode: str = "merge",
+    ) -> dict[str, Any]:
+        return user_rules.import_rules(payload, mode=mode)
+
+    def export_user_rules(self) -> dict[str, Any]:
+        return user_rules.export_rules()
 
     async def run_scan(self, req: ScanRequest) -> ScanReport:
         runner = self._scan_runner or _engine_execute_scan
