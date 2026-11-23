@@ -178,6 +178,19 @@ def validate_extension(ext_dir: Path = EXT_DIR) -> tuple[dict, list[str]]:
                 if pattern.search(text):
                     errors.append(f"{rel}: {msg}")
 
+    # Lite brands sync check (single source of truth: backend/brands.json -> bg/lite_brands.js)
+    brands_src = ROOT_DIR / "backend" / "brands.json"
+    lite_brands_target = ext_dir / "bg" / "lite_brands.js"
+    if brands_src.is_file():
+        try:
+            from scripts.sync_lite_brands import check_lite_brands
+        except ImportError:
+            sys.path.insert(0, str(Path(__file__).resolve().parent))
+            from sync_lite_brands import check_lite_brands
+        in_sync, sync_msg = check_lite_brands(brands_src, lite_brands_target)
+        if not in_sync:
+            errors.append(sync_msg)
+
     return manifest, errors
 
 

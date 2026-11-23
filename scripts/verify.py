@@ -19,6 +19,13 @@ def _run_step(label: str, cmd: list[str]) -> int:
 
 
 def main() -> int:
+    sync_rc = _run_step(
+        "Lite brands dictionary sync check",
+        [sys.executable, "-B", "scripts/sync_lite_brands.py", "--check"],
+    )
+    if sync_rc != 0:
+        return sync_rc
+
     py_rc = _run_step(
         "Python test suite (strict ResourceWarning)",
         [
@@ -37,6 +44,13 @@ def main() -> int:
     if py_rc != 0:
         return py_rc
 
+    cws_rc = _run_step(
+        "Chrome Web Store preflight check",
+        [sys.executable, "-B", "scripts/package_cws.py", "--check-only"],
+    )
+    if cws_rc != 0:
+        return cws_rc
+
     node_bin = shutil.which("node")
     if not node_bin:
         print("\n[!] Node.js not found on PATH; skipping Chrome extension tests.", file=sys.stderr)
@@ -54,9 +68,16 @@ def main() -> int:
             print(f"\n[!] JS syntax check failed: {js_file.relative_to(ROOT_DIR)}", file=sys.stderr)
             return rc
 
+    mjs_tests = sorted(
+        str(p.relative_to(ROOT_DIR)) for p in (ROOT_DIR / "tests").glob("test_*.mjs")
+    )
+    if not mjs_tests:
+        print("\n[!] No tests/test_*.mjs files found.", file=sys.stderr)
+        return 1
+
     js_rc = _run_step(
         "Chrome Extension MV3 test suite (Node)",
-        [node_bin, "--test", "tests/test_extension.mjs"],
+        [node_bin, "--test", *mjs_tests],
     )
     if js_rc != 0:
         return js_rc
