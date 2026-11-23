@@ -73,7 +73,21 @@
   const setEnableReputation = document.getElementById("setEnableReputation");
   const allowlistForm = document.getElementById("allowlistForm");
   const allowlistInput = document.getElementById("allowlistInput");
+  const allowlistCount = document.getElementById("allowlistCount");
   const allowlistContainer = document.getElementById("allowlistContainer");
+  const blocklistForm = document.getElementById("blocklistForm");
+  const blocklistInput = document.getElementById("blocklistInput");
+  const blocklistCount = document.getElementById("blocklistCount");
+  const blocklistContainer = document.getElementById("blocklistContainer");
+  const customBrandForm = document.getElementById("customBrandForm");
+  const customBrandNameInput = document.getElementById("customBrandNameInput");
+  const customBrandDomainsInput = document.getElementById("customBrandDomainsInput");
+  const customBrandsCount = document.getElementById("customBrandsCount");
+  const customBrandsContainer = document.getElementById("customBrandsContainer");
+  const exportRulesBtn = document.getElementById("exportRulesBtn");
+  const importRulesMode = document.getElementById("importRulesMode");
+  const importRulesFileInput = document.getElementById("importRulesFileInput");
+  const importRulesBtn = document.getElementById("importRulesBtn");
   const settingsFeedsGrid = document.getElementById("settingsFeedsGrid");
   const settingsRefreshFeedsBtn = document.getElementById("settingsRefreshFeedsBtn");
   const accelRecheckBtn = document.getElementById("accelRecheckBtn");
@@ -341,7 +355,12 @@
       settingsFeedsGrid,
       settingsVersionText,
       settingsDataDirText,
+      allowlistCount,
       allowlistContainer,
+      blocklistCount,
+      blocklistContainer,
+      customBrandsCount,
+      customBrandsContainer,
       apiKeysReputationHint,
       apiKeysList,
       accelAiodnsBadge,
@@ -386,6 +405,11 @@
     renderSettingsFeedsAndSystem,
     renderAcceleratorsUI,
     renderAllowlist,
+    addAllowlistDomain,
+    addBlocklistDomain,
+    addCustomBrand,
+    exportUserRulesJson,
+    importUserRulesFile,
     renderApiKeys,
     startAcceleratorInstall,
     cancelAcceleratorInstall,
@@ -737,7 +761,7 @@
           renderSettingsFeedsAndSystem();
           await loadMetrics();
         }
-        if ("userAllowlistDomains" in changes) {
+        if ("userAllowlistDomains" in changes || "userRules" in changes) {
           await renderAllowlist();
         }
       } catch (_err) {
@@ -748,20 +772,68 @@
 
   allowlistForm.addEventListener("submit", async (e) => {
     e.preventDefault();
-    const raw = allowlistInput.value
-      .trim()
-      .toLowerCase()
-      .replace(/^https?:\/\//, "")
-      .split("/")[0]
-      .replace(/^\.+|\.+$/g, "");
-    if (!raw || !raw.includes(".")) return;
-    const { userAllowlistDomains = [] } = await chrome.storage.local.get("userAllowlistDomains");
-    if (!userAllowlistDomains.includes(raw)) {
-      await chrome.storage.local.set({ userAllowlistDomains: [...userAllowlistDomains, raw].slice(-100) });
-      showSettingsToast(`Добавлено в исключения: ${raw}`);
+    const raw = allowlistInput.value.trim();
+    if (!raw) return;
+    try {
+      await addAllowlistDomain(raw);
+      allowlistInput.value = "";
+    } catch (err) {
+      showSettingsToast(`⚠ ${err.message}`);
     }
-    allowlistInput.value = "";
-    await renderAllowlist();
+  });
+
+  blocklistForm?.addEventListener("submit", async (e) => {
+    e.preventDefault();
+    const raw = blocklistInput.value.trim();
+    if (!raw) return;
+    try {
+      await addBlocklistDomain(raw);
+      blocklistInput.value = "";
+    } catch (err) {
+      showSettingsToast(`⚠ ${err.message}`);
+    }
+  });
+
+  customBrandForm?.addEventListener("submit", async (e) => {
+    e.preventDefault();
+    const brandName = customBrandNameInput.value.trim();
+    const domainsCsv = customBrandDomainsInput.value.trim();
+    if (!brandName || !domainsCsv) return;
+    try {
+      await addCustomBrand(brandName, domainsCsv);
+      customBrandNameInput.value = "";
+      customBrandDomainsInput.value = "";
+    } catch (err) {
+      showSettingsToast(`⚠ ${err.message}`);
+    }
+  });
+
+  exportRulesBtn?.addEventListener("click", async () => {
+    try {
+      await exportUserRulesJson();
+    } catch (err) {
+      showSettingsToast(`⚠ ${err.message}`);
+    }
+  });
+
+  importRulesBtn?.addEventListener("click", () => {
+    if (importRulesFileInput) {
+      importRulesFileInput.value = "";
+      importRulesFileInput.click();
+    }
+  });
+
+  importRulesFileInput?.addEventListener("change", async () => {
+    const file = importRulesFileInput.files?.[0];
+    if (!file) return;
+    const mode = importRulesMode?.value || "merge";
+    try {
+      await importUserRulesFile(file, mode);
+    } catch (err) {
+      showSettingsToast(`⚠ ${err.message}`);
+    } finally {
+      importRulesFileInput.value = "";
+    }
   });
 
   async function triggerFeedRefresh() {

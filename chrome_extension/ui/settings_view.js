@@ -292,38 +292,320 @@
       els.settingsDataDirText.textContent = feeds.data_dir || "~/Library/Application Support/URLChecker/data";
     }
 
+    let cachedUserRules = {
+      schema_version: 1,
+      updated_at: 0,
+      allowlist_domains: [],
+      blocklist_domains: [],
+      custom_brands: {},
+      limits: {
+        allowlist_domains: 200,
+        blocklist_domains: 500,
+        custom_brands: 50,
+        domains_per_brand: 10,
+        max_import_bytes: 256 * 1024,
+      },
+    };
+
+    async function fetchUserRulesState() {
+      try {
+        const rules = await callNative("get_user_rules");
+        if (rules && typeof rules === "object") {
+          cachedUserRules = {
+            ...cachedUserRules,
+            ...rules,
+            allowlist_domains: Array.isArray(rules.allowlist_domains) ? rules.allowlist_domains : [],
+            blocklist_domains: Array.isArray(rules.blocklist_domains) ? rules.blocklist_domains : [],
+            custom_brands:
+              rules.custom_brands && typeof rules.custom_brands === "object" ? rules.custom_brands : {},
+          };
+          return cachedUserRules;
+        }
+      } catch (_err) {
+        // Fallback to local storage if callNative fails
+      }
+      const localData = await chrome.storage.local.get(["userRules", "userAllowlistDomains"]);
+      const readFn = globalThis.UrlCheckerUtils?.readEffectiveUserRules;
+      cachedUserRules =
+        typeof readFn === "function"
+          ? readFn(localData)
+          : {
+              ...cachedUserRules,
+              allowlist_domains: Array.isArray(localData.userAllowlistDomains)
+                ? localData.userAllowlistDomains
+                : [],
+            };
+      return cachedUserRules;
+    }
+
+    async function persistUserRules(nextRules, successMessage) {
+      const saved = await callNative("save_user_rules", {
+        schema_version: 1,
+        allowlist_domains: nextRules.allowlist_domains,
+        blocklist_domains: nextRules.blocklist_domains,
+        custom_brands: nextRules.custom_brands,
+      });
+      if (saved && typeof saved === "object") {
+        cachedUserRules = { ...cachedUserRules, ...saved };
+      }
+      renderUserRulesUI(cachedUserRules);
+      if (successMessage) {
+        showToast(successMessage);
+      }
+    }
+
+    function renderUserRulesUI(rules) {
+      const limits = rules.limits || cachedUserRules.limits;
+      const allowlist = Array.isArray(rules.allowlist_domains) ? rules.allowlist_domains : [];
+      const blocklist = Array.isArray(rules.blocklist_domains) ? rules.blocklist_domains : [];
+      const customBrands =
+        rules.custom_brands && typeof rules.custom_brands === "object" ? rules.custom_brands : {};
+      const brandEntries = Object.entries(customBrands);
+
+      if (els.allowlistCount) {
+        els.allowlistCount.textContent = `${allowlist.length} / ${limits.allowlist_domains || 200}`;
+      }
+      if (els.blocklistCount) {
+        els.blocklistCount.textContent = `${blocklist.length} / ${limits.blocklist_domains || 500}`;
+      }
+      if (els.customBrandsCount) {
+        els.customBrandsCount.textContent = `${brandEntries.length} / ${limits.custom_brands || 50}`;
+      }
+
+      // 1. Allowlist
+      if (els.allowlistContainer) {
+        els.allowlistContainer.replaceChildren();
+        if (!allowlist.length) {
+          const empty = document.createElement("p");
+          empty.className = "muted";
+          empty.textContent = "Список доверенных доменов пуст.";
+          els.allowlistContainer.appendChild(empty);
+        } else {
+          for (const dom of allowlist) {
+            const row = document.createElement("div");
+            row.className = "allowlist-row";
+            const label = document.createElement("span");
+            label.className = "allowlist-domain";
+            label.textContent = dom;
+            const delBtn = document.createElement("button");
+            delBtn.type = "button";
+            delBtn.className = "btn btn-ghost btn-sm";
+            delBtn.textContent = "Удалить";
+            delBtn.addEventListener("click", async () => {
+              try {
+                await persistUserRules(
+                  {
+                    ...cachedUserRules,
+                    allowlist_domains: allowlist.filter((d) => d !== dom),
+                  },
+                  `Удалено из доверенных: ${dom}`
+                );
+              } catch (err) {
+                showToast(`⚠ ${err.message}`);
+              }
+            });
+            row.append(label, delBtn);
+            els.allowlistContainer.appendChild(row);
+          }
+        }
+      }
+
+      // 2. Blocklist
+      if (els.blocklistContainer) {
+        els.blocklistContainer.replaceChildren();
+        if (!blocklist.length) {
+          const empty = document.createElement("p");
+          empty.className = "muted";
+          empty.textContent = "Чёрный список пуст.";
+          els.blocklistContainer.appendChild(empty);
+        } else {
+          for (const dom of blocklist) {
+            const row = document.createElement("div");
+            row.className = "allowlist-row blocklist-row";
+            const label = document.createElement("span");
+            label.className = "allowlist-domain";
+            label.textContent = dom;
+            const delBtn = document.createElement("button");
+            delBtn.type = "button";
+            delBtn.className = "btn btn-ghost btn-sm";
+            delBtn.textContent = "Удалить";
+            delBtn.addEventListener("click", async () => {
+              try {
+                await persistUserRules(
+                  {
+                    ...cachedUserRules,
+                    blocklist_domains: blocklist.filter((d) => d !== dom),
+                  },
+                  `Удалено из чёрного списка: ${dom}`
+                );
+              } catch (err) {
+                showToast(`⚠ ${err.message}`);
+              }
+            });
+            row.append(label, delBtn);
+            els.blocklistContainer.appendChild(row);
+          }
+        }
+      }
+
+      // 3. Custom Brands
+      if (els.customBrandsContainer) {
+        els.customBrandsContainer.replaceChildren();
+        if (!brandEntries.length) {
+          const empty = document.createElement("p");
+          empty.className = "muted";
+          empty.textContent = "Пользовательские бренды не заданы.";
+          els.customBrandsContainer.appendChild(empty);
+        } else {
+          for (const [brandKey, doms] of brandEntries) {
+            const card = document.createElement("div");
+            card.className = "allowlist-row brand-card";
+
+            const info = document.createElement("div");
+            info.className = "brand-card-info";
+            const nameEl = document.createElement("strong");
+            nameEl.className = "allowlist-domain";
+            nameEl.textContent = brandKey;
+            const domsEl = document.createElement("div");
+            domsEl.className = "brand-card-domains muted";
+            domsEl.textContent = Array.isArray(doms) ? doms.join(", ") : "";
+            info.append(nameEl, domsEl);
+
+            const delBtn = document.createElement("button");
+            delBtn.type = "button";
+            delBtn.className = "btn btn-ghost btn-sm";
+            delBtn.textContent = "Удалить";
+            delBtn.addEventListener("click", async () => {
+              try {
+                const nextBrands = { ...customBrands };
+                delete nextBrands[brandKey];
+                await persistUserRules(
+                  {
+                    ...cachedUserRules,
+                    custom_brands: nextBrands,
+                  },
+                  `Бренд удалён: ${brandKey}`
+                );
+              } catch (err) {
+                showToast(`⚠ ${err.message}`);
+              }
+            });
+
+            card.append(info, delBtn);
+            els.customBrandsContainer.appendChild(card);
+          }
+        }
+      }
+    }
+
     async function renderAllowlist() {
-      const { userAllowlistDomains = [] } = await chrome.storage.local.get("userAllowlistDomains");
-      els.allowlistContainer.replaceChildren();
-      if (!userAllowlistDomains.length) {
-        const empty = document.createElement("p");
-        empty.className = "muted";
-        empty.textContent = "Список исключений пуст. Добавьте доверенные рабочие или личные домены выше.";
-        els.allowlistContainer.appendChild(empty);
-        return;
+      const rules = await fetchUserRulesState();
+      renderUserRulesUI(rules);
+    }
+
+    async function addAllowlistDomain(rawInput) {
+      const normFn = globalThis.UrlCheckerUtils?.normalizeUserRuleDomain;
+      const dom = typeof normFn === "function" ? normFn(rawInput, { forBrand: false }) : rawInput.trim().toLowerCase();
+      const rules = await fetchUserRulesState();
+      const wasInBlocklist = rules.blocklist_domains.includes(dom);
+      const nextBlock = rules.blocklist_domains.filter((d) => d !== dom);
+      const nextAllow = rules.allowlist_domains.includes(dom)
+        ? rules.allowlist_domains
+        : [...rules.allowlist_domains, dom];
+      const msg = wasInBlocklist
+        ? `Домен перенесён из чёрного списка в доверенные: ${dom}`
+        : `Добавлено в доверенные: ${dom}`;
+      await persistUserRules(
+        { ...rules, allowlist_domains: nextAllow, blocklist_domains: nextBlock },
+        msg
+      );
+    }
+
+    async function addBlocklistDomain(rawInput) {
+      const normFn = globalThis.UrlCheckerUtils?.normalizeUserRuleDomain;
+      const dom = typeof normFn === "function" ? normFn(rawInput, { forBrand: false }) : rawInput.trim().toLowerCase();
+      const rules = await fetchUserRulesState();
+      const wasInAllowlist = rules.allowlist_domains.includes(dom);
+      const nextAllow = rules.allowlist_domains.filter((d) => d !== dom);
+      const nextBlock = rules.blocklist_domains.includes(dom)
+        ? rules.blocklist_domains
+        : [...rules.blocklist_domains, dom];
+      const msg = wasInAllowlist
+        ? `Домен перенесён из доверенных в чёрный список: ${dom}`
+        : `Добавлено в чёрный список: ${dom}`;
+      await persistUserRules(
+        { ...rules, allowlist_domains: nextAllow, blocklist_domains: nextBlock },
+        msg
+      );
+    }
+
+    async function addCustomBrand(rawBrandKey, rawDomainsCsv) {
+      const keyFn = globalThis.UrlCheckerUtils?.normalizeUserBrandKey;
+      const domFn = globalThis.UrlCheckerUtils?.normalizeUserRuleDomain;
+      const brandKey = typeof keyFn === "function" ? keyFn(rawBrandKey) : rawBrandKey.trim().toLowerCase();
+      const parts = String(rawDomainsCsv || "")
+        .split(/[\s,;]+/)
+        .map((s) => s.trim())
+        .filter(Boolean);
+      if (!parts.length) {
+        throw new Error("Укажите хотя бы один официальный домен бренда.");
       }
-      for (const dom of userAllowlistDomains) {
-        const row = document.createElement("div");
-        row.className = "allowlist-row";
+      const normDoms = parts.map((p) => (typeof domFn === "function" ? domFn(p, { forBrand: true }) : p.toLowerCase()));
+      const rules = await fetchUserRulesState();
+      const existing = Array.isArray(rules.custom_brands[brandKey]) ? rules.custom_brands[brandKey] : [];
+      const merged = Array.from(new Set([...existing, ...normDoms]));
+      await persistUserRules(
+        {
+          ...rules,
+          custom_brands: { ...rules.custom_brands, [brandKey]: merged },
+        },
+        `✓ Бренд «${brandKey}» сохранён (${merged.length} домен.)`
+      );
+    }
 
-        const label = document.createElement("span");
-        label.className = "allowlist-domain";
-        label.textContent = dom;
+    async function exportUserRulesJson() {
+      const data = await callNative("export_user_rules");
+      const jsonText = JSON.stringify(data, null, 2) + "\n";
+      const blob = new Blob([jsonText], { type: "application/json;charset=utf-8" });
+      const url = URL.createObjectURL(blob);
+      const dateStr = new Date().toISOString().slice(0, 10);
+      const a = document.createElement("a");
+      a.href = url;
+      a.download = `url-checker-rules-${dateStr}.json`;
+      document.body.appendChild(a);
+      a.click();
+      a.remove();
+      setTimeout(() => URL.revokeObjectURL(url), 1000);
+      showToast("✓ Правила экспортированы в JSON");
+    }
 
-        const delBtn = document.createElement("button");
-        delBtn.type = "button";
-        delBtn.className = "btn btn-ghost btn-sm";
-        delBtn.textContent = "Удалить";
-        delBtn.addEventListener("click", async () => {
-          const next = userAllowlistDomains.filter((d) => d !== dom);
-          await chrome.storage.local.set({ userAllowlistDomains: next });
-          await renderAllowlist();
-          showToast(`Удалено из исключений: ${dom}`);
-        });
-
-        row.append(label, delBtn);
-        els.allowlistContainer.appendChild(row);
+    async function importUserRulesFile(file, mode = "merge") {
+      if (!file) return;
+      const maxBytes = cachedUserRules.limits?.max_import_bytes || 256 * 1024;
+      if (file.size > maxBytes) {
+        throw new Error(`Файл слишком большой (${Math.round(file.size / 1024)} КБ > ${maxBytes / 1024} КБ).`);
       }
+      const text = await file.text();
+      let parsed;
+      try {
+        parsed = JSON.parse(text);
+      } catch (_e) {
+        throw new Error("Некорректный JSON-файл правил.");
+      }
+      const res = await callNative("import_user_rules", { mode, rules: parsed });
+      if (res?.rules) {
+        cachedUserRules = { ...cachedUserRules, ...res.rules };
+        renderUserRulesUI(cachedUserRules);
+      } else {
+        await renderAllowlist();
+      }
+      const s = res?.summary || {};
+      const skippedCount = Array.isArray(s.skipped_invalid) ? s.skipped_invalid.length : 0;
+      const modeLabel = mode === "replace" ? "заменено" : "объединено";
+      showToast(
+        `✓ Импорт (${modeLabel}): доверенных ${s.added_allowlist || 0}, блоклист ${s.added_blocklist || 0}, брендов ${s.added_brands || 0}` +
+          (skippedCount ? `, пропущено: ${skippedCount}` : "")
+      );
     }
 
     async function renderApiKeys() {
@@ -504,6 +786,11 @@
       renderSettingsFeedsAndSystem,
       renderAcceleratorsUI,
       renderAllowlist,
+      addAllowlistDomain,
+      addBlocklistDomain,
+      addCustomBrand,
+      exportUserRulesJson,
+      importUserRulesFile,
       renderApiKeys,
       startAcceleratorInstall,
       cancelAcceleratorInstall,

@@ -45,6 +45,7 @@
     "WEB3_PERMIT_BLIND_SIGN",
     "COMPOUND_CREDENTIAL_PHISHING",
     "COMPOUND_WEB3_DRAINER",
+    "USER_BLOCKLIST_MATCH",
   ]);
 
   const BRAND_SPOOF_IDS = new Set([
@@ -138,12 +139,151 @@
 
     const brandsCount = Object.keys((brandsConfig && brandsConfig.brands) || {}).length;
 
-    function scan({ url, renderedHtml = null } = {}) {
+    function hostMatchesDomainList(host, domains) {
+      const h = String(host || "").trim().toLowerCase().replace(/\.+$/, "");
+      if (!h || !Array.isArray(domains)) return false;
+      for (const raw of domains) {
+        const d = String(raw || "").trim().toLowerCase().replace(/^\.+|\.+$/g, "");
+        if (!d) continue;
+        if (h === d || h.endsWith("." + d)) return true;
+      }
+      return false;
+    }
+
+    function buildEffectiveBrandsConfig(baseConfig, customBrands) {
+      if (!customBrands || typeof customBrands !== "object" || Object.keys(customBrands).length === 0) {
+        return baseConfig;
+      }
+      const mergedBrands = { ...(baseConfig?.brands || {}) };
+      for (const [brandKey, doms] of Object.entries(customBrands)) {
+        if (!Array.isArray(doms) || doms.length === 0) continue;
+        const existing = Array.isArray(mergedBrands[brandKey]) ? mergedBrands[brandKey] : [];
+        mergedBrands[brandKey] = Array.from(new Set([...existing, ...doms]));
+      }
+      return {
+        ...(baseConfig || {}),
+        brands: mergedBrands,
+      };
+    }
+
+    function scan({ url, renderedHtml = null, userRules = null } = {}) {
       const startedAt = Date.now();
-      const urlRes = urlAnalyzer.analyzeUrl(url, brandsConfig);
+      const effectiveBrandsConfig = buildEffectiveBrandsConfig(brandsConfig, userRules?.custom_brands);
+      const urlRes = urlAnalyzer.analyzeUrl(url, effectiveBrandsConfig);
+      const finalUrl = urlRes.normalizedUrl || String(url || "");
+      const host = (urlRes.host || "").toLowerCase().replace(/\.+$/, "");
+
+      // 1. Пользовательский Blocklist (fail-closed, приоритет выше Allowlist)
+      if (host && hostMatchesDomainList(host, userRules?.blocklist_domains)) {
+        const finding = {
+          id: "USER_BLOCKLIST_MATCH",
+          category: "url_spoofing",
+          severity: "critical",
+          score_impact: 100,
+          title: "Домен в пользовательском чёрном списке (Blocklist)",
+          description: `Хост '${host}' совпал с правилом вашего чёрного списка (Blocklist).`,
+          evidence: `Host: ${host}`,
+        };
+        return {
+          scan_id: generateScanId(),
+          engine_mode: "lite",
+          target_url: finalUrl,
+          final_url: finalUrl,
+          timestamp: new Date().toISOString(),
+          risk_score: 100,
+          verdict: "CRITICAL",
+          recommended_action: "hard_block",
+          summary: "Критическая угроза (Lite-анализ): домен в пользовательском чёрном списке (Blocklist)",
+          cached: false,
+          duration_ms: Math.max(0, Date.now() - startedAt),
+          network: {
+            status_code: null,
+            content_type: "",
+            redirect_chain: finalUrl ? [finalUrl] : [],
+            ip_address: "",
+            is_trusted_domain: false,
+            ssl_valid: null,
+            ssl_error: null,
+            ssl_cert_age_hours: null,
+            domain_age_days: null,
+            fetch_error: null,
+          },
+          dom_stats: {
+            forms_count: 0,
+            password_inputs: 0,
+            seed_phrase_inputs: 0,
+            hidden_iframes: 0,
+            external_scripts_total: 0,
+            external_scripts_scanned: 0,
+            unpacked_blocks: 0,
+          },
+          findings: [finding],
+          checks: [
+            {
+              id: "user_blocklist",
+              label: "Пользовательский чёрный список",
+              status: "fail",
+              group: "reputation",
+              detail: `Заблокирован по правилу: ${host}`,
+            },
+          ],
+        };
+      }
+
+      const isUserAllowlisted = Boolean(host && hostMatchesDomainList(host, userRules?.allowlist_domains));
+      const hasDangerousScheme = urlRes.findings.some((f) => f.id === "URL_DANGEROUS_SCHEME");
+
+      // 2. Пользовательский Allowlist (не отключает опасные схемы javascript:/data:)
+      if (isUserAllowlisted && !hasDangerousScheme) {
+        return {
+          scan_id: generateScanId(),
+          engine_mode: "lite",
+          target_url: finalUrl,
+          final_url: finalUrl,
+          timestamp: new Date().toISOString(),
+          risk_score: 0,
+          verdict: "SAFE",
+          recommended_action: "allow",
+          summary: "Безопасно (Lite-анализ): домен добавлен в пользовательский список доверия (Allowlist)",
+          cached: false,
+          duration_ms: Math.max(0, Date.now() - startedAt),
+          network: {
+            status_code: null,
+            content_type: "",
+            redirect_chain: finalUrl ? [finalUrl] : [],
+            ip_address: "",
+            is_trusted_domain: true,
+            ssl_valid: null,
+            ssl_error: null,
+            ssl_cert_age_hours: null,
+            domain_age_days: null,
+            fetch_error: null,
+          },
+          dom_stats: {
+            forms_count: 0,
+            password_inputs: 0,
+            seed_phrase_inputs: 0,
+            hidden_iframes: 0,
+            external_scripts_total: 0,
+            external_scripts_scanned: 0,
+            unpacked_blocks: 0,
+          },
+          findings: [],
+          checks: [
+            {
+              id: "user_allowlist",
+              label: "Пользовательский список доверия",
+              status: "pass",
+              group: "reputation",
+              detail: `Домен '${host}' в пользовательском списке доверия`,
+            },
+          ],
+        };
+      }
+
       const hasRenderedHtml = typeof renderedHtml === "string" && renderedHtml.trim().length > 0;
       const contentRes = hasRenderedHtml
-        ? contentAnalyzer.analyzeContent(renderedHtml, urlRes, brandsConfig)
+        ? contentAnalyzer.analyzeContent(renderedHtml, urlRes, effectiveBrandsConfig)
         : {
             findings: [],
             domStats: {
@@ -305,7 +445,6 @@
       }));
 
       const durationMs = Math.max(0, Date.now() - startedAt);
-      const finalUrl = urlRes.normalizedUrl || String(url || "");
 
       return {
         scan_id: generateScanId(),

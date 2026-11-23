@@ -499,12 +499,294 @@
     }
   }
 
+  const refreshUserRulesBtn = document.getElementById("refreshUserRulesBtn");
+  const webRulesStatus = document.getElementById("webRulesStatus");
+  const webAllowlistCount = document.getElementById("webAllowlistCount");
+  const webAllowlistForm = document.getElementById("webAllowlistForm");
+  const webAllowlistInput = document.getElementById("webAllowlistInput");
+  const webAllowlistContainer = document.getElementById("webAllowlistContainer");
+  const webBlocklistCount = document.getElementById("webBlocklistCount");
+  const webBlocklistForm = document.getElementById("webBlocklistForm");
+  const webBlocklistInput = document.getElementById("webBlocklistInput");
+  const webBlocklistContainer = document.getElementById("webBlocklistContainer");
+  const webCustomBrandsCount = document.getElementById("webCustomBrandsCount");
+  const webCustomBrandForm = document.getElementById("webCustomBrandForm");
+  const webBrandKeyInput = document.getElementById("webBrandKeyInput");
+  const webBrandDomainsInput = document.getElementById("webBrandDomainsInput");
+  const webCustomBrandsContainer = document.getElementById("webCustomBrandsContainer");
+  const webExportRulesBtn = document.getElementById("webExportRulesBtn");
+  const webImportRulesMode = document.getElementById("webImportRulesMode");
+  const webImportRulesFileInput = document.getElementById("webImportRulesFileInput");
+  const webImportRulesBtn = document.getElementById("webImportRulesBtn");
+
+  let webUserRulesState = {
+    schema_version: 1,
+    allowlist_domains: [],
+    blocklist_domains: [],
+    custom_brands: {},
+    limits: { allowlist_domains: 200, blocklist_domains: 500, custom_brands: 50, max_import_bytes: 262144 }
+  };
+
+  function setWebRulesStatus(msg) {
+    if (webRulesStatus) webRulesStatus.textContent = msg;
+  }
+
+  function renderWebUserRules() {
+    const r = webUserRulesState;
+    const limits = r.limits || { allowlist_domains: 200, blocklist_domains: 500, custom_brands: 50 };
+    if (webAllowlistCount) webAllowlistCount.textContent = `${r.allowlist_domains.length} / ${limits.allowlist_domains}`;
+    if (webBlocklistCount) webBlocklistCount.textContent = `${r.blocklist_domains.length} / ${limits.blocklist_domains}`;
+    const brandEntries = Object.entries(r.custom_brands || {});
+    if (webCustomBrandsCount) webCustomBrandsCount.textContent = `${brandEntries.length} / ${limits.custom_brands}`;
+
+    const renderList = (container, items, onRemove) => {
+      if (!container) return;
+      container.replaceChildren();
+      if (!items.length) {
+        const empty = document.createElement("span");
+        empty.className = "muted";
+        empty.textContent = "Пусто";
+        container.appendChild(empty);
+        return;
+      }
+      for (const item of items) {
+        const chip = document.createElement("span");
+        chip.className = "web-rule-chip";
+        const txt = document.createElement("span");
+        txt.textContent = item;
+        const btn = document.createElement("button");
+        btn.type = "button";
+        btn.className = "web-rule-chip-del";
+        btn.textContent = "×";
+        btn.title = "Удалить";
+        btn.addEventListener("click", () => onRemove(item));
+        chip.append(txt, btn);
+        container.appendChild(chip);
+      }
+    };
+
+    renderList(webAllowlistContainer, r.allowlist_domains, async (dom) => {
+      await saveWebUserRules({
+        ...r,
+        allowlist_domains: r.allowlist_domains.filter((d) => d !== dom)
+      }, `Удалено из Allowlist: ${dom}`);
+    });
+
+    renderList(webBlocklistContainer, r.blocklist_domains, async (dom) => {
+      await saveWebUserRules({
+        ...r,
+        blocklist_domains: r.blocklist_domains.filter((d) => d !== dom)
+      }, `Удалено из Blocklist: ${dom}`);
+    });
+
+    if (webCustomBrandsContainer) {
+      webCustomBrandsContainer.replaceChildren();
+      if (!brandEntries.length) {
+        const empty = document.createElement("span");
+        empty.className = "muted";
+        empty.textContent = "Пусто";
+        webCustomBrandsContainer.appendChild(empty);
+      } else {
+        for (const [brandKey, doms] of brandEntries) {
+          const chip = document.createElement("span");
+          chip.className = "web-rule-chip";
+          const txt = document.createElement("span");
+          txt.textContent = `${brandKey}: ${Array.isArray(doms) ? doms.join(", ") : ""}`;
+          const btn = document.createElement("button");
+          btn.type = "button";
+          btn.className = "web-rule-chip-del";
+          btn.textContent = "×";
+          btn.title = "Удалить бренд";
+          btn.addEventListener("click", async () => {
+            const nextBrands = { ...r.custom_brands };
+            delete nextBrands[brandKey];
+            await saveWebUserRules({ ...r, custom_brands: nextBrands }, `Бренд удалён: ${brandKey}`);
+          });
+          chip.append(txt, btn);
+          webCustomBrandsContainer.appendChild(chip);
+        }
+      }
+    }
+  }
+
+  async function loadWebUserRules() {
+    try {
+      const resp = await apiFetch("/api/v1/user-rules");
+      if (!resp.ok) {
+        setWebRulesStatus("Подключите токен для управления правилами.");
+        return;
+      }
+      const data = await resp.json();
+      webUserRulesState = {
+        ...webUserRulesState,
+        ...data,
+        allowlist_domains: Array.isArray(data.allowlist_domains) ? data.allowlist_domains : [],
+        blocklist_domains: Array.isArray(data.blocklist_domains) ? data.blocklist_domains : [],
+        custom_brands: data.custom_brands && typeof data.custom_brands === "object" ? data.custom_brands : {}
+      };
+      setWebRulesStatus("Правила синхронизированы с бэкендом.");
+      renderWebUserRules();
+    } catch (_err) {
+      setWebRulesStatus("Не удалось загрузить пользовательские правила.");
+    }
+  }
+
+  async function saveWebUserRules(nextRules, okMsg) {
+    try {
+      const resp = await apiFetch("/api/v1/user-rules", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({
+          schema_version: 1,
+          allowlist_domains: nextRules.allowlist_domains,
+          blocklist_domains: nextRules.blocklist_domains,
+          custom_brands: nextRules.custom_brands
+        })
+      });
+      const data = await resp.json();
+      if (!resp.ok) {
+        setWebRulesStatus(`⚠ ${data.detail || "Ошибка сохранения правил"}`);
+        return;
+      }
+      webUserRulesState = { ...webUserRulesState, ...data };
+      renderWebUserRules();
+      setWebRulesStatus(okMsg || "✓ Правила сохранены");
+    } catch (err) {
+      setWebRulesStatus(`⚠ ${err.message || "Ошибка сети"}`);
+    }
+  }
+
+  refreshUserRulesBtn?.addEventListener("click", loadWebUserRules);
+
+  webAllowlistForm?.addEventListener("submit", async (e) => {
+    e.preventDefault();
+    const val = webAllowlistInput.value.trim();
+    if (!val) return;
+    const nextBlock = webUserRulesState.blocklist_domains.filter((d) => d !== val.toLowerCase());
+    await saveWebUserRules(
+      {
+        ...webUserRulesState,
+        allowlist_domains: [...webUserRulesState.allowlist_domains, val],
+        blocklist_domains: nextBlock
+      },
+      `✓ Добавлено в Allowlist: ${val}`
+    );
+    webAllowlistInput.value = "";
+  });
+
+  webBlocklistForm?.addEventListener("submit", async (e) => {
+    e.preventDefault();
+    const val = webBlocklistInput.value.trim();
+    if (!val) return;
+    const nextAllow = webUserRulesState.allowlist_domains.filter((d) => d !== val.toLowerCase());
+    await saveWebUserRules(
+      {
+        ...webUserRulesState,
+        allowlist_domains: nextAllow,
+        blocklist_domains: [...webUserRulesState.blocklist_domains, val]
+      },
+      `✓ Добавлено в Blocklist: ${val}`
+    );
+    webBlocklistInput.value = "";
+  });
+
+  webCustomBrandForm?.addEventListener("submit", async (e) => {
+    e.preventDefault();
+    const key = webBrandKeyInput.value.trim().toLowerCase();
+    const doms = webBrandDomainsInput.value
+      .split(/[\s,;]+/)
+      .map((s) => s.trim())
+      .filter(Boolean);
+    if (!key || !doms.length) return;
+    const existing = Array.isArray(webUserRulesState.custom_brands[key])
+      ? webUserRulesState.custom_brands[key]
+      : [];
+    await saveWebUserRules(
+      {
+        ...webUserRulesState,
+        custom_brands: {
+          ...webUserRulesState.custom_brands,
+          [key]: Array.from(new Set([...existing, ...doms]))
+        }
+      },
+      `✓ Бренд «${key}» сохранён`
+    );
+    webBrandKeyInput.value = "";
+    webBrandDomainsInput.value = "";
+  });
+
+  webExportRulesBtn?.addEventListener("click", async () => {
+    try {
+      const resp = await apiFetch("/api/v1/user-rules/export");
+      if (!resp.ok) {
+        setWebRulesStatus("⚠ Требуется авторизация для экспорта.");
+        return;
+      }
+      const data = await resp.json();
+      const blob = new Blob([JSON.stringify(data, null, 2) + "\n"], { type: "application/json;charset=utf-8" });
+      const url = URL.createObjectURL(blob);
+      const a = document.createElement("a");
+      a.href = url;
+      a.download = `url-checker-rules-${new Date().toISOString().slice(0, 10)}.json`;
+      document.body.appendChild(a);
+      a.click();
+      a.remove();
+      setTimeout(() => URL.revokeObjectURL(url), 1000);
+      setWebRulesStatus("✓ Правила экспортированы в JSON.");
+    } catch (err) {
+      setWebRulesStatus(`⚠ ${err.message || "Ошибка экспорта"}`);
+    }
+  });
+
+  webImportRulesBtn?.addEventListener("click", () => {
+    if (webImportRulesFileInput) {
+      webImportRulesFileInput.value = "";
+      webImportRulesFileInput.click();
+    }
+  });
+
+  webImportRulesFileInput?.addEventListener("change", async () => {
+    const file = webImportRulesFileInput.files?.[0];
+    if (!file) return;
+    try {
+      if (file.size > 256 * 1024) {
+        setWebRulesStatus("⚠ Размер файла превышает 256 КБ.");
+        return;
+      }
+      const parsed = JSON.parse(await file.text());
+      const mode = webImportRulesMode?.value || "merge";
+      const resp = await apiFetch(`/api/v1/user-rules/import?mode=${encodeURIComponent(mode)}`, {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ mode, rules: parsed })
+      });
+      const data = await resp.json();
+      if (!resp.ok) {
+        setWebRulesStatus(`⚠ ${data.detail || "Ошибка импорта"}`);
+        return;
+      }
+      if (data.rules) {
+        webUserRulesState = { ...webUserRulesState, ...data.rules };
+        renderWebUserRules();
+      }
+      const s = data.summary || {};
+      setWebRulesStatus(
+        `✓ Импорт (${mode}): +allow ${s.added_allowlist || 0}, +block ${s.added_blocklist || 0}, +brands ${s.added_brands || 0}`
+      );
+    } catch (err) {
+      setWebRulesStatus(`⚠ ${err.message || "Некорректный JSON"}`);
+    } finally {
+      webImportRulesFileInput.value = "";
+    }
+  });
+
   (async () => {
     await loadHealth();
     await refreshAuthStatus();
     await loadDemos();
     await loadHistory();
     await loadMetrics();
+    await loadWebUserRules();
     await initFromQueryParams();
   })();
 })();

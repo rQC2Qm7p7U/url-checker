@@ -242,7 +242,7 @@
           🛡️ Защита и сканирование
         </button>
         <button type="button" class="settings-nav-btn" data-section="allowlist" data-active="false">
-          ✅ Исключения (белый список)
+          📋 Правила и списки
         </button>
         <button type="button" class="settings-nav-btn" data-section="feeds" data-active="false">
           🗄️ Базы угроз и ускорители
@@ -319,20 +319,84 @@
           </div>
         </div>
 
-        <!-- Раздел 2: Исключения (белый список) -->
+        <!-- Раздел 2: Правила и списки (Allowlist, Blocklist, Custom Brands, Импорт/Экспорт) -->
         <div class="panel settings-section" data-section-panel="allowlist" hidden>
           <div class="settings-card-header">
-            <h3>Исключения (белый список доменов)</h3>
-            <p class="muted">Домены из этого списка пропускаются автозащитой и не попадают в превентивную DNR-блокировку.</p>
+            <h3>Правила и списки</h3>
+            <p class="muted">Единые пользовательские правила для Deep Engine, Lite Engine и превентивной DNR-блокировки.</p>
           </div>
 
-          <form id="allowlistForm" class="input-group" autocomplete="off">
-            <label for="allowlistInput" class="sr-only">Добавить домен в исключения</label>
-            <input id="allowlistInput" type="text" class="url-input" placeholder="Введите домен, например: company.com">
-            <button type="submit" class="btn btn-primary">Добавить</button>
-          </form>
+          <!-- 2.1 Доверенные домены (Allowlist) -->
+          <div class="rules-section-block">
+            <div class="rules-block-header">
+              <div>
+                <div class="setting-title">✅ Доверенные домены (Allowlist)</div>
+                <div class="setting-desc">Пропускаются автозащитой, не попадают в DNR-фиды и обнуляют эвристику (кроме SSRF и опасных схем).</div>
+              </div>
+              <span id="allowlistCount" class="rules-counter">0 / 200</span>
+            </div>
+            <form id="allowlistForm" class="input-group" autocomplete="off">
+              <label for="allowlistInput" class="sr-only">Добавить домен в список доверия</label>
+              <input id="allowlistInput" type="text" class="url-input" placeholder="Домен или URL, например: intranet.company.com">
+              <button type="submit" class="btn btn-primary btn-sm">Добавить</button>
+            </form>
+            <div id="allowlistContainer" class="allowlist-items"></div>
+          </div>
 
-          <div id="allowlistContainer" class="allowlist-items"></div>
+          <!-- 2.2 Чёрный список доменов (Blocklist) -->
+          <div class="rules-section-block">
+            <div class="rules-block-header">
+              <div>
+                <div class="setting-title">⛔ Чёрный список доменов (Blocklist)</div>
+                <div class="setting-desc">Мгновенная блокировка до сетевого запроса, после 302-редиректов и через DNR (приоритет выше Allowlist).</div>
+              </div>
+              <span id="blocklistCount" class="rules-counter">0 / 500</span>
+            </div>
+            <form id="blocklistForm" class="input-group" autocomplete="off">
+              <label for="blocklistInput" class="sr-only">Добавить домен в чёрный список</label>
+              <input id="blocklistInput" type="text" class="url-input" placeholder="Домен или URL, например: scam-partner.xyz">
+              <button type="submit" class="btn btn-danger btn-sm">Заблокировать</button>
+            </form>
+            <div id="blocklistContainer" class="allowlist-items"></div>
+          </div>
+
+          <!-- 2.3 Защита своих брендов (Custom Brands) -->
+          <div class="rules-section-block">
+            <div class="rules-block-header">
+              <div>
+                <div class="setting-title">🏷️ Защита своих брендов (Custom Brands)</div>
+                <div class="setting-desc">Защищает корпоративные и личные бренды от тайпосквоттинга, комбосквоттинга и подмены &lt;title&gt;.</div>
+              </div>
+              <span id="customBrandsCount" class="rules-counter">0 / 50</span>
+            </div>
+            <form id="customBrandForm" class="brand-form-row" autocomplete="off">
+              <label for="customBrandNameInput" class="sr-only">Название бренда</label>
+              <input id="customBrandNameInput" type="text" class="url-input brand-name-input" placeholder="Бренд (4–32 лат. букв/цифр, напр. mycorp)">
+              <label for="customBrandDomainsInput" class="sr-only">Официальные домены через запятую</label>
+              <input id="customBrandDomainsInput" type="text" class="url-input" placeholder="Официальные домены через запятую: mycorp.io, mycorp.com">
+              <button type="submit" class="btn btn-primary btn-sm">Добавить бренд</button>
+            </form>
+            <div id="customBrandsContainer" class="allowlist-items"></div>
+          </div>
+
+          <!-- 2.4 Импорт / Экспорт JSON -->
+          <div class="rules-section-block">
+            <div class="rules-block-header">
+              <div>
+                <div class="setting-title">📦 Импорт / Экспорт правил (JSON)</div>
+                <div class="setting-desc">Экспортирует только списки правил (без API-ключей и истории). Лимит файла импорта — 256 КБ.</div>
+              </div>
+            </div>
+            <div class="rules-io-bar">
+              <button type="button" id="exportRulesBtn" class="btn btn-secondary btn-sm">⬇️ Экспорт JSON</button>
+              <select id="importRulesMode" class="setting-select" aria-label="Режим импорта правил">
+                <option value="merge">Режим: Объединить (merge)</option>
+                <option value="replace">Режим: Заменить (replace)</option>
+              </select>
+              <input type="file" id="importRulesFileInput" accept=".json,application/json" hidden>
+              <button type="button" id="importRulesBtn" class="btn btn-primary btn-sm">⬆️ Импорт JSON</button>
+            </div>
+          </div>
         </div>
 
         <!-- Раздел 3: Базы угроз и ускорители -->

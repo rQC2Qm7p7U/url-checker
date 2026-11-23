@@ -190,6 +190,61 @@
         </div>
       </div>
 
+      <div class="panel user-rules-panel">
+        <div class="panel-title-row">
+          <h2>📋 Правила и списки</h2>
+          <button id="refreshUserRulesBtn" type="button" class="btn btn-ghost btn-sm">Обновить</button>
+        </div>
+        <p id="webRulesStatus" class="muted">Подключите токен для управления правилами.</p>
+
+        <div class="web-rules-block">
+          <div class="web-rules-head">
+            <strong>✅ Доверенные (Allowlist)</strong>
+            <span id="webAllowlistCount" class="rules-counter">0 / 200</span>
+          </div>
+          <form id="webAllowlistForm" class="web-rules-form" autocomplete="off">
+            <input id="webAllowlistInput" type="text" class="url-input" placeholder="company.com">
+            <button type="submit" class="btn btn-primary btn-sm">+</button>
+          </form>
+          <div id="webAllowlistContainer" class="web-rules-chips"></div>
+        </div>
+
+        <div class="web-rules-block">
+          <div class="web-rules-head">
+            <strong>⛔ Чёрный список (Blocklist)</strong>
+            <span id="webBlocklistCount" class="rules-counter">0 / 500</span>
+          </div>
+          <form id="webBlocklistForm" class="web-rules-form" autocomplete="off">
+            <input id="webBlocklistInput" type="text" class="url-input" placeholder="scam-partner.xyz">
+            <button type="submit" class="btn btn-danger btn-sm">+</button>
+          </form>
+          <div id="webBlocklistContainer" class="web-rules-chips"></div>
+        </div>
+
+        <div class="web-rules-block">
+          <div class="web-rules-head">
+            <strong>🏷️ Свои бренды (Custom Brands)</strong>
+            <span id="webCustomBrandsCount" class="rules-counter">0 / 50</span>
+          </div>
+          <form id="webCustomBrandForm" class="web-rules-brand-form" autocomplete="off">
+            <input id="webBrandKeyInput" type="text" class="url-input" placeholder="Бренд (mycorp)">
+            <input id="webBrandDomainsInput" type="text" class="url-input" placeholder="mycorp.io, mycorp.com">
+            <button type="submit" class="btn btn-primary btn-sm">Добавить</button>
+          </form>
+          <div id="webCustomBrandsContainer" class="web-rules-chips"></div>
+        </div>
+
+        <div class="web-rules-io">
+          <button id="webExportRulesBtn" type="button" class="btn btn-secondary btn-sm">⬇️ Экспорт JSON</button>
+          <select id="webImportRulesMode" class="setting-select" aria-label="Режим импорта">
+            <option value="merge">Объединить</option>
+            <option value="replace">Заменить</option>
+          </select>
+          <input id="webImportRulesFileInput" type="file" accept=".json,application/json" hidden>
+          <button id="webImportRulesBtn" type="button" class="btn btn-primary btn-sm">⬆️ Импорт JSON</button>
+        </div>
+      </div>
+
       <div class="panel extension-guide-panel">
         <h2>🧩 Браузерное расширение</h2>
         <ol class="guide-steps">

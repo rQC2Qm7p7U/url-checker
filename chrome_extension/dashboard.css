@@ -1221,3 +1221,80 @@
   cursor: pointer;
   padding: 0;
 }
+
+/* User Rules (Allowlist, Blocklist, Custom Brands, JSON Import/Export) */
+.rules-section-block {
+  padding-top: 16px;
+  margin-top: 16px;
+  border-top: 1px solid var(--border-subtle, rgba(148, 163, 184, 0.22));
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+}
+
+.rules-section-block:first-of-type {
+  border-top: none;
+  margin-top: 4px;
+  padding-top: 0;
+}
+
+.rules-block-header {
+  display: flex;
+  align-items: flex-start;
+  justify-content: space-between;
+  gap: 12px;
+}
+
+.rules-counter {
+  font-size: 12px;
+  font-weight: 600;
+  padding: 3px 9px;
+  border-radius: 999px;
+  background: var(--surface-elevated, rgba(148, 163, 184, 0.14));
+  color: var(--text-secondary, #64748b);
+  white-space: nowrap;
+}
+
+.brand-form-row {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 8px;
+}
+
+.brand-name-input {
+  flex: 0 1 220px;
+  min-width: 160px;
+}
+
+.brand-card {
+  align-items: center;
+}
+
+.brand-card-info {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+  min-width: 0;
+}
+
+.brand-card-domains {
+  font-size: 12px;
+  word-break: break-all;
+}
+
+.rules-io-bar {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 10px;
+}
+
+.btn-danger {
+  background: #dc2626;
+  color: #ffffff;
+  border: 1px solid rgba(220, 38, 38, 0.35);
+}
+
+.btn-danger:hover {
+  background: #b91c1c;
+}

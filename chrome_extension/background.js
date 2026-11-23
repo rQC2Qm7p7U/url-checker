@@ -9,8 +9,13 @@ importScripts(
 );
 
 const {
+  USER_RULES_LIMITS,
   isOneTimeOrSensitiveUrl,
   isDomainAllowlisted,
+  isDomainBlocklisted,
+  readEffectiveUserRules,
+  validateAndNormalizeUserRules,
+  mergeOrReplaceUserRules,
   isValidScanId,
   sanitizeHttpNavUrl
 } = globalThis.UrlCheckerUtils;
@@ -275,6 +280,7 @@ async function handleDnrSyncError(err) {
 
 const {
   DNR_SYNC_ALARM_NAME,
+  syncUserBlocklistDnrRules,
   syncPreemptiveDnrRules,
   ensureDnrSyncAlarm,
   registerSyncBlockRule,
@@ -284,6 +290,73 @@ const {
   onSyncError: handleDnrSyncError,
   utils: globalThis.UrlCheckerUtils
 });
+
+async function getEffectiveUserRulesFromStorage() {
+  const localData = await chrome.storage.local.get(["userRules", "userAllowlistDomains"]);
+  return readEffectiveUserRules(localData);
+}
+
+async function mirrorUserRulesToStorage(rulesObj, { synced = true } = {}) {
+  const normalized = validateAndNormalizeUserRules(rulesObj || {}, { strict: false });
+  const stored = {
+    schema_version: 1,
+    updated_at: Number(rulesObj?.updated_at) || Math.floor(Date.now() / 1000),
+    synced: Boolean(synced),
+    allowlist_domains: normalized.allowlist_domains,
+    blocklist_domains: normalized.blocklist_domains,
+    custom_brands: normalized.custom_brands,
+    fingerprint: String(rulesObj?.fingerprint || ""),
+    limits: rulesObj?.limits || { ...USER_RULES_LIMITS }
+  };
+  await chrome.storage.local.set({
+    userRules: stored,
+    userAllowlistDomains: stored.allowlist_domains
+  });
+  await syncUserBlocklistDnrRules();
+  return stored;
+}
+
+function hasAnyUserRules(rules) {
+  if (!rules || typeof rules !== "object") return false;
+  return (
+    (Array.isArray(rules.allowlist_domains) && rules.allowlist_domains.length > 0) ||
+    (Array.isArray(rules.blocklist_domains) && rules.blocklist_domains.length > 0) ||
+    (rules.custom_brands && Object.keys(rules.custom_brands).length > 0)
+  );
+}
+
+async function maybeInitialMergeSyncUserRules() {
+  await withStorageLock("userRulesInitialSync", async () => {
+    try {
+      const localData = await chrome.storage.local.get(["userRules", "userAllowlistDomains"]);
+      const alreadySynced = Boolean(localData?.userRules?.synced === true);
+      if (alreadySynced) return;
+
+      const localEffective = readEffectiveUserRules(localData);
+      if (hasAnyUserRules(localEffective)) {
+        const res = await sendNativeRequest("import_user_rules", {
+          mode: "merge",
+          rules: {
+            schema_version: 1,
+            allowlist_domains: localEffective.allowlist_domains,
+            blocklist_domains: localEffective.blocklist_domains,
+            custom_brands: localEffective.custom_brands
+          }
+        });
+        if (res?.rules) {
+          await mirrorUserRulesToStorage(res.rules, { synced: true });
+        }
+      } else {
+        const backendRules = await sendNativeRequest("get_user_rules", {});
+        if (backendRules && typeof backendRules === "object") {
+          await mirrorUserRulesToStorage(backendRules, { synced: true });
+        }
+      }
+    } catch (_err) {
+      // Best-effort sync; не ломаем основной поток health/scan
+    }
+  });
+}
 
 if (chrome.alarms?.onAlarm?.addListener) {
   chrome.alarms.onAlarm.addListener(async (alarm) => {
@@ -320,7 +393,16 @@ chrome.runtime.onStartup.addListener(async () => {
 });
 
 chrome.storage.onChanged.addListener(async (changes, area) => {
-  if (area === "local" && (changes.autoGuardEnabled || changes.userAllowlistDomains)) {
+  if (area !== "local") return;
+  if (changes.userRules || changes.userAllowlistDomains) {
+    try {
+      await chrome.storage.local.remove("extensionScanCache");
+    } catch (_e) {
+      // Ignore
+    }
+  }
+  if (changes.autoGuardEnabled || changes.userRules || changes.userAllowlistDomains) {
+    await syncUserBlocklistDnrRules();
     await syncPreemptiveDnrRules();
   }
 });
@@ -484,7 +566,8 @@ async function performScanWithFallback(
   }
 
   // Zero-Setup Lite Engine Fallback (100% offline in browser)
-  const liteReport = liteEngine.scan({ url, renderedHtml });
+  const effectiveUserRules = await getEffectiveUserRulesFromStorage();
+  const liteReport = liteEngine.scan({ url, renderedHtml, userRules: effectiveUserRules });
   await saveLiteScanReport(liteReport);
   await saveTabAndLastReport(tabId, liteReport);
   return liteReport;
@@ -593,25 +676,37 @@ chrome.webNavigation.onBeforeNavigate.addListener(async (details) => {
     await chrome.storage.session.set({ tabLatestNavUrl });
   });
 
-  const {
-    autoGuardEnabled = false,
-    allowedOnceUrls = [],
-    userAllowlistDomains = [],
-    protectOneTimeLinks = true
-  } = await chrome.storage.local.get([
+  const localNavData = await chrome.storage.local.get([
     "autoGuardEnabled",
     "allowedOnceUrls",
+    "userRules",
     "userAllowlistDomains",
     "protectOneTimeLinks"
   ]);
+  const {
+    autoGuardEnabled = false,
+    allowedOnceUrls = [],
+    protectOneTimeLinks = true
+  } = localNavData;
   if (!autoGuardEnabled) return;
 
+  const effectiveRules = readEffectiveUserRules(localNavData);
+  let navHost = "";
   try {
-    const navHost = new URL(targetUrl).hostname;
-    if (isDomainAllowlisted(navHost, userAllowlistDomains)) {
-      return;
-    }
+    navHost = new URL(targetUrl).hostname;
   } catch (_e) {
+    return;
+  }
+
+  // Fail-closed: Blocklist проверяется ПЕРЕД Allowlist
+  if (isDomainBlocklisted(navHost, effectiveRules.blocklist_domains)) {
+    const blockReport = liteEngine.scan({ url: targetUrl, userRules: effectiveRules });
+    await saveTabAndLastReport(details.tabId, blockReport);
+    await applyAutoGuardAction(details.tabId, targetUrl, blockReport);
+    return;
+  }
+
+  if (isDomainAllowlisted(navHost, effectiveRules.allowlist_domains)) {
     return;
   }
 
@@ -663,19 +758,25 @@ if (chrome.webNavigation?.onCompleted?.addListener) {
     // Lite Auto-Guard post-load DOM scan upgrade (only if URL-only Lite report was UNVERIFIED/SUSPICIOUS)
     if (!completedUrl.startsWith("http://") && !completedUrl.startsWith("https://")) return;
 
-    const {
-      autoGuardEnabled = false,
-      userAllowlistDomains = []
-    } = await chrome.storage.local.get(["autoGuardEnabled", "userAllowlistDomains"]);
+    const localCompletedData = await chrome.storage.local.get([
+      "autoGuardEnabled",
+      "userRules",
+      "userAllowlistDomains"
+    ]);
+    const autoGuardEnabled = Boolean(localCompletedData.autoGuardEnabled);
     if (!autoGuardEnabled) return;
 
     if (tabAllowedOnceUrls[tabKey] === completedUrl) {
       return;
     }
 
+    const effectiveRules = readEffectiveUserRules(localCompletedData);
     try {
       const host = new URL(completedUrl).hostname;
-      if (isDomainAllowlisted(host, userAllowlistDomains)) {
+      if (
+        !isDomainBlocklisted(host, effectiveRules.blocklist_domains) &&
+        isDomainAllowlisted(host, effectiveRules.allowlist_domains)
+      ) {
         return;
       }
     } catch (_e) {
@@ -718,7 +819,11 @@ if (chrome.webNavigation?.onCompleted?.addListener) {
     }
     if (!renderedHtml) return;
 
-    const upgradedReport = liteEngine.scan({ url: completedUrl, renderedHtml });
+    const upgradedReport = liteEngine.scan({
+      url: completedUrl,
+      renderedHtml,
+      userRules: effectiveRules
+    });
     await saveLiteScanReport(upgradedReport);
     await saveTabAndLastReport(details.tabId, upgradedReport);
 
@@ -829,6 +934,7 @@ async function handleNativeCallWithFallback(action, payload = {}) {
     try {
       const data = await sendNativeRequest("health", {});
       await markNativeAvailable();
+      await maybeInitialMergeSyncUserRules();
       return { ...data, engine_mode: "deep" };
     } catch (err) {
       if (err?.isNativeUnavailable === true) {
@@ -940,6 +1046,110 @@ async function handleNativeCallWithFallback(action, payload = {}) {
     }
   }
 
+  if (action === "get_user_rules") {
+    if (inCooldown) {
+      return getEffectiveUserRulesFromStorage();
+    }
+    try {
+      await maybeInitialMergeSyncUserRules();
+      const data = await sendNativeRequest("get_user_rules", {});
+      await mirrorUserRulesToStorage(data, { synced: true });
+      return data;
+    } catch (err) {
+      if (err?.isNativeUnavailable === true) {
+        await markNativeUnavailable(err.message);
+        return getEffectiveUserRulesFromStorage();
+      }
+      throw err;
+    }
+  }
+
+  if (action === "save_user_rules") {
+    const validated = validateAndNormalizeUserRules(payload, { strict: true });
+    if (inCooldown) {
+      return mirrorUserRulesToStorage(
+        {
+          ...validated,
+          updated_at: Math.floor(Date.now() / 1000)
+        },
+        { synced: false }
+      );
+    }
+    try {
+      const data = await sendNativeRequest("save_user_rules", validated);
+      await mirrorUserRulesToStorage(data, { synced: true });
+      return data;
+    } catch (err) {
+      if (err?.isNativeUnavailable === true) {
+        await markNativeUnavailable(err.message);
+        return mirrorUserRulesToStorage(
+          {
+            ...validated,
+            updated_at: Math.floor(Date.now() / 1000)
+          },
+          { synced: false }
+        );
+      }
+      throw err;
+    }
+  }
+
+  if (action === "import_user_rules") {
+    const mode = String(payload?.mode || "merge").trim().toLowerCase();
+    const rulesPayload = payload && "rules" in payload ? payload.rules : payload;
+    if (inCooldown) {
+      const current = await getEffectiveUserRulesFromStorage();
+      const res = mergeOrReplaceUserRules(current, rulesPayload, mode);
+      await mirrorUserRulesToStorage(res.rules, { synced: false });
+      return res;
+    }
+    try {
+      const data = await sendNativeRequest("import_user_rules", { mode, rules: rulesPayload });
+      if (data?.rules) {
+        await mirrorUserRulesToStorage(data.rules, { synced: true });
+      }
+      return data;
+    } catch (err) {
+      if (err?.isNativeUnavailable === true) {
+        await markNativeUnavailable(err.message);
+        const current = await getEffectiveUserRulesFromStorage();
+        const res = mergeOrReplaceUserRules(current, rulesPayload, mode);
+        await mirrorUserRulesToStorage(res.rules, { synced: false });
+        return res;
+      }
+      throw err;
+    }
+  }
+
+  if (action === "export_user_rules") {
+    if (inCooldown) {
+      const current = await getEffectiveUserRulesFromStorage();
+      return {
+        schema_version: 1,
+        exported_at: Math.floor(Date.now() / 1000),
+        allowlist_domains: current.allowlist_domains,
+        blocklist_domains: current.blocklist_domains,
+        custom_brands: current.custom_brands
+      };
+    }
+    try {
+      return await sendNativeRequest("export_user_rules", {});
+    } catch (err) {
+      if (err?.isNativeUnavailable === true) {
+        await markNativeUnavailable(err.message);
+        const current = await getEffectiveUserRulesFromStorage();
+        return {
+          schema_version: 1,
+          exported_at: Math.floor(Date.now() / 1000),
+          allowlist_domains: current.allowlist_domains,
+          blocklist_domains: current.blocklist_domains,
+          custom_brands: current.custom_brands
+        };
+      }
+      throw err;
+    }
+  }
+
   try {
     return await sendNativeRequest(action, payload);
   } catch (err) {
@@ -999,11 +1209,34 @@ chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
           sendResponse({ ok: false, error: "Invalid URL host" });
           return;
         }
-        const { userAllowlistDomains = [] } = await chrome.storage.local.get("userAllowlistDomains");
-        if (!userAllowlistDomains.includes(host)) {
-          await chrome.storage.local.set({
-            userAllowlistDomains: [...userAllowlistDomains, host].slice(-100)
-          });
+        const effective = await getEffectiveUserRulesFromStorage();
+        const nextAllow = effective.allowlist_domains.includes(host)
+          ? effective.allowlist_domains
+          : [...effective.allowlist_domains, host].slice(-USER_RULES_LIMITS.allowlist_domains);
+        // Удаляем домен (и любые точные/родительские совпадения, если совпадает) из blocklist_domains
+        const nextBlock = effective.blocklist_domains.filter((d) => d !== host);
+        const nextPayload = {
+          schema_version: 1,
+          allowlist_domains: nextAllow,
+          blocklist_domains: nextBlock,
+          custom_brands: effective.custom_brands
+        };
+
+        let syncedToBackend = false;
+        try {
+          const state = await getNativeHostState();
+          if (!isNativeInCooldown(state)) {
+            const saved = await sendNativeRequest("save_user_rules", nextPayload);
+            if (saved && Array.isArray(saved.allowlist_domains)) {
+              await mirrorUserRulesToStorage(saved, { synced: true });
+              syncedToBackend = true;
+            }
+          }
+        } catch (_syncErr) {
+          syncedToBackend = false;
+        }
+        if (!syncedToBackend) {
+          await mirrorUserRulesToStorage(nextPayload, { synced: false });
         }
         await removeSyncBlockRule(safeUrl);
         sendResponse({ ok: true, domain: host });

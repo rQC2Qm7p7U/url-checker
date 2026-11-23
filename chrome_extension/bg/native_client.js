@@ -22,7 +22,11 @@
     "test_api_key",
     "get_accelerators_status",
     "install_accelerators",
-    "cancel_accelerators_install"
+    "cancel_accelerators_install",
+    "get_user_rules",
+    "save_user_rules",
+    "import_user_rules",
+    "export_user_rules"
   ]);
 
   let nativePort = null;

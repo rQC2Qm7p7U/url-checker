@@ -935,3 +935,196 @@ test("background.js: evicts oldest half of liteScanHistory on storage.local Quot
   assert.equal(h.localStore.liteScanHistory.length, 5);
   assert.equal(h.localStore.liteScanHistory[0].scan_id, res.data.scan_id);
 });
+
+test("ext_utils.js: readEffectiveUserRules preserves userAllowlistDomains backcompat and enforces blocklist > allowlist", () => {
+  const legacy = utils.readEffectiveUserRules({
+    userAllowlistDomains: ["intranet.company.example", "com"]
+  });
+  assert.deepEqual(legacy.allowlist_domains, ["intranet.company.example"]);
+  assert.deepEqual(legacy.blocklist_domains, []);
+
+  const conflict = utils.readEffectiveUserRules({
+    userRules: {
+      schema_version: 1,
+      allowlist_domains: ["both.example", "safe.example"],
+      blocklist_domains: ["both.example"],
+      custom_brands: { mycorp: ["mycorp.io"] }
+    }
+  });
+  assert.deepEqual(conflict.allowlist_domains, ["safe.example"]);
+  assert.deepEqual(conflict.blocklist_domains, ["both.example"]);
+  assert.deepEqual(conflict.custom_brands, { mycorp: ["mycorp.io"] });
+});
+
+test("background.js: user Blocklist DNR 600000+ works with failNative=true and clears completely when autoGuardEnabled=false", async () => {
+  const h = createBackgroundHarness({
+    initialLocal: {
+      autoGuardEnabled: true,
+      userRules: {
+        schema_version: 1,
+        updated_at: 1763940000,
+        allowlist_domains: ["safe.example"],
+        blocklist_domains: ["scam-one.xyz", "scam-two.xyz"],
+        custom_brands: {}
+      }
+    },
+    failNative: true
+  });
+
+  await h.listeners.onInstalled[0]();
+  const userRulesDnr = Array.from(h.dynamicRules.values()).filter((r) => r.id >= 600000 && r.id < 600500);
+  assert.equal(userRulesDnr.length, 2);
+  assert.equal(userRulesDnr[0].priority, 2);
+  assert.deepEqual(
+    userRulesDnr.map((r) => r.condition.requestDomains[0]).sort(),
+    ["scam-one.xyz", "scam-two.xyz"]
+  );
+
+  // Add a per-URL rule and feed rule to verify disabling Auto-Guard clears ALL three ranges
+  h.dynamicRules.set(2500, { id: 2500, priority: 1, action: { type: "block" }, condition: { requestDomains: ["a.xyz"] } });
+  h.dynamicRules.set(500001, { id: 500001, priority: 1, action: { type: "block" }, condition: { requestDomains: ["b.xyz"] } });
+
+  h.localStore.autoGuardEnabled = false;
+  await h.listeners.onStorageChanged[0]({ autoGuardEnabled: { oldValue: true, newValue: false } }, "local");
+  assert.equal(h.dynamicRules.size, 0);
+});
+
+test("background.js: Initial Merge Sync (Lite -> Deep) merges local userRules without overwriting", async () => {
+  const h = createBackgroundHarness({
+    initialLocal: {
+      userRules: {
+        schema_version: 1,
+        updated_at: 1763940000,
+        synced: false,
+        allowlist_domains: ["local-safe.example"],
+        blocklist_domains: ["local-bad.xyz"],
+        custom_brands: { mycorp: ["mycorp.io"] }
+      }
+    },
+    nativeHandler: (msg) => {
+      if (msg.action === "health") {
+        return {
+          id: msg.id,
+          ok: true,
+          data: { status: "ok", version: "3.7.0", capabilities: { aiodns: true, playwright: true, feeds: {} } }
+        };
+      }
+      if (msg.action === "import_user_rules") {
+        return {
+          id: msg.id,
+          ok: true,
+          data: {
+            rules: {
+              schema_version: 1,
+              updated_at: 1763950000,
+              allowlist_domains: ["backend-safe.example", "local-safe.example"],
+              blocklist_domains: ["local-bad.xyz"],
+              custom_brands: { mycorp: ["mycorp.io"] }
+            },
+            summary: { mode: msg.payload.mode, added_allowlist: 1, added_blocklist: 1, added_brands: 1, skipped_invalid: [] }
+          }
+        };
+      }
+      return { id: msg.id, ok: true, data: {} };
+    }
+  });
+
+  const dashboardSender = { id: h.EXT_ID, url: `chrome-extension://${h.EXT_ID}/dashboard.html` };
+  const resp = await new Promise((resolve) => {
+    h.listeners.onMessage[0]({ type: "URL_CHECKER_NATIVE_CALL", action: "health", payload: {} }, dashboardSender, resolve);
+  });
+
+  assert.equal(resp.ok, true);
+  assert.equal(resp.data.engine_mode, "deep");
+  const mergeCall = h.nativeCalls.find((c) => c.action === "import_user_rules");
+  assert.ok(mergeCall, "Expected import_user_rules merge call on first Deep health");
+  assert.equal(mergeCall.payload.mode, "merge");
+  assert.equal(h.localStore.userRules.synced, true);
+  assert.deepEqual(
+    JSON.parse(JSON.stringify(h.localStore.userRules.allowlist_domains)),
+    ["backend-safe.example", "local-safe.example"]
+  );
+  assert.deepEqual(
+    JSON.parse(JSON.stringify(h.localStore.userAllowlistDomains)),
+    ["backend-safe.example", "local-safe.example"]
+  );
+});
+
+test("background.js: URL_CHECKER_TRUST_DOMAIN removes domain from blocklist and DNR 600000+, and userRules change clears extensionScanCache", async () => {
+  const h = createBackgroundHarness({
+    initialLocal: {
+      autoGuardEnabled: true,
+      extensionScanCache: { "https://blocked-site.xyz/": { ts: Date.now(), report: { verdict: "CRITICAL" } } },
+      userRules: {
+        schema_version: 1,
+        updated_at: 1763940000,
+        synced: false,
+        allowlist_domains: [],
+        blocklist_domains: ["blocked-site.xyz"],
+        custom_brands: {}
+      }
+    },
+    failNative: true
+  });
+
+  await h.listeners.onInstalled[0]();
+  assert.equal(Array.from(h.dynamicRules.values()).filter((r) => r.id >= 600000 && r.id < 600500).length, 1);
+
+  const warningSender = { id: h.EXT_ID, url: `chrome-extension://${h.EXT_ID}/warning.html?id=1` };
+  const trustResp = await new Promise((resolve) => {
+    h.listeners.onMessage[0](
+      { type: "URL_CHECKER_TRUST_DOMAIN", url: "https://blocked-site.xyz/page" },
+      warningSender,
+      resolve
+    );
+  });
+  assert.equal(trustResp.ok, true);
+  assert.ok(h.localStore.userRules.allowlist_domains.includes("blocked-site.xyz"));
+  assert.ok(!h.localStore.userRules.blocklist_domains.includes("blocked-site.xyz"));
+  assert.equal(Array.from(h.dynamicRules.values()).filter((r) => r.id >= 600000 && r.id < 600500).length, 0);
+
+  // Trigger storage.onChanged for userRules -> extensionScanCache must be removed
+  await h.listeners.onStorageChanged[0]({ userRules: { oldValue: {}, newValue: h.localStore.userRules } }, "local");
+  assert.equal(h.localStore.extensionScanCache, undefined);
+});
+
+test("background.js: Lite mode supports save/get/import/export user_rules and Custom Brands in Lite Engine", async () => {
+  const h = createBackgroundHarness({
+    initialLocal: {},
+    failNative: true
+  });
+  const dashboardSender = { id: h.EXT_ID, url: `chrome-extension://${h.EXT_ID}/dashboard.html` };
+  const call = (action, payload = {}) =>
+    new Promise((resolve) => {
+      h.listeners.onMessage[0]({ type: "URL_CHECKER_NATIVE_CALL", action, payload }, dashboardSender, resolve);
+    });
+
+  const saveRes = await call("save_user_rules", {
+    allowlist_domains: ["intranet.example.org"],
+    blocklist_domains: ["blocked-lite.xyz"],
+    custom_brands: { mycorp: ["mycorp.io"] }
+  });
+  assert.equal(saveRes.ok, true);
+  assert.deepEqual(JSON.parse(JSON.stringify(saveRes.data.blocklist_domains)), ["blocked-lite.xyz"]);
+
+  // Lite scan on blocklisted domain -> CRITICAL USER_BLOCKLIST_MATCH
+  const blockScan = await call("scan", { url: "https://blocked-lite.xyz/login" });
+  assert.equal(blockScan.ok, true);
+  assert.equal(blockScan.data.verdict, "CRITICAL");
+  assert.ok(blockScan.data.findings.some((f) => f.id === "USER_BLOCKLIST_MATCH"));
+
+  // Lite scan on custom brand impersonation -> catches mycorp
+  const brandScan = await call("scan", { url: "https://mycorp-login.xyz/auth" });
+  assert.equal(brandScan.ok, true);
+  assert.ok(
+    brandScan.data.findings.some(
+      (f) => f.id === "URL_BRAND_COMBOSQUATTING" || f.id === "URL_BRAND_TYPOSQUATTING"
+    )
+  );
+
+  // Export in Lite mode
+  const expRes = await call("export_user_rules");
+  assert.equal(expRes.ok, true);
+  assert.equal(expRes.data.schema_version, 1);
+  assert.deepEqual(JSON.parse(JSON.stringify(expRes.data.custom_brands)), { mycorp: ["mycorp.io"] });
+});
