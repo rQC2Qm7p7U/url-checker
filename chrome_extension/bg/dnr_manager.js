@@ -57,7 +57,7 @@
       } catch (err) {
         const { autoGuardEnabled = false } = await chrome.storage.local.get("autoGuardEnabled");
         if (autoGuardEnabled && typeof onSyncError === "function") {
-          await onSyncError(err?.message);
+          await onSyncError(err);
         }
       }
     }

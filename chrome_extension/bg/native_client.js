@@ -29,10 +29,16 @@
   const pendingNativeRequests = new Map();
 
   function createNativeClient({ onHealthyResponse } = {}) {
-    function rejectAllPendingNative(reason) {
+    function makeUnavailableError(message) {
+      const err = new Error(message);
+      err.isNativeUnavailable = true;
+      return err;
+    }
+
+    function rejectAllPendingNative(reason, isUnavailable = true) {
       for (const [reqId, entry] of pendingNativeRequests.entries()) {
         clearTimeout(entry.timer);
-        entry.reject(new Error(reason));
+        entry.reject(isUnavailable ? makeUnavailableError(reason) : new Error(reason));
         pendingNativeRequests.delete(reqId);
       }
     }
@@ -58,7 +64,9 @@
           }
           entry.resolve(msg.data);
         } else {
-          entry.reject(new Error(msg.error || "Ошибка выполнения запроса в Native Host."));
+          const bizErr = new Error(msg.error || "Ошибка выполнения запроса в Native Host.");
+          bizErr.isNativeUnavailable = false;
+          entry.reject(bizErr);
         }
       });
 
@@ -68,7 +76,7 @@
         const hint = rawErr.toLowerCase().includes("not found")
           ? `Native Host не зарегистрирован. Выполните один раз: python3 install_native_host.py ${chrome.runtime.id}`
           : `Соединение с Native Host закрыто${rawErr ? `: ${rawErr}` : "."}`;
-        rejectAllPendingNative(hint);
+        rejectAllPendingNative(hint, true);
       });
 
       nativePort = port;
@@ -83,7 +91,9 @@
       return new Promise((resolve, reject) => {
         const timer = setTimeout(() => {
           pendingNativeRequests.delete(reqId);
-          reject(new Error("Превышено время ожидания ответа от Native Host."));
+          const timeoutErr = new Error("Превышено время ожидания ответа от Native Host.");
+          timeoutErr.isNativeUnavailable = false;
+          reject(timeoutErr);
         }, NATIVE_REQUEST_TIMEOUT_MS);
 
         pendingNativeRequests.set(reqId, { resolve, reject, timer });
@@ -96,7 +106,7 @@
           pendingNativeRequests.delete(reqId);
           nativePort = null;
           reject(
-            new Error(
+            makeUnavailableError(
               err?.message ||
                 `Не удалось подключиться к Native Host. Выполните: python3 install_native_host.py ${chrome.runtime.id}`
             )

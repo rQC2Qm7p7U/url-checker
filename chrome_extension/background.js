@@ -1,4 +1,12 @@
-importScripts("ext_utils.js", "bg/native_client.js", "bg/dnr_manager.js");
+importScripts(
+  "ext_utils.js",
+  "bg/lite_brands.js",
+  "bg/lite_url_analyzer.js",
+  "bg/lite_content_analyzer.js",
+  "bg/lite_engine.js",
+  "bg/native_client.js",
+  "bg/dnr_manager.js"
+);
 
 const {
   isOneTimeOrSensitiveUrl,
@@ -7,9 +15,40 @@ const {
   sanitizeHttpNavUrl
 } = globalThis.UrlCheckerUtils;
 
+const liteEngine = globalThis.UrlCheckerLiteEngine.createLiteEngine({
+  brandsConfig: globalThis.UrlCheckerLiteBrands
+});
+
 const MENU_SCAN_LINK_ID = "url-checker-scan-link";
 const MENU_SCAN_PAGE_ID = "url-checker-scan-page";
 const CACHE_TTL_MS = 5 * 60 * 1000;
+const CACHE_MAX_ITEMS = 50;
+const NATIVE_COOLDOWN_MS = 60 * 1000;
+const LITE_HISTORY_MAX_ITEMS = 50;
+const LITE_HISTORY_TTL_MS = 7 * 24 * 60 * 60 * 1000;
+
+const LITE_DEMO_ITEMS = [
+  {
+    title: "PayPal тайпосквоттинг",
+    description: "Подмена символа в бренде + рисковый TLD (.xyz)",
+    url: "https://paypa1-security-verify.xyz/login"
+  },
+  {
+    title: "IDN / Punycode гомоглиф",
+    description: "Кириллический двойник домена apple.com в Punycode",
+    url: "https://xn--80ak6aa92e.com/"
+  },
+  {
+    title: "Комбосквоттинг банка",
+    description: "Упоминание защищённого бренда на стороннем домене",
+    url: "https://sber-security.xyz/auth"
+  },
+  {
+    title: "Доверенный сайт (SAFE)",
+    description: "Проверка официального домена без ложных срабатываний",
+    url: "https://google.com"
+  }
+];
 
 const storageLocks = new Map();
 
@@ -23,6 +62,12 @@ function withStorageLock(lockKey, fn) {
   });
   storageLocks.set(lockKey, tracked);
   return next;
+}
+
+function isQuotaError(err) {
+  const name = String(err?.name || "");
+  const msg = String(err?.message || "");
+  return /quota/i.test(name) || /quota|QUOTA_BYTES/i.test(msg);
 }
 
 async function setProtectionErrorBadge(reason) {
@@ -49,9 +94,184 @@ async function clearProtectionErrorBadge() {
   }
 }
 
+async function getNativeHostState() {
+  try {
+    const { nativeHostState } = await chrome.storage.session.get("nativeHostState");
+    if (nativeHostState && typeof nativeHostState === "object") {
+      return nativeHostState;
+    }
+  } catch (_e) {
+    // Ignore
+  }
+  return { available: false, unavailableUntil: 0, reason: "" };
+}
+
+function isNativeInCooldown(state) {
+  return Boolean(
+    state &&
+      typeof state.unavailableUntil === "number" &&
+      Date.now() < state.unavailableUntil
+  );
+}
+
+async function markNativeAvailable() {
+  await clearProtectionErrorBadge();
+  try {
+    await chrome.storage.session.set({
+      nativeHostState: { available: true, unavailableUntil: 0, reason: "" }
+    });
+  } catch (_e) {
+    // Ignore
+  }
+  try {
+    const { hasEverConnectedNative = false } = await chrome.storage.local.get("hasEverConnectedNative");
+    if (!hasEverConnectedNative) {
+      await chrome.storage.local.set({ hasEverConnectedNative: true });
+    }
+  } catch (_e) {
+    // Ignore
+  }
+}
+
+async function markNativeUnavailable(reason) {
+  try {
+    await chrome.storage.session.set({
+      nativeHostState: {
+        available: false,
+        unavailableUntil: Date.now() + NATIVE_COOLDOWN_MS,
+        reason: String(reason || "Native Host недоступен")
+      }
+    });
+  } catch (_e) {
+    // Ignore
+  }
+}
+
+async function resetNativeCooldown() {
+  try {
+    await chrome.storage.session.set({
+      nativeHostState: { available: false, unavailableUntil: 0, reason: "" }
+    });
+  } catch (_e) {
+    // Ignore
+  }
+}
+
+function buildLiteHealthPayload(reason = "") {
+  return {
+    status: "lite",
+    engine_mode: "lite",
+    native_error: String(reason || ""),
+    brands_count: liteEngine.brandsCount,
+    capabilities: {
+      aiodns: false,
+      playwright: false,
+      feeds: {}
+    }
+  };
+}
+
+function sanitizeReportForLocalStorage(report) {
+  if (!report || typeof report !== "object") return report;
+  const findings = Array.isArray(report.findings)
+    ? report.findings.slice(0, 20).map((f) => ({
+        ...f,
+        evidence: String(f?.evidence || "").slice(0, 200)
+      }))
+    : [];
+  return {
+    ...report,
+    findings
+  };
+}
+
+async function getLiteScanHistory() {
+  const { liteScanHistory = [] } = await chrome.storage.local.get("liteScanHistory");
+  if (!Array.isArray(liteScanHistory)) return [];
+  const cutoff = Date.now() - LITE_HISTORY_TTL_MS;
+  return liteScanHistory.filter((item) => {
+    if (!item || typeof item !== "object") return false;
+    const ts = Date.parse(item.timestamp || "");
+    return Number.isNaN(ts) || ts >= cutoff;
+  });
+}
+
+async function saveLiteScanReport(report) {
+  await withStorageLock("liteScanHistory", async () => {
+    const clean = sanitizeReportForLocalStorage(report);
+    const existing = await getLiteScanHistory();
+    let updated = [clean, ...existing.filter((r) => r.scan_id !== clean.scan_id)].slice(
+      0,
+      LITE_HISTORY_MAX_ITEMS
+    );
+    try {
+      await chrome.storage.local.set({ liteScanHistory: updated });
+    } catch (err) {
+      if (isQuotaError(err)) {
+        const keepCount = Math.max(1, Math.floor(updated.length / 2));
+        updated = updated.slice(0, keepCount);
+        try {
+          await chrome.storage.local.set({ liteScanHistory: updated });
+        } catch (_retryErr) {
+          // Give up gracefully without breaking scan flow
+        }
+      }
+    }
+  });
+}
+
+async function findLiteScanById(scanId) {
+  const history = await getLiteScanHistory();
+  const inHistory = history.find((item) => item.scan_id === scanId);
+  if (inHistory) return inHistory;
+
+  const { tabReports = {} } = await chrome.storage.session.get("tabReports");
+  for (const report of Object.values(tabReports)) {
+    if (report && report.scan_id === scanId) {
+      return report;
+    }
+  }
+  return null;
+}
+
+async function clearLiteScanHistory() {
+  await withStorageLock("liteScanHistory", async () => {
+    await chrome.storage.local.set({ liteScanHistory: [] });
+  });
+}
+
+async function computeLiteMetrics() {
+  const history = await getLiteScanHistory();
+  const totalScans = history.length;
+  const cachedHits = history.filter((r) => Boolean(r.cached)).length;
+  const totalDur = history.reduce((acc, r) => acc + (Number(r.duration_ms) || 0), 0);
+  const avgDurationMs = totalScans > 0 ? Math.round(totalDur / totalScans) : 0;
+  return {
+    total_scans: totalScans,
+    cached_hits: cachedHits,
+    avg_duration_ms: avgDurationMs,
+    engine_mode: "lite",
+    brands_count: liteEngine.brandsCount
+  };
+}
+
 const { sendNativeRequest } = globalThis.UrlCheckerNativeClient.createNativeClient({
-  onHealthyResponse: clearProtectionErrorBadge
+  onHealthyResponse: () => {
+    void markNativeAvailable();
+  }
 });
+
+async function handleDnrSyncError(err) {
+  const reason = typeof err === "string" ? err : err?.message;
+  if (err && err.isNativeUnavailable === true) {
+    await markNativeUnavailable(reason);
+    const { hasEverConnectedNative = false } = await chrome.storage.local.get("hasEverConnectedNative");
+    if (!hasEverConnectedNative) {
+      return;
+    }
+  }
+  await setProtectionErrorBadge(reason);
+}
 
 const {
   DNR_SYNC_ALARM_NAME,
@@ -61,7 +281,7 @@ const {
   removeSyncBlockRule
 } = globalThis.UrlCheckerDnrManager.createDnrManager({
   sendNativeRequest,
-  onSyncError: setProtectionErrorBadge,
+  onSyncError: handleDnrSyncError,
   utils: globalThis.UrlCheckerUtils
 });
 
@@ -159,21 +379,56 @@ async function getCachedExtensionReport(url) {
 async function setCachedExtensionReport(url, report) {
   await withStorageLock("extensionScanCache", async () => {
     const { extensionScanCache = {} } = await chrome.storage.local.get("extensionScanCache");
-    extensionScanCache[url] = { ts: Date.now(), report };
+    extensionScanCache[url] = { ts: Date.now(), report: sanitizeReportForLocalStorage(report) };
     const keys = Object.keys(extensionScanCache);
-    if (keys.length > 100) {
-      delete extensionScanCache[keys[0]];
+    while (keys.length > CACHE_MAX_ITEMS) {
+      const oldest = keys.shift();
+      delete extensionScanCache[oldest];
     }
-    await chrome.storage.local.set({ extensionScanCache });
+    try {
+      await chrome.storage.local.set({ extensionScanCache });
+    } catch (err) {
+      if (isQuotaError(err)) {
+        const remainingKeys = Object.keys(extensionScanCache);
+        const dropCount = Math.max(1, Math.ceil(remainingKeys.length / 2));
+        for (let i = 0; i < dropCount; i++) {
+          delete extensionScanCache[remainingKeys[i]];
+        }
+        try {
+          await chrome.storage.local.set({ extensionScanCache });
+        } catch (_retryErr) {
+          // Ignore quota error after eviction
+        }
+      }
+    }
   });
 }
 
-async function performBackendScan(
+async function saveTabAndLastReport(tabId, report) {
+  if (tabId) {
+    await withStorageLock("tabReports", async () => {
+      const { tabReports = {} } = await chrome.storage.session.get("tabReports");
+      tabReports[String(tabId)] = report;
+      await chrome.storage.session.set({ tabReports });
+    });
+  }
+  try {
+    await chrome.storage.local.set({
+      lastScanReport: sanitizeReportForLocalStorage(report)
+    });
+  } catch (_e) {
+    // Ignore quota errors on lastScanReport
+  }
+  await updateTabBadge(tabId, report.verdict, report.risk_score);
+}
+
+async function performScanWithFallback(
   url,
   renderedHtml = null,
   forceRescan = false,
   tabId = null,
-  skipNetworkFetch = false
+  skipNetworkFetch = false,
+  extraOptions = {}
 ) {
   if (!forceRescan && !renderedHtml) {
     const cached = await getCachedExtensionReport(url);
@@ -183,36 +438,56 @@ async function performBackendScan(
     }
   }
 
-  const {
-    scanExternalScripts = true,
-    enableReputation = true
-  } = await chrome.storage.local.get(["scanExternalScripts", "enableReputation"]);
+  const nativeState = await getNativeHostState();
+  const inCooldown = isNativeInCooldown(nativeState);
 
-  const report = await sendNativeRequest("scan", {
-    url,
-    rendered_html: renderedHtml,
-    scan_external_scripts: Boolean(scanExternalScripts),
-    enable_reputation: Boolean(enableReputation),
-    force_rescan: forceRescan,
-    skip_network_fetch: skipNetworkFetch
-  });
+  if (!inCooldown) {
+    const {
+      scanExternalScripts = true,
+      enableReputation = true
+    } = await chrome.storage.local.get(["scanExternalScripts", "enableReputation"]);
 
-  if (!renderedHtml) {
-    await setCachedExtensionReport(url, report);
+    try {
+      const rawReport = await sendNativeRequest("scan", {
+        url,
+        rendered_html: renderedHtml,
+        scan_external_scripts:
+          extraOptions.scan_external_scripts !== undefined
+            ? Boolean(extraOptions.scan_external_scripts)
+            : Boolean(scanExternalScripts),
+        enable_reputation:
+          extraOptions.enable_reputation !== undefined
+            ? Boolean(extraOptions.enable_reputation)
+            : Boolean(enableReputation),
+        enable_headless: Boolean(extraOptions.enable_headless),
+        force_rescan: forceRescan,
+        skip_network_fetch: skipNetworkFetch
+      });
+
+      const report = {
+        ...rawReport,
+        engine_mode: rawReport?.engine_mode || "deep"
+      };
+      await markNativeAvailable();
+
+      if (!renderedHtml) {
+        await setCachedExtensionReport(url, report);
+      }
+      await saveTabAndLastReport(tabId, report);
+      return report;
+    } catch (err) {
+      if (err?.isNativeUnavailable !== true) {
+        throw err;
+      }
+      await markNativeUnavailable(err.message);
+    }
   }
 
-  if (tabId) {
-    await withStorageLock("tabReports", async () => {
-      const { tabReports = {} } = await chrome.storage.session.get("tabReports");
-      tabReports[String(tabId)] = report;
-      await chrome.storage.session.set({ tabReports });
-    });
-  }
-  await chrome.storage.local.set({
-    lastScanReport: report
-  });
-  await updateTabBadge(tabId, report.verdict, report.risk_score);
-  return report;
+  // Zero-Setup Lite Engine Fallback (100% offline in browser)
+  const liteReport = liteEngine.scan({ url, renderedHtml });
+  await saveLiteScanReport(liteReport);
+  await saveTabAndLastReport(tabId, liteReport);
+  return liteReport;
 }
 
 function resolveRecommendedAction(report) {
@@ -239,6 +514,7 @@ async function createWarningEntry(targetUrl, report, actionMode = "hard_block") 
       score: report.risk_score,
       summary: String(report.summary || "").slice(0, 400),
       scan_id: report.scan_id,
+      engine_mode: report.engine_mode || "deep",
       action_mode: actionMode,
       top_findings: topFindings,
       createdAt: Date.now()
@@ -275,6 +551,26 @@ async function armRuntimeGuardForTab(tabId, targetUrl, report) {
     type: "URL_CHECKER_ENABLE_RUNTIME_GUARD",
     guard: guardPayload
   });
+}
+
+async function applyAutoGuardAction(tabId, targetUrl, report) {
+  const action = resolveRecommendedAction(report);
+  if (action === "hard_block" || action === "soft_warn") {
+    const warningId = await createWarningEntry(targetUrl, report, action);
+    if (action === "hard_block") {
+      await registerSyncBlockRule(targetUrl);
+    }
+
+    const { tabLatestNavUrl: latestMap = {} } = await chrome.storage.session.get("tabLatestNavUrl");
+    if (latestMap[String(tabId)] !== targetUrl) {
+      return;
+    }
+
+    const warnPage = chrome.runtime.getURL(`warning.html?id=${encodeURIComponent(warningId)}`);
+    await chrome.tabs.update(tabId, { url: warnPage });
+  } else if (action === "runtime_guard") {
+    await armRuntimeGuardForTab(tabId, targetUrl, report);
+  }
 }
 
 async function openDashboardTab(scanId = "") {
@@ -323,6 +619,11 @@ chrome.webNavigation.onBeforeNavigate.addListener(async (details) => {
     const remaining = allowedOnceUrls.filter((u) => u !== targetUrl);
     await chrome.storage.local.set({ allowedOnceUrls: remaining });
     await removeSyncBlockRule(targetUrl);
+    await withStorageLock("tabAllowedOnceUrls", async () => {
+      const { tabAllowedOnceUrls = {} } = await chrome.storage.session.get("tabAllowedOnceUrls");
+      tabAllowedOnceUrls[String(details.tabId)] = targetUrl;
+      await chrome.storage.session.set({ tabAllowedOnceUrls });
+    });
     return;
   }
 
@@ -331,28 +632,10 @@ chrome.webNavigation.onBeforeNavigate.addListener(async (details) => {
   const skipNetwork = Boolean(protectOneTimeLinks) && isOneTimeOrSensitiveUrl(targetUrl);
 
   try {
-    const report = await performBackendScan(targetUrl, null, false, details.tabId, skipNetwork);
-    const action = resolveRecommendedAction(report);
-
-    if (action === "hard_block" || action === "soft_warn") {
-      const warningId = await createWarningEntry(targetUrl, report, action);
-      if (action === "hard_block") {
-        await registerSyncBlockRule(targetUrl);
-      }
-
-      const { tabLatestNavUrl: latestMap = {} } = await chrome.storage.session.get("tabLatestNavUrl");
-      if (latestMap[String(details.tabId)] !== targetUrl) {
-        return;
-      }
-
-      const warnPage = chrome.runtime.getURL(`warning.html?id=${encodeURIComponent(warningId)}`);
-      await chrome.tabs.update(details.tabId, { url: warnPage });
-    } else if (action === "runtime_guard") {
-      // Мягкая защита без блокировки загрузки: включаем Runtime Guard в content.js
-      await armRuntimeGuardForTab(details.tabId, targetUrl, report);
-    }
+    const report = await performScanWithFallback(targetUrl, null, false, details.tabId, skipNetwork);
+    await applyAutoGuardAction(details.tabId, targetUrl, report);
   } catch (err) {
-    // Явно показываем красный значок '!' на иконке расширения при отказе Native Host
+    // Явно показываем красный значок '!' при бизнес-ошибке работающего Native Host
     await setProtectionErrorBadge(err?.message);
   }
 });
@@ -360,13 +643,91 @@ chrome.webNavigation.onBeforeNavigate.addListener(async (details) => {
 if (chrome.webNavigation?.onCompleted?.addListener) {
   chrome.webNavigation.onCompleted.addListener(async (details) => {
     if (details.frameId !== 0) return;
-    const { tabRuntimeGuards = {} } = await chrome.storage.session.get("tabRuntimeGuards");
-    const guard = tabRuntimeGuards[String(details.tabId)];
-    if (!guard || guard.url !== details.url) return;
-    await sendToastToTab(details.tabId, {
-      type: "URL_CHECKER_ENABLE_RUNTIME_GUARD",
-      guard
-    });
+    const tabKey = String(details.tabId);
+    const completedUrl = details.url || "";
+
+    const {
+      tabRuntimeGuards = {},
+      tabAllowedOnceUrls = {},
+      tabReports = {}
+    } = await chrome.storage.session.get(["tabRuntimeGuards", "tabAllowedOnceUrls", "tabReports"]);
+
+    const guard = tabRuntimeGuards[tabKey];
+    if (guard && guard.url === completedUrl) {
+      await sendToastToTab(details.tabId, {
+        type: "URL_CHECKER_ENABLE_RUNTIME_GUARD",
+        guard
+      });
+    }
+
+    // Lite Auto-Guard post-load DOM scan upgrade (only if URL-only Lite report was UNVERIFIED/SUSPICIOUS)
+    if (!completedUrl.startsWith("http://") && !completedUrl.startsWith("https://")) return;
+
+    const {
+      autoGuardEnabled = false,
+      userAllowlistDomains = []
+    } = await chrome.storage.local.get(["autoGuardEnabled", "userAllowlistDomains"]);
+    if (!autoGuardEnabled) return;
+
+    if (tabAllowedOnceUrls[tabKey] === completedUrl) {
+      return;
+    }
+
+    try {
+      const host = new URL(completedUrl).hostname;
+      if (isDomainAllowlisted(host, userAllowlistDomains)) {
+        return;
+      }
+    } catch (_e) {
+      return;
+    }
+
+    const currentReport = tabReports[tabKey];
+    if (!currentReport || currentReport.engine_mode !== "lite") return;
+    if (currentReport.target_url !== completedUrl) return;
+    if (currentReport.verdict !== "UNVERIFIED" && currentReport.verdict !== "SUSPICIOUS") return;
+
+    const domCheck = Array.isArray(currentReport.checks)
+      ? currentReport.checks.find((c) => c.id === "dom_content")
+      : null;
+    if (!domCheck || domCheck.status !== "skipped") return;
+
+    if (chrome.permissions?.contains) {
+      try {
+        const origin = new URL(completedUrl).origin + "/*";
+        const granted = await chrome.permissions.contains({ origins: [origin] });
+        if (!granted) return;
+      } catch (_e) {
+        return;
+      }
+    }
+
+    const injected = await ensureContentScriptInjected(details.tabId);
+    if (!injected) return;
+
+    let renderedHtml = null;
+    try {
+      const snapshotResp = await chrome.tabs.sendMessage(details.tabId, {
+        type: "URL_CHECKER_GET_DOM_SNAPSHOT"
+      });
+      if (snapshotResp?.html) {
+        renderedHtml = snapshotResp.html;
+      }
+    } catch (_e) {
+      return;
+    }
+    if (!renderedHtml) return;
+
+    const upgradedReport = liteEngine.scan({ url: completedUrl, renderedHtml });
+    await saveLiteScanReport(upgradedReport);
+    await saveTabAndLastReport(details.tabId, upgradedReport);
+
+    const { tabLatestNavUrl: latestMap = {} } = await chrome.storage.session.get("tabLatestNavUrl");
+    if (latestMap[tabKey] !== completedUrl) {
+      return;
+    }
+
+    await applyAutoGuardAction(details.tabId, completedUrl, upgradedReport);
   });
 }
 
@@ -402,7 +763,7 @@ chrome.contextMenus.onClicked.addListener(async (info, tab) => {
 
     const { protectOneTimeLinks = true } = await chrome.storage.local.get("protectOneTimeLinks");
     const skipNetwork = !renderedHtml && Boolean(protectOneTimeLinks) && isOneTimeOrSensitiveUrl(targetUrl);
-    const report = await performBackendScan(targetUrl, renderedHtml, false, tabId, skipNetwork);
+    const report = await performScanWithFallback(targetUrl, renderedHtml, false, tabId, skipNetwork);
     await sendToastToTab(tabId, {
       type: "URL_CHECKER_TOAST_RESULT",
       report
@@ -442,9 +803,152 @@ chrome.tabs.onRemoved.addListener(async (tabId) => {
         delete tabRuntimeGuards[key];
         await chrome.storage.session.set({ tabRuntimeGuards });
       }
+    }),
+    withStorageLock("tabAllowedOnceUrls", async () => {
+      const { tabAllowedOnceUrls = {} } = await chrome.storage.session.get("tabAllowedOnceUrls");
+      if (key in tabAllowedOnceUrls) {
+        delete tabAllowedOnceUrls[key];
+        await chrome.storage.session.set({ tabAllowedOnceUrls });
+      }
     })
   ]);
 });
+
+async function handleNativeCallWithFallback(action, payload = {}) {
+  const state = await getNativeHostState();
+  const inCooldown = isNativeInCooldown(state);
+
+  if (action === "health") {
+    const forceReconnect = Boolean(payload?.force_reconnect);
+    if (forceReconnect) {
+      await resetNativeCooldown();
+    } else if (inCooldown) {
+      return buildLiteHealthPayload(state.reason);
+    }
+
+    try {
+      const data = await sendNativeRequest("health", {});
+      await markNativeAvailable();
+      return { ...data, engine_mode: "deep" };
+    } catch (err) {
+      if (err?.isNativeUnavailable === true) {
+        await markNativeUnavailable(err.message);
+        return buildLiteHealthPayload(err.message);
+      }
+      throw err;
+    }
+  }
+
+  if (action === "scan") {
+    return performScanWithFallback(
+      payload?.url || "",
+      payload?.rendered_html || null,
+      Boolean(payload?.force_rescan),
+      payload?.tabId || null,
+      Boolean(payload?.skip_network_fetch),
+      payload
+    );
+  }
+
+  if (action === "get_scan") {
+    const scanId = String(payload?.scan_id || "");
+    if (scanId.startsWith("lite_")) {
+      const found = await findLiteScanById(scanId);
+      if (!found) {
+        throw new Error("Отчёт Lite-скана не найден в локальной истории.");
+      }
+      return found;
+    }
+    if (inCooldown) {
+      const found = await findLiteScanById(scanId);
+      if (found) return found;
+      throw new Error(state.reason || "Native Host недоступен.");
+    }
+    try {
+      return await sendNativeRequest("get_scan", payload);
+    } catch (err) {
+      if (err?.isNativeUnavailable === true) {
+        await markNativeUnavailable(err.message);
+        const found = await findLiteScanById(scanId);
+        if (found) return found;
+      }
+      throw err;
+    }
+  }
+
+  if (action === "history") {
+    const limit = Math.max(1, Math.min(100, Number(payload?.limit) || 30));
+    if (inCooldown) {
+      const items = await getLiteScanHistory();
+      return items.slice(0, limit);
+    }
+    try {
+      return await sendNativeRequest("history", payload);
+    } catch (err) {
+      if (err?.isNativeUnavailable === true) {
+        await markNativeUnavailable(err.message);
+        const items = await getLiteScanHistory();
+        return items.slice(0, limit);
+      }
+      throw err;
+    }
+  }
+
+  if (action === "clear_history") {
+    await clearLiteScanHistory();
+    if (inCooldown) {
+      return { cleared: true, engine_mode: "lite" };
+    }
+    try {
+      return await sendNativeRequest("clear_history", payload);
+    } catch (err) {
+      if (err?.isNativeUnavailable === true) {
+        await markNativeUnavailable(err.message);
+        return { cleared: true, engine_mode: "lite" };
+      }
+      throw err;
+    }
+  }
+
+  if (action === "metrics") {
+    if (inCooldown) {
+      return computeLiteMetrics();
+    }
+    try {
+      return await sendNativeRequest("metrics", payload);
+    } catch (err) {
+      if (err?.isNativeUnavailable === true) {
+        await markNativeUnavailable(err.message);
+        return computeLiteMetrics();
+      }
+      throw err;
+    }
+  }
+
+  if (action === "demos") {
+    if (inCooldown) {
+      return LITE_DEMO_ITEMS;
+    }
+    try {
+      return await sendNativeRequest("demos", payload);
+    } catch (err) {
+      if (err?.isNativeUnavailable === true) {
+        await markNativeUnavailable(err.message);
+        return LITE_DEMO_ITEMS;
+      }
+      throw err;
+    }
+  }
+
+  try {
+    return await sendNativeRequest(action, payload);
+  } catch (err) {
+    if (err?.isNativeUnavailable === true) {
+      await markNativeUnavailable(err.message);
+    }
+    throw err;
+  }
+}
 
 chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
   if (sender.id !== chrome.runtime.id) {
@@ -529,7 +1033,7 @@ chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
     }
     (async () => {
       try {
-        const data = await sendNativeRequest(message.action, message.payload || {});
+        const data = await handleNativeCallWithFallback(message.action, message.payload || {});
         sendResponse({ ok: true, data });
       } catch (err) {
         sendResponse({ ok: false, error: err?.message || "Ошибка Native Messaging Host." });
@@ -555,7 +1059,7 @@ chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
         const { protectOneTimeLinks = true } = await chrome.storage.local.get("protectOneTimeLinks");
         const skipNetwork =
           !safeRenderedHtml && Boolean(protectOneTimeLinks) && isOneTimeOrSensitiveUrl(targetUrl);
-        const report = await performBackendScan(
+        const report = await performScanWithFallback(
           targetUrl,
           safeRenderedHtml,
           Boolean(message.forceRescan),
