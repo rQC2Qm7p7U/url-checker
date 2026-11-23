@@ -401,6 +401,64 @@
 
         <!-- Раздел 3: Базы угроз и ускорители -->
         <div class="panel settings-section" data-section-panel="feeds" hidden>
+          <!-- Мастер подключения Deep Engine (Native Host) и самодиагностика -->
+          <div id="settings-engine" class="engine-wizard-card" data-state="lite">
+            <div class="engine-wizard-header">
+              <div>
+                <div class="engine-wizard-title-row">
+                  <h3>Подключение Deep Engine (Native Host)</h3>
+                  <span id="engineWizardStatusBadge" class="accelerator-badge" data-state="missing">Проверка...</span>
+                </div>
+                <p class="setting-desc">
+                  Локальный Python-движок обеспечивает RDAP, фиды угроз (Tranco / OpenPhish / MetaMask),
+                  неблокирующий DNS и песочницу Playwright Chromium.
+                </p>
+              </div>
+              <button type="button" id="engineReconnectBtn" class="btn btn-primary btn-sm">
+                🔄 Проверить подключение
+              </button>
+            </div>
+
+            <div id="engineChecklistGrid" class="engine-checklist" role="list"></div>
+
+            <div id="engineTroubleshootBox" class="engine-troubleshoot-box" hidden>
+              <strong id="engineTroubleshootTitle" class="engine-troubleshoot-title"></strong>
+              <p id="engineTroubleshootDesc" class="engine-troubleshoot-desc"></p>
+            </div>
+
+            <div class="engine-cmd-section">
+              <div class="accelerator-cmd-block">
+                <div class="accelerator-cmd-head">
+                  <span>Команда установки Native Host (с ID этого расширения)</span>
+                  <button type="button" id="engineCopyInstallBtn" class="btn btn-secondary btn-sm">
+                    📋 Скопировать команду
+                  </button>
+                </div>
+                <div id="engineInstallCmd" class="code-hint">python3 install_native_host.py</div>
+              </div>
+
+              <details id="engineDoctorDetails" class="checks-skipped-details engine-doctor-details">
+                <summary class="checks-skipped-summary">
+                  🩺 Диагностика в терминале (--doctor)
+                </summary>
+                <div class="engine-doctor-body">
+                  <p class="setting-desc">
+                    Проверяет версию Python, права лаунчера, манифест браузера и выполняет реальный E2E-тест протокола Native Messaging:
+                  </p>
+                  <div class="accelerator-cmd-block">
+                    <div class="accelerator-cmd-head">
+                      <span>Самодиагностика Native Host</span>
+                      <button type="button" id="engineCopyDoctorBtn" class="btn btn-secondary btn-sm">
+                        📋 Скопировать
+                      </button>
+                    </div>
+                    <div id="engineDoctorCmd" class="code-hint">python3 install_native_host.py --doctor</div>
+                  </div>
+                </div>
+              </details>
+            </div>
+          </div>
+
           <div class="settings-card-header">
             <h3>Базы угроз и ускорители движка</h3>
             <p class="muted">Локальные базы обновляются автоматически в фоне; подключённые онлайн-базы (URLScan.io, VirusTotal, Safe Browsing) опрашиваются по API при проверке ссылок.</p>

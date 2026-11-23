@@ -92,7 +92,7 @@ async function checkNativeHostStatus() {
       linkBtn.className = "host-status-link";
       linkBtn.textContent = "Подключить Deep →";
       linkBtn.addEventListener("click", async () => {
-        await chrome.tabs.create({ url: chrome.runtime.getURL("dashboard.html#settings") });
+        await chrome.tabs.create({ url: chrome.runtime.getURL("dashboard.html#settings-engine") });
       });
 
       hostStatusBar.append(labelSpan, linkBtn);

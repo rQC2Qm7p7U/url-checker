@@ -90,6 +90,18 @@
   const importRulesBtn = document.getElementById("importRulesBtn");
   const settingsFeedsGrid = document.getElementById("settingsFeedsGrid");
   const settingsRefreshFeedsBtn = document.getElementById("settingsRefreshFeedsBtn");
+  const engineWizardCard = document.getElementById("settings-engine");
+  const engineWizardStatusBadge = document.getElementById("engineWizardStatusBadge");
+  const engineReconnectBtn = document.getElementById("engineReconnectBtn");
+  const engineChecklistGrid = document.getElementById("engineChecklistGrid");
+  const engineTroubleshootBox = document.getElementById("engineTroubleshootBox");
+  const engineTroubleshootTitle = document.getElementById("engineTroubleshootTitle");
+  const engineTroubleshootDesc = document.getElementById("engineTroubleshootDesc");
+  const engineInstallCmd = document.getElementById("engineInstallCmd");
+  const engineCopyInstallBtn = document.getElementById("engineCopyInstallBtn");
+  const engineDoctorDetails = document.getElementById("engineDoctorDetails");
+  const engineDoctorCmd = document.getElementById("engineDoctorCmd");
+  const engineCopyDoctorBtn = document.getElementById("engineCopyDoctorBtn");
   const accelRecheckBtn = document.getElementById("accelRecheckBtn");
   const accelAiodnsBadge = document.getElementById("accelAiodnsBadge");
   const accelAiodnsMeta = document.getElementById("accelAiodnsMeta");
@@ -290,7 +302,24 @@
       }
     });
 
-    setupBanner.append(textWrap, reconnectBtn);
+    const wizardBtn = document.createElement("button");
+    wizardBtn.type = "button";
+    wizardBtn.className = "btn btn-ghost btn-sm";
+    wizardBtn.textContent = "Мастер подключения →";
+    wizardBtn.addEventListener("click", () => {
+      openSettingsEngineWizard(true);
+    });
+
+    setupBanner.append(textWrap, reconnectBtn, wizardBtn);
+  }
+
+  function openSettingsEngineWizard(updateHash = true) {
+    showView("settings", false);
+    switchSettingsSection("feeds");
+    if (updateHash && window.location.hash !== "#settings-engine") {
+      history.pushState(null, "", "#settings-engine");
+    }
+    engineWizardCard?.scrollIntoView?.({ behavior: "smooth", block: "start" });
   }
 
   function hideSetupHint() {
@@ -352,6 +381,16 @@
 
   const settingsViewCtrl = globalThis.UrlCheckerSettingsView.createSettingsView({
     els: {
+      engineWizardCard,
+      engineWizardStatusBadge,
+      engineReconnectBtn,
+      engineChecklistGrid,
+      engineTroubleshootBox,
+      engineTroubleshootTitle,
+      engineTroubleshootDesc,
+      engineInstallCmd,
+      engineDoctorDetails,
+      engineDoctorCmd,
       settingsFeedsGrid,
       settingsVersionText,
       settingsDataDirText,
@@ -402,6 +441,7 @@
   });
 
   const {
+    reconnectDeepEngine,
     renderSettingsFeedsAndSystem,
     renderAcceleratorsUI,
     renderAllowlist,
@@ -695,7 +735,13 @@
   }
 
   window.addEventListener("hashchange", () => {
-    showView(window.location.hash === "#settings" ? "settings" : "scanner", false);
+    if (window.location.hash === "#settings-engine") {
+      openSettingsEngineWizard(false);
+    } else if (window.location.hash === "#settings") {
+      showView("settings", false);
+    } else {
+      showView("scanner", false);
+    }
   });
 
   document.addEventListener("keydown", (e) => {
@@ -851,6 +897,33 @@
   refreshFeedsBtn.addEventListener("click", triggerFeedRefresh);
   settingsRefreshFeedsBtn.addEventListener("click", triggerFeedRefresh);
 
+  engineReconnectBtn?.addEventListener("click", async () => {
+    const h = await reconnectDeepEngine();
+    if (h && h.engine_mode !== "lite") {
+      await refreshApiKeysStatus();
+      await loadDemos();
+      await loadHistory();
+    }
+  });
+
+  async function copyCommandFromEl(el, successMsg) {
+    const text = el?.textContent?.trim();
+    if (!text) return;
+    try {
+      await navigator.clipboard.writeText(text);
+      showSettingsToast(successMsg);
+    } catch (_err) {
+      showSettingsToast("⚠ Не удалось скопировать — выделите текст вручную");
+    }
+  }
+
+  engineCopyInstallBtn?.addEventListener("click", () =>
+    copyCommandFromEl(engineInstallCmd, "✓ Команда установки скопирована")
+  );
+  engineCopyDoctorBtn?.addEventListener("click", () =>
+    copyCommandFromEl(engineDoctorCmd, "✓ Команда диагностики скопирована")
+  );
+
   installAllAccelBtn?.addEventListener("click", () => startAcceleratorInstall("all"));
   installAiodnsBtn?.addEventListener("click", () => startAcceleratorInstall("aiodns"));
   installPlaywrightBtn?.addEventListener("click", () => startAcceleratorInstall("playwright"));
@@ -981,6 +1054,10 @@
     const scanId = typeof isValidScanIdFn === "function" && isValidScanIdFn(rawScanId) ? rawScanId : "";
     const urlParam = typeof sanitizeUrlFn === "function" ? sanitizeUrlFn(rawUrlParam) : "";
 
+    if (window.location.hash === "#settings-engine") {
+      openSettingsEngineWizard(false);
+      return;
+    }
     if (window.location.hash === "#settings") {
       showView("settings", false);
       return;

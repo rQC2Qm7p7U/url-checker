@@ -641,3 +641,147 @@
   grid-template-columns: repeat(auto-fit, minmax(240px, 1fr));
   gap: 10px;
 }
+
+/* Deep Engine Connection Wizard & 5-Step Diagnostics */
+.engine-wizard-card {
+  background: var(--glass-bg-soft);
+  border: 1px solid var(--glass-border-outer);
+  border-radius: 16px;
+  padding: 16px 18px;
+  margin-bottom: 22px;
+  display: flex;
+  flex-direction: column;
+  gap: 14px;
+}
+
+.engine-wizard-card[data-state="ready"] {
+  border-color: var(--safe-border);
+}
+
+.engine-wizard-card[data-state="error"],
+.engine-wizard-card[data-state="lite"] {
+  border-color: var(--warn-border, var(--glass-border-outer));
+}
+
+.engine-wizard-header {
+  display: flex;
+  align-items: flex-start;
+  justify-content: space-between;
+  gap: 14px;
+  flex-wrap: wrap;
+}
+
+.engine-wizard-title-row {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  flex-wrap: wrap;
+  margin-bottom: 4px;
+}
+
+.engine-wizard-title-row h3 {
+  font-size: 16px;
+  font-weight: 700;
+  letter-spacing: -0.02em;
+  margin: 0;
+}
+
+.engine-checklist {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+}
+
+.engine-check-row {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+  padding: 8px 12px;
+  border-radius: 11px;
+  background: var(--glass-bg);
+  border: 1px solid var(--glass-border-outer);
+  font-size: 13px;
+}
+
+.engine-check-label {
+  font-weight: 600;
+  color: var(--text);
+}
+
+.engine-check-badge {
+  font-size: 12px;
+  font-weight: 600;
+  padding: 3px 9px;
+  border-radius: var(--radius-pill);
+  white-space: nowrap;
+}
+
+.engine-check-badge[data-state="ready"] {
+  background: var(--safe-bg);
+  border: 1px solid var(--safe-border);
+  color: var(--safe-text);
+}
+
+.engine-check-badge[data-state="partial"] {
+  background: var(--warn-bg, rgba(245, 158, 11, 0.14));
+  border: 1px solid var(--warn-border, rgba(245, 158, 11, 0.35));
+  color: var(--warn-text, #b45309);
+}
+
+.engine-check-badge[data-state="error"] {
+  background: var(--danger-bg, rgba(239, 68, 68, 0.14));
+  border: 1px solid var(--danger-border, rgba(239, 68, 68, 0.35));
+  color: var(--danger-text, #b91c1c);
+}
+
+.engine-check-badge[data-state="missing"] {
+  background: var(--glass-bg-soft);
+  border: 1px solid var(--glass-border-outer);
+  color: var(--muted);
+}
+
+.engine-troubleshoot-box {
+  background: var(--warn-bg, rgba(245, 158, 11, 0.12));
+  border: 1px solid var(--warn-border, rgba(245, 158, 11, 0.35));
+  border-radius: 12px;
+  padding: 11px 14px;
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+}
+
+.engine-troubleshoot-box[hidden] {
+  display: none;
+}
+
+.engine-troubleshoot-title {
+  font-size: 13px;
+  font-weight: 700;
+  color: var(--text);
+}
+
+.engine-troubleshoot-desc {
+  margin: 0;
+  font-size: 12.5px;
+  color: var(--text-soft);
+  line-height: 1.45;
+}
+
+.engine-cmd-section {
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+}
+
+.engine-doctor-details {
+  border-top: 1px solid var(--glass-border-outer);
+  padding-top: 10px;
+}
+
+.engine-doctor-body {
+  margin-top: 8px;
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}

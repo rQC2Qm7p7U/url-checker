@@ -36,6 +36,145 @@
     return "";
   }
 
+  function classifyNativeHostError(errorText) {
+    const raw = String(errorText || "").trim();
+    const lower = raw.toLowerCase();
+    if (!raw) {
+      return {
+        code: "not_connected",
+        title: "Deep Engine не подключён",
+        message: "Выполните команду установки ниже и нажмите «Проверить подключение».",
+        showDoctorHint: false,
+      };
+    }
+    if (lower.includes("not found")) {
+      return {
+        code: "not_found",
+        title: "Native Host не зарегистрирован",
+        message:
+          "Native Host ещё не зарегистрирован. Выполните команду установки ниже и нажмите «Проверить подключение».",
+        showDoctorHint: false,
+      };
+    }
+    if (lower.includes("forbidden")) {
+      return {
+        code: "forbidden",
+        title: "Доступ отклонён (ID расширения изменился)",
+        message:
+          "Доступ отклонён: ID расширения изменился (например, после переустановки). Перезапустите команду установки с новым ID ниже.",
+        showDoctorHint: false,
+      };
+    }
+    if (lower.includes("exited")) {
+      return {
+        code: "exited",
+        title: "Процесс Python завершился при запуске",
+        message:
+          "Процесс Python завершился при запуске. Выполните команду --doctor в терминале, чтобы увидеть точную причину.",
+        showDoctorHint: true,
+      };
+    }
+    return {
+      code: "unknown",
+      title: "Ошибка подключения Native Host",
+      message: `${raw} — Выполните команду --doctor в терминале, чтобы увидеть точную причину.`,
+      showDoctorHint: true,
+    };
+  }
+
+  function formatNativeHostCommands(extensionId, platformHint) {
+    const plat = String(
+      platformHint !== undefined
+        ? platformHint
+        : globalThis.navigator?.userAgentData?.platform || globalThis.navigator?.platform || ""
+    );
+    const isWindows = /win/i.test(plat);
+    const pythonCmd = isWindows ? "py -3" : "python3";
+    const cleanId = String(extensionId || "").trim() || "<ID_РАСШИРЕНИЯ>";
+    return {
+      isWindows,
+      pythonCmd,
+      installCmd: `${pythonCmd} install_native_host.py ${cleanId}`,
+      doctorCmd: `${pythonCmd} install_native_host.py --doctor ${cleanId}`,
+    };
+  }
+
+  function buildEngineDiagnosticSteps(healthInfo) {
+    const isDeep = Boolean(healthInfo && healthInfo.engine_mode !== "lite");
+    const caps = healthInfo?.capabilities || {};
+    const acc = caps.accelerators || {};
+    const pw = acc.playwright || {
+      installed: Boolean(caps.playwright),
+      package_installed: Boolean(caps.playwright),
+      chromium_installed: Boolean(caps.playwright),
+    };
+    const feeds = caps.feeds || {};
+
+    // 1. Native Messaging Host
+    const stepHost = isDeep
+      ? { id: "native_host", label: "Native Messaging Host", state: "ready", value: "✓ Подключён" }
+      : { id: "native_host", label: "Native Messaging Host", state: "error", value: "✕ Не подключён" };
+
+    // 2. Python Runtime
+    let stepPython;
+    if (isDeep) {
+      const pyVer = typeof caps.python_version === "string" && caps.python_version.trim()
+        ? caps.python_version.trim()
+        : "3.x";
+      stepPython = { id: "python_runtime", label: "Python Runtime", state: "ready", value: `✓ Python ${pyVer}` };
+    } else {
+      stepPython = { id: "python_runtime", label: "Python Runtime", state: "missing", value: "— Требуется Native Host" };
+    }
+
+    // 3. aiodns
+    let stepAiodns;
+    if (!isDeep) {
+      stepAiodns = { id: "aiodns", label: "Неблокирующий DNS (aiodns)", state: "missing", value: "— Требуется Deep Engine" };
+    } else if (caps.aiodns || acc.aiodns?.installed) {
+      stepAiodns = { id: "aiodns", label: "Неблокирующий DNS (aiodns)", state: "ready", value: "✓ Активен" };
+    } else {
+      stepAiodns = { id: "aiodns", label: "Неблокирующий DNS (aiodns)", state: "partial", value: "Базовый DNS" };
+    }
+
+    // 4. Playwright / Chromium
+    let stepPlaywright;
+    if (!isDeep) {
+      stepPlaywright = { id: "playwright", label: "Headless Chromium (Playwright)", state: "missing", value: "— Требуется Deep Engine" };
+    } else if (pw.installed || caps.playwright) {
+      stepPlaywright = { id: "playwright", label: "Headless Chromium (Playwright)", state: "ready", value: "✓ Активен" };
+    } else if (pw.package_installed && !pw.chromium_installed) {
+      stepPlaywright = { id: "playwright", label: "Headless Chromium (Playwright)", state: "partial", value: "Нужен Chromium" };
+    } else {
+      stepPlaywright = { id: "playwright", label: "Headless Chromium (Playwright)", state: "missing", value: "Не установлен" };
+    }
+
+    // 5. Local threat feeds
+    let stepFeeds;
+    if (!isDeep) {
+      stepFeeds = { id: "feeds", label: "Локальные базы угроз", state: "missing", value: "— Требуется Deep Engine" };
+    } else if (feeds.refresh_in_progress) {
+      stepFeeds = { id: "feeds", label: "Локальные базы угроз", state: "partial", value: "Обновляются" };
+    } else {
+      const loadedNames = [];
+      if ((feeds.tranco_count || 0) > 0) loadedNames.push("Tranco");
+      if ((feeds.openphish_count || 0) > 0) loadedNames.push("OpenPhish");
+      if ((feeds.metamask_count || 0) > 0) loadedNames.push("MetaMask");
+      if ((feeds.urlhaus_count || 0) > 0) loadedNames.push("URLhaus");
+      if (loadedNames.length > 0) {
+        stepFeeds = {
+          id: "feeds",
+          label: "Локальные базы угроз",
+          state: "ready",
+          value: `✓ ${loadedNames.join(" / ")}`,
+        };
+      } else {
+        stepFeeds = { id: "feeds", label: "Локальные базы угроз", state: "partial", value: "Обновляются" };
+      }
+    }
+
+    return [stepHost, stepPython, stepAiodns, stepPlaywright, stepFeeds];
+  }
+
   function createSettingsView({
     els,
     callNative,
@@ -239,7 +378,97 @@
       }
     }
 
+    function renderEngineWizard() {
+      if (!els.engineChecklistGrid) return;
+      const { lastHealthInfo } = getState();
+      const isDeep = Boolean(lastHealthInfo && lastHealthInfo.engine_mode !== "lite");
+      const extId = globalThis.chrome?.runtime?.id || "";
+      const cmds = formatNativeHostCommands(extId);
+      const steps = buildEngineDiagnosticSteps(lastHealthInfo);
+
+      if (els.engineWizardCard) {
+        els.engineWizardCard.dataset.state = isDeep ? "ready" : "lite";
+      }
+      if (els.engineWizardStatusBadge) {
+        els.engineWizardStatusBadge.dataset.state = isDeep ? "ready" : "missing";
+        els.engineWizardStatusBadge.textContent = isDeep ? "✓ Подключён" : "Lite-режим";
+      }
+
+      els.engineChecklistGrid.replaceChildren();
+      for (const st of steps) {
+        const row = document.createElement("div");
+        row.className = "engine-check-row";
+        row.setAttribute("role", "listitem");
+
+        const label = document.createElement("span");
+        label.className = "engine-check-label";
+        label.textContent = st.label;
+
+        const badge = document.createElement("span");
+        badge.className = "engine-check-badge";
+        badge.dataset.state = st.state;
+        badge.textContent = st.value;
+
+        row.append(label, badge);
+        els.engineChecklistGrid.appendChild(row);
+      }
+
+      if (els.engineInstallCmd) {
+        els.engineInstallCmd.textContent = cmds.installCmd;
+      }
+      if (els.engineDoctorCmd) {
+        els.engineDoctorCmd.textContent = cmds.doctorCmd;
+      }
+
+      if (els.engineTroubleshootBox) {
+        if (isDeep) {
+          els.engineTroubleshootBox.hidden = true;
+        } else {
+          const diag = classifyNativeHostError(lastHealthInfo?.native_error || "");
+          els.engineTroubleshootBox.hidden = false;
+          if (els.engineTroubleshootTitle) {
+            els.engineTroubleshootTitle.textContent = diag.title;
+          }
+          if (els.engineTroubleshootDesc) {
+            els.engineTroubleshootDesc.textContent = diag.message;
+          }
+          if (els.engineDoctorDetails && diag.showDoctorHint) {
+            els.engineDoctorDetails.open = true;
+          }
+        }
+      }
+    }
+
+    async function reconnectDeepEngine() {
+      const btn = els.engineReconnectBtn;
+      if (btn) {
+        btn.disabled = true;
+        btn.textContent = "⏳ Проверка...";
+      }
+      try {
+        const h = await callNative("health", { force_reconnect: true });
+        if (h?.engine_mode === "deep" || (h && h.engine_mode !== "lite")) {
+          showToast("✓ Deep Engine подключён");
+          if (typeof refreshHealth === "function") await refreshHealth();
+          if (typeof loadMetrics === "function") await loadMetrics();
+          return h;
+        }
+        if (typeof refreshHealth === "function") await refreshHealth();
+        showToast("⚠ Deep Engine не найден — см. диагностику ниже");
+        return h;
+      } catch (err) {
+        showToast(`⚠ Ошибка подключения: ${err.message}`);
+        return null;
+      } finally {
+        if (btn) {
+          btn.disabled = false;
+          btn.textContent = "🔄 Проверить подключение";
+        }
+      }
+    }
+
     function renderSettingsFeedsAndSystem() {
+      renderEngineWizard();
       const { lastHealthInfo, lastApiKeysStatus, appSettings } = getState();
       const caps = lastHealthInfo?.capabilities || {};
       const feeds = caps.feeds || {};
@@ -783,6 +1012,8 @@
     }
 
     return {
+      renderEngineWizard,
+      reconnectDeepEngine,
       renderSettingsFeedsAndSystem,
       renderAcceleratorsUI,
       renderAllowlist,
@@ -799,5 +1030,11 @@
     };
   }
 
-  root.UrlCheckerSettingsView = { createSettingsView, API_KEY_CATALOG };
+  root.UrlCheckerSettingsView = {
+    createSettingsView,
+    API_KEY_CATALOG,
+    classifyNativeHostError,
+    formatNativeHostCommands,
+    buildEngineDiagnosticSteps,
+  };
 })(globalThis);

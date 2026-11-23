@@ -1128,3 +1128,126 @@ test("background.js: Lite mode supports save/get/import/export user_rules and Cu
   assert.equal(expRes.data.schema_version, 1);
   assert.deepEqual(JSON.parse(JSON.stringify(expRes.data.custom_brands)), { mycorp: ["mycorp.io"] });
 });
+
+function loadSettingsViewModule(extraGlobals = {}) {
+  const ctx = vm.createContext({
+    console,
+    setTimeout,
+    clearTimeout,
+    ...extraGlobals,
+  });
+  ctx.globalThis = ctx;
+  const code = fs.readFileSync(path.join(EXT_DIR, "ui/settings_view.js"), "utf-8");
+  vm.runInContext(code, ctx, { filename: "ui/settings_view.js" });
+  return ctx.UrlCheckerSettingsView;
+}
+
+test("settings_view.js: classifyNativeHostError classifies not found, forbidden, exited, and unknown errors", () => {
+  const { classifyNativeHostError } = loadSettingsViewModule();
+
+  const nf = classifyNativeHostError("Specified native messaging host not found.");
+  assert.equal(nf.code, "not_found");
+  assert.match(nf.message, /не зарегистрирован/i);
+
+  const fb = classifyNativeHostError("Access to the specified native messaging host is forbidden.");
+  assert.equal(fb.code, "forbidden");
+  assert.match(fb.message, /ID расширения/i);
+
+  const ex = classifyNativeHostError("Native host has exited.");
+  assert.equal(ex.code, "exited");
+  assert.equal(ex.showDoctorHint, true);
+  assert.match(ex.message, /--doctor/);
+
+  const unk = classifyNativeHostError("Unexpected IPC pipe broken");
+  assert.equal(unk.code, "unknown");
+  assert.equal(unk.showDoctorHint, true);
+  assert.match(unk.message, /Unexpected IPC pipe broken/);
+
+  const empty = classifyNativeHostError("");
+  assert.equal(empty.code, "not_connected");
+});
+
+test("settings_view.js: formatNativeHostCommands formats POSIX and Windows commands with chrome.runtime.id", () => {
+  const { formatNativeHostCommands } = loadSettingsViewModule();
+  const extId = "abcdefghijklmnopabcdefghijklmnop";
+
+  const macCmds = formatNativeHostCommands(extId, "macOS");
+  assert.equal(macCmds.isWindows, false);
+  assert.equal(macCmds.installCmd, `python3 install_native_host.py ${extId}`);
+  assert.equal(macCmds.doctorCmd, `python3 install_native_host.py --doctor ${extId}`);
+
+  const winCmds = formatNativeHostCommands(extId, "Win32");
+  assert.equal(winCmds.isWindows, true);
+  assert.equal(winCmds.installCmd, `py -3 install_native_host.py ${extId}`);
+  assert.equal(winCmds.doctorCmd, `py -3 install_native_host.py --doctor ${extId}`);
+});
+
+test("settings_view.js: buildEngineDiagnosticSteps reflects Lite vs Deep health states", () => {
+  const { buildEngineDiagnosticSteps } = loadSettingsViewModule();
+
+  const liteSteps = buildEngineDiagnosticSteps({
+    engine_mode: "lite",
+    native_error: "Specified native messaging host not found.",
+  });
+  assert.equal(liteSteps.length, 5);
+  assert.equal(liteSteps[0].state, "error");
+  assert.match(liteSteps[0].value, /Не подключён/);
+  assert.equal(liteSteps[1].state, "missing");
+
+  const deepSteps = buildEngineDiagnosticSteps({
+    engine_mode: "deep",
+    capabilities: {
+      python_version: "3.12.7",
+      aiodns: true,
+      playwright: true,
+      feeds: { tranco_count: 100000, openphish_count: 500, metamask_count: 200 },
+    },
+  });
+  assert.equal(deepSteps.length, 5);
+  assert.equal(deepSteps[0].state, "ready");
+  assert.equal(deepSteps[1].value, "✓ Python 3.12.7");
+  assert.equal(deepSteps[2].value, "✓ Активен");
+  assert.equal(deepSteps[3].value, "✓ Активен");
+  assert.equal(deepSteps[4].state, "ready");
+  assert.match(deepSteps[4].value, /Tranco/);
+  assert.match(deepSteps[4].value, /OpenPhish/);
+  assert.match(deepSteps[4].value, /MetaMask/);
+});
+
+test("settings_view.js: reconnectDeepEngine calls health with force_reconnect: true", async () => {
+  const { createSettingsView } = loadSettingsViewModule();
+  const calls = [];
+  const toasts = [];
+  let healthRefreshed = 0;
+  let metricsLoaded = 0;
+
+  const reconnectBtn = { disabled: false, textContent: "🔄 Проверить подключение" };
+  const ctrl = createSettingsView({
+    els: { engineReconnectBtn: reconnectBtn },
+    callNative: async (action, payload) => {
+      calls.push({ action, payload });
+      return { engine_mode: "deep", version: "3.7.0", capabilities: { python_version: "3.12.7" } };
+    },
+    formatters: { formatRelativeTime: () => "только что" },
+    getState: () => ({ lastHealthInfo: null, lastApiKeysStatus: {}, appSettings: {} }),
+    setLastApiKeysStatus: () => {},
+    showToast: (m) => toasts.push(m),
+    showSetupHint: () => {},
+    refreshHealth: async () => {
+      healthRefreshed += 1;
+    },
+    loadMetrics: async () => {
+      metricsLoaded += 1;
+    },
+  });
+
+  const res = await ctrl.reconnectDeepEngine();
+  assert.equal(res.engine_mode, "deep");
+  assert.equal(calls.length, 1);
+  assert.equal(calls[0].action, "health");
+  assert.deepEqual(JSON.parse(JSON.stringify(calls[0].payload)), { force_reconnect: true });
+  assert.equal(healthRefreshed, 1);
+  assert.equal(metricsLoaded, 1);
+  assert.equal(reconnectBtn.disabled, false);
+  assert.ok(toasts.some((t) => t.includes("Deep Engine подключён")));
+});
