@@ -88,6 +88,18 @@ class TestCommonInfrastructureAndArchitecture(unittest.TestCase):
                 self.assertIsNone(svc.get_scan_by_id("non-existent"))
                 self.assertGreaterEqual(len(svc.list_demos()), 5)
 
+    def test_scanner_service_get_health_includes_python_version(self) -> None:
+        import platform
+
+        with tempfile.TemporaryDirectory() as tmpdir:
+            with ScanStorage(db_path=Path(tmpdir) / "health.db") as store:
+                svc = ScannerService(storage=store)
+                health = svc.get_health(mode="native-messaging")
+                caps = health.get("capabilities", {})
+                self.assertIsInstance(caps.get("python_version"), str)
+                self.assertTrue(len(caps["python_version"]) > 0)
+                self.assertEqual(caps["python_version"], platform.python_version())
+
     def test_backend_has_no_circular_imports(self) -> None:
         backend_dir = Path(__file__).resolve().parent.parent / "backend"
         edges: dict[str, set[str]] = {}

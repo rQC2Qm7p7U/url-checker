@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import asyncio
+import platform
 from typing import Any, Callable, Optional
 
 from backend import reputation as _reputation
@@ -56,6 +57,7 @@ class ScannerService:
             "version": APP_VERSION,
             "service": "URL Checker Deep Scanner",
             "capabilities": {
+                "python_version": platform.python_version(),
                 "aiodns": is_aiodns_available(),
                 "playwright": is_playwright_available(),
                 "feeds": intel_feeds.status(),
