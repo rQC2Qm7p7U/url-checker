@@ -10,14 +10,14 @@ import urllib.parse
 from pathlib import Path
 from typing import Any, Optional
 
-from backend.analyzers.url_analyzer import (
+from backend.common.atomic_io import atomic_write_json
+from backend.common.domain_utils import (
     DDNS_AND_CLOUD_BUCKET_HOSTS,
     MULTI_PART_PUBLIC_SUFFIXES,
     USER_CONTENT_AND_TUNNEL_HOSTS,
     get_public_suffix,
     get_registrable_domain,
 )
-from backend.common.atomic_io import atomic_write_json
 from backend.storage import DATA_DIR
 
 SCHEMA_VERSION = 1

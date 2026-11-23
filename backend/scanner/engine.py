@@ -17,11 +17,12 @@ from backend.fetcher import safe_fetch_page
 from backend.headless import HeadlessInspectResult, inspect_with_headless_browser
 from backend.html_dom import parse_html_document
 from backend.metrics import metrics_registry
-from backend.models import Finding, NetworkInfo, ScanReport, ScanRequest
+from backend.models import CheckItem, DomStats, Finding, NetworkInfo, ScanReport, ScanRequest
 from backend.reputation import check_domain_reputation
 from backend.scanner.checks import build_scan_checks
 from backend.storage import ScanStorage, build_cache_key
 from backend.unpacker import unpack_content
+from backend.user_rules import user_rules
 
 MAX_CONCURRENT_SCANS = 8
 SCAN_SEMAPHORE = threading.BoundedSemaphore(MAX_CONCURRENT_SCANS)
@@ -121,6 +122,74 @@ def run_content_analyzers(normalized_target: str, fetch_res, url_res):
     return all_scripts, unpack_res, dom_res, js_res, web3_res
 
 
+def _extract_url_host(raw_url: str) -> str:
+    try:
+        return (urllib.parse.urlsplit((raw_url or "").strip()).hostname or "").lower().strip(".")
+    except Exception:
+        return ""
+
+
+def _build_user_blocklist_report(
+    *,
+    normalized_target: str,
+    final_url: str,
+    matched_host: str,
+    started: float,
+    fetch_res=None,
+) -> ScanReport:
+    finding = Finding(
+        id="USER_BLOCKLIST_MATCH",
+        category="url_spoofing",
+        severity="critical",
+        score_impact=100,
+        title="Домен в пользовательском чёрном списке (Blocklist)",
+        description=(
+            f"Хост '{matched_host}' совпал с правилом вашего чёрного списка (Blocklist). "
+            "Переход заблокирован без дальнейшей загрузки."
+        ),
+        evidence=f"Host: {matched_host}",
+    )
+    redirect_chain = list(fetch_res.redirect_chain) if fetch_res is not None else [normalized_target]
+    checks = [
+        CheckItem(
+            id="user_blocklist",
+            label="Пользовательский чёрный список",
+            status="fail",
+            group="reputation",
+            detail=f"Заблокирован по правилу: {matched_host}",
+        )
+    ]
+    duration_ms = int((time.perf_counter() - started) * 1000)
+    now_iso = datetime.datetime.now(datetime.timezone.utc).isoformat()
+    return ScanReport(
+        scan_id=str(uuid.uuid4()),
+        target_url=normalized_target,
+        final_url=final_url or normalized_target,
+        timestamp=now_iso,
+        cached=False,
+        duration_ms=duration_ms,
+        risk_score=100,
+        verdict="CRITICAL",
+        summary=f"Критическая угроза! Переход крайне опасен: {finding.title}.",
+        recommended_action="hard_block",
+        network=NetworkInfo(
+            status_code=fetch_res.status_code if fetch_res is not None else None,
+            content_type=fetch_res.content_type if fetch_res is not None else "",
+            redirect_chain=redirect_chain,
+            ip_address=fetch_res.ip_address if fetch_res is not None else None,
+            is_trusted_domain=False,
+            ssl_valid=fetch_res.ssl_valid if fetch_res is not None else None,
+            ssl_error=fetch_res.ssl_error if fetch_res is not None else None,
+            ssl_cert_age_hours=fetch_res.ssl_cert_age_hours if fetch_res is not None else None,
+            domain_age_days=None,
+            fetch_error=fetch_res.error if fetch_res is not None else None,
+        ),
+        findings=[finding],
+        dom_stats=DomStats(),
+        checks=checks,
+    )
+
+
 async def execute_scan(
     req: ScanRequest,
     hop_fetcher=None,
@@ -135,12 +204,14 @@ async def execute_scan(
 
     started = time.perf_counter()
     normalized_target = normalize_url(req.url)
+    rules_fp = user_rules.rules_fingerprint()
     cache_key = build_cache_key(
         normalized_target,
         req.rendered_html,
         scan_external_scripts=req.scan_external_scripts,
         enable_reputation=req.enable_reputation,
         enable_headless=req.enable_headless,
+        rules_fingerprint=rules_fp,
     )
 
     if not req.force_rescan:
@@ -150,6 +221,19 @@ async def execute_scan(
             metrics_registry.record_scan(cached)
             return cached
 
+    # Проверка 1 (до safe_fetch_page, zero network leak): пользовательский Blocklist на целевом хосте
+    target_host = _extract_url_host(normalized_target)
+    if target_host and user_rules.is_blocklisted(target_host):
+        report = _build_user_blocklist_report(
+            normalized_target=normalized_target,
+            final_url=normalized_target,
+            matched_host=target_host,
+            started=started,
+        )
+        active_storage.save_report(cache_key, report)
+        metrics_registry.record_scan(report)
+        return report
+
     fetch_res = await fetch_fn(
         target_url=normalized_target,
         rendered_html=req.rendered_html,
@@ -158,6 +242,30 @@ async def execute_scan(
         hop_fetcher=hop_fetcher,
         skip_network_fetch=req.skip_network_fetch,
     )
+
+    # Проверка 2 (после safe_fetch_page, до Playwright и анализаторов):
+    # пользовательский Blocklist для final_url и каждого хопа в redirect_chain
+    for hop_url in (*fetch_res.redirect_chain, fetch_res.final_url):
+        hop_host = _extract_url_host(hop_url)
+        if hop_host and user_rules.is_blocklisted(hop_host):
+            report = _build_user_blocklist_report(
+                normalized_target=normalized_target,
+                final_url=fetch_res.final_url or hop_url,
+                matched_host=hop_host,
+                started=started,
+                fetch_res=fetch_res,
+            )
+            active_storage.save_report(cache_key, report)
+            metrics_registry.record_scan(report)
+            return report
+
+    final_host = _extract_url_host(fetch_res.final_url)
+    if final_host:
+        is_user_allowlisted = user_rules.is_allowlisted(final_host) and (
+            not target_host or user_rules.is_allowlisted(target_host)
+        )
+    else:
+        is_user_allowlisted = bool(target_host and user_rules.is_allowlisted(target_host))
 
     extra_findings: list[Finding] = []
     headless_already_ran = False
@@ -188,6 +296,8 @@ async def execute_scan(
         redirect_chain=fetch_res.redirect_chain,
         tls_san_domains=fetch_res.ssl_cert_san_domains if fetch_res.ssl_valid is True else None,
     )
+    if is_user_allowlisted:
+        url_res.is_trusted_domain = True
 
     all_scripts, unpack_res, dom_res, js_res, web3_res = run_content_analyzers(
         normalized_target,
@@ -244,6 +354,7 @@ async def execute_scan(
         html_was_inspected=html_was_inspected,
         domain_age_days=rep_res.domain_age_days,
         ssl_cert_age_hours=fetch_res.ssl_cert_age_hours,
+        is_user_allowlisted=is_user_allowlisted,
     )
 
     recommended_action = compute_recommended_action(verdict, risk_score, sorted_findings)
@@ -261,6 +372,8 @@ async def execute_scan(
         headless_findings=headless_findings,
         is_non_web_action_scheme=is_non_web_action_scheme,
         sorted_findings=sorted_findings,
+        is_user_allowlisted=is_user_allowlisted,
+        allowlisted_host=final_host or target_host,
     )
     duration_ms = int((time.perf_counter() - started) * 1000)
     now_iso = datetime.datetime.now(datetime.timezone.utc).isoformat()

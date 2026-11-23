@@ -9,9 +9,9 @@ from backend.analyzers.shared_rules import (
     is_trusted_auth_endpoint as _is_trusted_auth_endpoint,
 )
 from backend.analyzers.url_analyzer import (
-    BRAND_OFFICIAL_DOMAINS,
     HOMOGLYPH_MAP,
     analyze_url,
+    get_effective_brands_map,
     get_registrable_domain,
 )
 from backend.html_dom import parse_html_document
@@ -234,13 +234,14 @@ def _match_official_brand_for_url(raw_url: str, page_reg_domain: str, include_ex
     reg = get_registrable_domain(host)
     if not reg or (page_reg_domain and reg == page_reg_domain):
         return "", ""
+    effective_brands = get_effective_brands_map()
     if include_exclusive_cdn:
         for cdn_host, cdn_brand in _EXCLUSIVE_BRAND_LOGIN_ASSET_DOMAINS.items():
             if host == cdn_host or host.endswith("." + cdn_host):
-                official_set = BRAND_OFFICIAL_DOMAINS.get(cdn_brand, set())
+                official_set = effective_brands.get(cdn_brand, set())
                 if page_reg_domain not in official_set:
                     return cdn_brand, host
-    for brand, official_set in BRAND_OFFICIAL_DOMAINS.items():
+    for brand, official_set in effective_brands.items():
         if reg in official_set and page_reg_domain not in official_set:
             return brand, host
     return "", ""
@@ -361,11 +362,12 @@ def _find_brand_with_homoglyphs(text: str, page_reg_domain: str) -> tuple[str, b
     гомоглифы (например, 'Gооgle' с кириллическими 'о' или 'Mіcrosoft' с кириллической 'і').
     Возвращает (brand, has_homoglyph_spoof, matched_word).
     """
+    effective_brands = get_effective_brands_map()
     words = re.findall(r"[A-Za-zА-Яа-яЁёІіЇїЄєҐґΑ-Ωα-ω0-9]{4,24}", text)
     for w in words:
         w_low = w.lower()
         skeleton = w_low.replace("rn", "m").replace("vv", "w").translate(HOMOGLYPH_MAP)
-        for brand, official_domains in BRAND_OFFICIAL_DOMAINS.items():
+        for brand, official_domains in effective_brands.items():
             if len(brand) < 4 or page_reg_domain in official_domains:
                 continue
             if w_low == brand:

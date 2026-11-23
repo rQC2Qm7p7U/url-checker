@@ -85,6 +85,7 @@ HIGH_CONFIDENCE_FINDING_IDS = frozenset(
         "COMPOUND_WEB3_DRAINER",
         "URL_DANGEROUS_SCHEME",
         "URL_USERINFO_SPOOF",
+        "USER_BLOCKLIST_MATCH",
     }
 )
 
@@ -532,6 +533,7 @@ def compute_contextual_risk(
     html_was_inspected: bool = True,
     domain_age_days: Optional[int] = None,
     ssl_cert_age_hours: Optional[int] = None,
+    is_user_allowlisted: bool = False,
 ) -> tuple[int, VerdictLevel, str, list[Finding]]:
     """
     Контекстный движок оценки риска v3.1:
@@ -576,6 +578,22 @@ def compute_contextual_risk(
     )
 
     total_score, sorted_findings = _deduplicate_score_and_dampen(all_findings, ctx)
+
+    # Пользовательский Allowlist обнуляет эвристические и репутационные баллы (REP_*),
+    # но НИКОГДА не отменяет защиту от SSRF и опасных схем (javascript:, data:).
+    if is_user_allowlisted:
+        has_invariant_blocker = bool(ssrf_redirect_blocked) or any(
+            f.id in {"NET_SSRF_REDIRECT_BLOCKED", "URL_DANGEROUS_SCHEME", "USER_BLOCKLIST_MATCH"}
+            for f in sorted_findings
+        )
+        if not has_invariant_blocker:
+            return (
+                0,
+                "SAFE",
+                "Безопасно: домен добавлен в пользовательский список доверия (Allowlist).",
+                [],
+            )
+
     verdict, summary = _resolve_verdict_and_summary(
         total_score=total_score,
         sorted_findings=sorted_findings,

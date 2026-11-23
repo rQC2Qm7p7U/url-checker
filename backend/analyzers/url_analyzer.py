@@ -8,6 +8,14 @@ import urllib.parse
 from dataclasses import dataclass, field
 from pathlib import Path
 
+from backend.common.domain_utils import (
+    DDNS_AND_CLOUD_BUCKET_HOSTS,
+    MULTI_PART_PUBLIC_SUFFIXES,
+    USER_CONTENT_AND_TUNNEL_HOSTS,
+    get_public_suffix,
+    get_registrable_domain,
+    get_sld_label,
+)
 from backend.models import Finding
 
 _BRANDS_JSON_PATH = Path(__file__).resolve().parent.parent / "brands.json"
@@ -62,126 +70,40 @@ def _load_brands_config() -> tuple[dict[str, set[str]], set[str], dict[str, dict
 
 BRAND_OFFICIAL_DOMAINS, EXACT_TRUSTED_HOSTS, REVOKED_INSTITUTION_DOMAINS = _load_brands_config()
 
-# Многосоставные суффиксы из Public Suffix List (IANA / ICANN + популярные приватные суффиксы)
-MULTI_PART_PUBLIC_SUFFIXES: set[str] = {
-    "co.uk", "org.uk", "me.uk", "gov.uk", "ac.uk", "net.uk", "plc.uk", "ltd.uk",
-    "com.au", "net.au", "org.au", "edu.au", "gov.au", "asn.au", "id.au",
-    "co.jp", "ne.jp", "or.jp", "ac.jp", "go.jp", "ed.jp", "gr.jp", "lg.jp",
-    "com.br", "net.br", "org.br", "gov.br", "edu.br", "art.br", "ind.br",
-    "com.ru", "net.ru", "org.ru", "pp.ru", "msk.ru", "spb.ru",
-    "com.ua", "in.ua", "org.ua", "net.ua", "gov.ua", "edu.ua", "kiev.ua", "kyiv.ua",
-    "co.in", "net.in", "org.in", "gen.in", "firm.in", "ind.in", "ac.in", "gov.in",
-    "com.cn", "net.cn", "org.cn", "gov.cn", "edu.cn", "ac.cn",
-    "com.tw", "net.tw", "org.tw", "edu.tw", "gov.tw", "idv.tw",
-    "co.kr", "ne.kr", "or.kr", "re.kr", "pe.kr", "go.kr", "ac.kr",
-    "co.nz", "net.nz", "org.nz", "govt.nz", "ac.nz", "school.nz",
-    "co.za", "net.za", "org.za", "web.za", "gov.za", "ac.za",
-    "com.mx", "net.mx", "org.mx", "gob.mx", "edu.mx",
-    "com.tr", "net.tr", "org.tr", "gov.tr", "edu.tr", "bel.tr",
-    "com.sg", "net.sg", "org.sg", "gov.sg", "edu.sg",
-    "co.il", "org.il", "net.il", "ac.il", "gov.il", "muni.il",
-    "com.ar", "net.ar", "org.ar", "gob.ar", "edu.ar",
-    "com.pl", "net.pl", "org.pl", "aid.pl", "agro.pl", "waw.pl",
-    "com.cy", "com.al", "com.mk", "co.rs", "org.rs",
-    "com.hk", "net.hk", "org.hk", "gov.hk", "edu.hk",
-    "com.my", "net.my", "org.my", "gov.my", "edu.my",
-    "com.ph", "net.ph", "org.ph", "gov.ph", "edu.ph",
-    "com.vn", "net.vn", "org.vn", "gov.vn", "edu.vn",
-    "co.th", "in.th", "or.th", "ac.th", "go.th",
-    "co.id", "or.id", "ac.id", "go.id", "web.id",
-    "com.co", "net.co", "org.co", "gov.co", "edu.co",
-    "com.pe", "net.pe", "org.pe", "gob.pe", "edu.pe",
-    "com.ve", "net.ve", "org.ve", "gob.ve", "edu.ve",
-    "com.ng", "net.ng", "org.ng", "gov.ng", "edu.ng",
-    "com.eg", "net.eg", "org.eg", "gov.eg", "edu.eg",
-    "com.sa", "net.sa", "org.sa", "gov.sa", "edu.sa",
-    "co.ae", "net.ae", "org.ae", "gov.ae", "ac.ae",
-    "eu.org", "us.com", "uk.com", "de.com", "ru.com", "sa.com", "za.com",
-    "github.io",
-    "githubusercontent.com",
-    "gitlab.io",
-    "bitbucket.io",
-    "vercel.app",
-    "pages.dev",
-    "workers.dev",
-    "netlify.app",
-    "web.app",
-    "firebaseapp.com",
-    "ngrok.io",
-    "ngrok-free.app",
-    "trycloudflare.com",
-    "loca.lt",
-    "localtunnel.me",
-    "serveo.net",
-    "herokuapp.com",
-    "onrender.com",
-    "fly.dev",
-    "railway.app",
-    "azurewebsites.net",
-    "cloudfront.net",
-    "s3.amazonaws.com",
-    "blogspot.com",
-    "wordpress.com",
-    "weebly.com",
-    "wixsite.com",
-}
+
+def get_effective_brands_map() -> dict[str, set[str]]:
+    """
+    Возвращает объединённый словарь защищаемых брендов: встроенный brands.json + пользовательские custom_brands.
+    Пользовательские правила никогда не затирают встроенные официальные домены (объединение множеств).
+    """
+    merged: dict[str, set[str]] = {k: set(v) for k, v in BRAND_OFFICIAL_DOMAINS.items()}
+    try:
+        from backend.user_rules import user_rules
+
+        custom = user_rules.get_custom_brands()
+    except Exception:
+        custom = {}
+    for brand_key, domains in custom.items():
+        if brand_key in merged:
+            merged[brand_key] |= set(domains)
+        else:
+            merged[brand_key] = set(domains)
+    return merged
+
+
+def _get_custom_brand_keys() -> set[str]:
+    try:
+        from backend.user_rules import user_rules
+
+        return set(user_rules.get_custom_brands().keys())
+    except Exception:
+        return set()
 
 HIGH_RISK_TLDS: set[str] = {
     ".zip", ".mov", ".top", ".xyz", ".click", ".tk", ".ml", ".ga",
     ".cf", ".gq", ".icu", ".buzz", ".monster", ".rest", ".fit", ".loan",
     ".work", ".support", ".cam", ".cfd", ".sbs", ".quest", ".beauty",
 }
-
-USER_CONTENT_AND_TUNNEL_HOSTS = (
-    "github.io",
-    "githubusercontent.com",
-    "gitlab.io",
-    "bitbucket.io",
-    "googleapis.com",
-    "storage.googleapis.com",
-    "firebasestorage.googleapis.com",
-    "docs.google.com",
-    "sites.google.com",
-    "drive.google.com",
-    "script.google.com",
-    "ngrok.io",
-    "ngrok-free.app",
-    "trycloudflare.com",
-    "loca.lt",
-    "localtunnel.me",
-    "serveo.net",
-    "vercel.app",
-    "pages.dev",
-    "workers.dev",
-    "netlify.app",
-    "web.app",
-    "firebaseapp.com",
-    "herokuapp.com",
-    "onrender.com",
-    "fly.dev",
-    "railway.app",
-    "weebly.com",
-    "wixsite.com",
-)
-
-# Бесплатные DDNS, публичные объектные бакеты и IPFS-шлюзы:
-# в одиночку дают низкий риск (SAFE, 12 баллов), но служат усилителем в связке с формой входа или Web3.
-DDNS_AND_CLOUD_BUCKET_HOSTS = (
-    "duckdns.org",
-    "ddns.net",
-    "hopto.org",
-    "no-ip.org",
-    "zapto.org",
-    "r2.dev",
-    "ipfs.io",
-    "dweb.link",
-    "cloudflare-ipfs.com",
-    "b-cdn.net",
-    "backblazeb2.com",
-    "digitaloceanspaces.com",
-    "blob.core.windows.net",
-    "storage.yandexcloud.net",
-)
 
 REDIRECT_PARAM_NAMES = {
     "redirect",
@@ -255,52 +177,6 @@ class UrlAnalysisResult:
     impersonated_brand: str = ""
     has_suspicious_tld_or_host: bool = False
     has_cross_domain_redirect: bool = False
-
-
-def get_public_suffix(hostname: str) -> str:
-    host = (hostname or "").lower().strip(".")
-    if not host:
-        return ""
-    parts = host.split(".")
-    if len(parts) < 2:
-        return host
-
-    if len(parts) >= 3:
-        last_three = ".".join(parts[-3:])
-        if last_three in MULTI_PART_PUBLIC_SUFFIXES:
-            return last_three
-    last_two = ".".join(parts[-2:])
-    if last_two in MULTI_PART_PUBLIC_SUFFIXES:
-        return last_two
-    return parts[-1]
-
-
-def get_registrable_domain(hostname: str) -> str:
-    host = (hostname or "").lower().strip(".")
-    if not host:
-        return ""
-    try:
-        ipaddress.ip_address(host.strip("[]"))
-        return host
-    except ValueError:
-        pass
-
-    suffix = get_public_suffix(host)
-    if not suffix or host == suffix:
-        return host
-
-    suffix_parts = suffix.split(".")
-    host_parts = host.split(".")
-    if len(host_parts) <= len(suffix_parts):
-        return host
-    return ".".join(host_parts[-(len(suffix_parts) + 1) :])
-
-
-def get_sld_label(hostname: str) -> str:
-    reg = get_registrable_domain(hostname)
-    if not reg:
-        return ""
-    return reg.split(".")[0]
 
 
 def _is_ugc_or_ddns_host(hostname: str) -> bool:
@@ -523,16 +399,22 @@ def _detect_suspicious_idn_reason(decoded_labels: list[str]) -> str:
     return ""
 
 
-def _matches_brand_combosquat(brand: str, full_host_clean: str, tokens: list[str]) -> bool:
+def _matches_brand_combosquat(
+    brand: str,
+    full_host_clean: str,
+    tokens: list[str],
+    *,
+    strict_token_match: bool = False,
+) -> bool:
     """
     Проверяет комбосквоттинг бренда с защитой от подстрочных коллизий в обычных словах.
-    - Уникальные длинные бренды (>= 6 симв., не словарные) ищутся как подстрока.
-    - Короткие/словарные бренды (apple, wise, chase, steam, ozon, sber и др.) срабатывают
-      только как отдельный токен ('apple-verify') либо вплотную с фишинговым аффиксом ('appleid', 'sberonline').
+    - Уникальные длинные встроенные бренды (>= 6 симв., не словарные) ищутся как подстрока.
+    - Короткие/словарные бренды и ВСЕ пользовательские custom_brands (strict_token_match=True)
+      срабатывают только как отдельный токен ('mycorp-login') либо вплотную с фишинговым аффиксом ('mycorplogin').
     """
     if brand in tokens:
         return True
-    if len(brand) >= 6 and brand not in _AMBIGUOUS_SUBSTRING_BRANDS:
+    if not strict_token_match and len(brand) >= 6 and brand not in _AMBIGUOUS_SUBSTRING_BRANDS:
         return brand in full_host_clean
     for tok in tokens:
         if brand not in tok or tok == brand:
@@ -705,14 +587,26 @@ def _check_brand_impersonation(
     full_host_clean = host_without_suffix.replace(".", "-")
     tokens = [t for t in re.split(r"[-_.]", full_host_clean) if t]
 
-    for brand, official_set in BRAND_OFFICIAL_DOMAINS.items():
+    effective_brands = get_effective_brands_map()
+    custom_brand_keys = _get_custom_brand_keys()
+
+    for brand, official_set in effective_brands.items():
+        if reg_domain in official_set:
+            continue
         if _cert_san_proves_brand_ownership(reg_domain, official_set, tls_san_domains):
             continue
 
+        is_custom_brand = brand in custom_brand_keys
+        brand_tag = f"{brand} [пользовательский]" if is_custom_brand else brand
+
         if (
             len(brand) >= 4
-            and reg_domain not in official_set
-            and _matches_brand_combosquat(brand, full_host_clean, tokens)
+            and _matches_brand_combosquat(
+                brand,
+                full_host_clean,
+                tokens,
+                strict_token_match=is_custom_brand,
+            )
         ):
             res.impersonated_brand = brand
             res.findings.append(
@@ -726,7 +620,7 @@ def _check_brand_impersonation(
                         f"Домен '{decoded_hostname}' (регистрационный домен '{reg_domain}') использует имя бренда '{brand}', "
                         f"но не принадлежит официальным доменам ({', '.join(sorted(official_set)[:2])})."
                     ),
-                    evidence=f"Host: {decoded_hostname} (eTLD+1: {reg_domain}, бренд: {brand})",
+                    evidence=f"Host: {decoded_hostname} (eTLD+1: {reg_domain}, бренд: {brand_tag})",
                 )
             )
             return
@@ -752,7 +646,7 @@ def _check_brand_impersonation(
                             f"Сегмент домена '{token}' визуально или структурно имитирует бренд '{brand}' "
                             f"(расстояние редактирования = {min(dist, skel_dist)})."
                         ),
-                        evidence=f"{decoded_hostname} (сегмент '{token}' ~ '{brand}')",
+                        evidence=f"{decoded_hostname} (сегмент '{token}' ~ '{brand_tag}')",
                     )
                 )
                 return

@@ -101,13 +101,16 @@ def build_cache_key(
     scan_external_scripts: bool = True,
     enable_reputation: bool = False,
     enable_headless: bool = False,
+    rules_fingerprint: str = "",
 ) -> str:
     """
-    Формирует канонический ключ кэша с учётом профиля глубины сканирования (ext/rep/hl)
-    и короткого SHA-256 дайджеста DOM-дерева (сам HTML в БД не сохраняется).
+    Формирует канонический ключ кэша с учётом профиля глубины сканирования (ext/rep/hl),
+    отпечатка пользовательских правил (rules) и короткого SHA-256 дайджеста DOM-дерева.
     """
     canon = canonicalize_url(normalized_url)
     flags = f"ext={int(scan_external_scripts)},rep={int(enable_reputation)},hl={int(enable_headless)}"
+    if rules_fingerprint:
+        flags = f"{flags},rules={rules_fingerprint}"
     if not rendered_html:
         return f"{canon}#cfg:{flags}"
     digest = hashlib.sha256(rendered_html.encode("utf-8", errors="ignore")).hexdigest()[:16]

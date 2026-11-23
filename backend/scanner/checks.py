@@ -216,9 +216,29 @@ def build_scan_checks(
     headless_findings: list[Finding],
     is_non_web_action_scheme: bool,
     sorted_findings: Optional[list[Finding]] = None,
+    is_user_allowlisted: bool = False,
+    allowlisted_host: str = "",
 ) -> list[CheckItem]:
     checks: list[CheckItem] = []
     final_by_id = {f.id: f for f in (sorted_findings or [])}
+
+    # 0. Пользовательский список доверия (если активен и не заблокирован SSRF / опасной схемой)
+    if is_user_allowlisted and not any(
+        fid in final_by_id for fid in ("NET_SSRF_REDIRECT_BLOCKED", "URL_DANGEROUS_SCHEME", "USER_BLOCKLIST_MATCH")
+    ):
+        checks.append(
+            CheckItem(
+                id="user_allowlist",
+                label="Пользовательский список доверия",
+                status="pass",
+                group="reputation",
+                detail=(
+                    f"Домен '{allowlisted_host}' в пользовательском списке доверия"
+                    if allowlisted_host
+                    else "Домен в пользовательском списке доверия"
+                ),
+            )
+        )
 
     # 1. Онлайн-сервисы и базы угроз (из reputation.py)
     checks.extend(c for c in rep_res.checks if c.group == "reputation")
