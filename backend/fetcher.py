@@ -56,8 +56,10 @@ def is_aiodns_available() -> bool:
 
 MAX_HTML_BYTES = 4 * 1024 * 1024     # 4 MB
 MAX_SCRIPT_BYTES = 1 * 1024 * 1024   # 1 MB per external script
+MAX_FAVICON_BYTES = 131_072          # 128 KB hard cap for favicons
 MAX_REDIRECTS = 7
 MAX_SCRIPT_REDIRECTS = 3
+MAX_FAVICON_REDIRECTS = 3
 MAX_EXTERNAL_SCRIPTS = 12
 ALLOWED_PORTS = {80, 443, 8000, 8080, 8443}
 
@@ -82,6 +84,10 @@ DANGEROUS_DOWNLOAD_EXTS = (
 
 NON_HTML_MEDIA_PREFIXES = (
     "video/", "audio/", "font/", "image/png", "image/jpeg", "image/webp", "image/gif",
+)
+
+NON_FAVICON_MEDIA_PREFIXES = (
+    "video/", "audio/", "font/",
 )
 
 _FILENAME_DISP_RE = re.compile(r"""filename\*?=\s*(?:UTF-8'')?['"]?([^'";\r\n]+)['"]?""", re.IGNORECASE)
@@ -185,6 +191,54 @@ def safe_decompress_body(raw_body: bytes, content_encoding: str, max_uncompresse
         return raw_body[:max_uncompressed]
 
     return raw_body[:max_uncompressed]
+
+
+def safe_decompress_binary_bounded(
+    raw_body: bytes,
+    content_encoding: str,
+    max_uncompressed: int = MAX_FAVICON_BYTES,
+) -> Optional[bytes]:
+    """
+    Потоково распаковывает gzip/deflate в бинарный буфер с жёстким потолком max_uncompressed.
+    Возвращает None при превышении лимита (защита от zip-бомб) или ошибке целостности архива.
+    """
+    if not raw_body:
+        return b""
+    enc = (content_encoding or "").lower().strip()
+    if not enc or enc == "identity":
+        if len(raw_body) > max_uncompressed:
+            return None
+        return raw_body
+
+    if "gzip" in enc:
+        try:
+            decomp = zlib.decompressobj(16 + zlib.MAX_WBITS)
+            out = decomp.decompress(raw_body, max_uncompressed + 1)
+            if len(out) > max_uncompressed or decomp.unconsumed_tail:
+                return None
+            out += decomp.flush(max_uncompressed + 1 - len(out))
+            if len(out) > max_uncompressed:
+                return None
+            return out
+        except zlib.error:
+            return None
+
+    if "deflate" in enc:
+        for wbits in (zlib.MAX_WBITS, -zlib.MAX_WBITS):
+            try:
+                decomp = zlib.decompressobj(wbits)
+                out = decomp.decompress(raw_body, max_uncompressed + 1)
+                if len(out) > max_uncompressed or decomp.unconsumed_tail:
+                    return None
+                out += decomp.flush(max_uncompressed + 1 - len(out))
+                if len(out) > max_uncompressed:
+                    return None
+                return out
+            except zlib.error:
+                continue
+        return None
+
+    return None
 
 
 def decode_http_body(raw_body: bytes, content_type: str, content_encoding: str, max_uncompressed: int) -> str:
@@ -542,6 +596,7 @@ def _sync_http_get_hop(
     max_bytes: int,
     timeout: float = 5.0,
     pre_resolved: Optional[tuple[urllib.parse.SplitResult, str]] = None,
+    allow_image_bytes: bool = False,
 ) -> tuple[int, dict[str, str], bytes, str, Optional[bool], Optional[str], Optional[int], list[str]]:
     """
     Выполняет один HTTP/HTTPS запрос, используя уже проверенный pre_resolved=(parsed, verified_ip)
@@ -563,6 +618,10 @@ def _sync_http_get_hop(
         **BROWSER_HEADERS,
         "Host": hostname if parsed.port is None else f"{hostname}:{port}",
     }
+    if allow_image_bytes:
+        headers["Accept"] = "image/avif,image/webp,image/apng,image/svg+xml,image/*,*/*;q=0.8"
+        headers["Sec-Fetch-Dest"] = "image"
+        headers["Sec-Fetch-Mode"] = "no-cors"
 
     ssl_valid: Optional[bool] = None
     ssl_error: Optional[str] = None
@@ -586,14 +645,78 @@ def _sync_http_get_hop(
         cd = resp_headers.get("content-disposition", "")
         mime_base = ct.split(";")[0].strip().lower()
 
-        # Не выкачиваем бинарные исполняемые файлы и тяжелые медиапотоки в HTML-парсер
-        if detect_direct_binary_malware(url, ct, cd) or mime_base.startswith(NON_HTML_MEDIA_PREFIXES):
+        blocked_prefixes = NON_FAVICON_MEDIA_PREFIXES if allow_image_bytes else NON_HTML_MEDIA_PREFIXES
+        # Не выкачиваем бинарные исполняемые файлы и тяжелые медиапотоки
+        if detect_direct_binary_malware(url, ct, cd) or mime_base.startswith(blocked_prefixes):
             return status, resp_headers, b"", verified_ip, ssl_valid, ssl_error, ssl_cert_age_hours, ssl_cert_san_domains
 
-        body = resp.read(max_bytes)
+        read_limit = (max_bytes + 1) if allow_image_bytes else max_bytes
+        body = resp.read(read_limit)
         return status, resp_headers, body, verified_ip, ssl_valid, ssl_error, ssl_cert_age_hours, ssl_cert_san_domains
     finally:
         conn.close()
+
+
+async def fetch_favicon_bytes(
+    favicon_url: str,
+    *,
+    timeout: float = 3.5,
+    max_bytes: int = MAX_FAVICON_BYTES,
+    hop_fn=None,
+) -> Optional[bytes]:
+    """
+    SSRF-безопасная загрузка байт фавиконки (<= 128 КБ) с IP-pinning на каждом редиректе,
+    поддержкой image/*, потоковой распаковкой gzip/deflate и совместимостью с оффлайн hop_fn.
+    """
+    current = (favicon_url or "").strip()
+    if not current:
+        return None
+
+    dns_timeout = min(DNS_TIMEOUT_SECONDS, timeout)
+    try:
+        for hop_idx in range(MAX_FAVICON_REDIRECTS + 1):
+            resolved = await async_validate_and_resolve_url(current, timeout=dns_timeout)
+            if hop_fn is not None:
+                hop_out = await asyncio.to_thread(hop_fn, current, max_bytes, timeout)
+            else:
+                hop_out = await asyncio.to_thread(
+                    _sync_http_get_hop,
+                    current,
+                    max_bytes,
+                    timeout,
+                    resolved,
+                    True,
+                )
+            status, raw_headers, raw_body = hop_out[0], hop_out[1], hop_out[2]
+            headers = {str(k).lower(): str(v) for k, v in (raw_headers or {}).items()}
+
+            if status in {301, 302, 303, 307, 308}:
+                if hop_idx >= MAX_FAVICON_REDIRECTS:
+                    return None
+                loc = (headers.get("location") or "").strip()
+                if not loc:
+                    return None
+                current = urllib.parse.urljoin(current, loc)
+                continue
+
+            if status != 200 or not raw_body:
+                return None
+
+            ct = headers.get("content-type", "")
+            cd = headers.get("content-disposition", "")
+            mime_base = ct.split(";")[0].strip().lower()
+            if detect_direct_binary_malware(current, ct, cd) or mime_base.startswith(NON_FAVICON_MEDIA_PREFIXES):
+                return None
+
+            unpacked = safe_decompress_binary_bounded(
+                bytes(raw_body),
+                headers.get("content-encoding", ""),
+                max_bytes,
+            )
+            return unpacked if unpacked else None
+        return None
+    except Exception:
+        return None
 
 
 async def _fetch_single_script(script_url: str, sem: asyncio.Semaphore, hop_fn=None) -> str:

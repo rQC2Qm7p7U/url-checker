@@ -2,12 +2,15 @@ from __future__ import annotations
 
 import asyncio
 import base64
+import gzip
 import json
 import struct
 import tempfile
 import unittest
+import urllib.parse
 import zlib
 from pathlib import Path
+from unittest.mock import patch
 
 import tests.helpers  # noqa: F401  (sets isolated URL_CHECKER_DATA_DIR before backend imports)
 
@@ -30,6 +33,12 @@ from backend.analyzers.favicon_analyzer import (
 )
 from backend.analyzers.url_analyzer import BRAND_OFFICIAL_DOMAINS
 from backend.common.cache import TTLLRUCache
+from backend.fetcher import (
+    MAX_FAVICON_BYTES,
+    _sync_http_get_hop,
+    fetch_favicon_bytes,
+    validate_and_resolve_url,
+)
 from backend.models import Finding
 from scripts.sync_favicons import run_favicon_sync
 
@@ -623,6 +632,113 @@ class TestFaviconAnalyzerCore(unittest.TestCase):
         self.assertEqual(fetch_calls, 1)
         self.assertEqual(d1, d2)
         self.assertEqual(len(FAVICON_DIGEST_CACHE), 0)
+
+    def test_fetcher_allow_image_bytes_gzip_deflate_zip_bomb_and_ssrf_guard(self) -> None:
+        rgba32, palette, idx_grid = _make_msft_quadrant_pixels(32)
+        ico_raw = _build_ico_from_entries(
+            [(32, 32, 4, _encode_ico_indexed_dib(32, 32, 4, palette, idx_grid))]
+        )
+        png_raw = _encode_rgba_png(32, 32, rgba32)
+        gzipped_ico = gzip.compress(ico_raw, compresslevel=9)
+        deflated_png = zlib.compress(png_raw, level=9)
+
+        # 1) Проверка _sync_http_get_hop: allow_image_bytes=False сбрасывает image/png в b"",
+        #    а allow_image_bytes=True читает image/png, но блокирует video/* и исполняемые .exe!
+        class _FakeHTTPResp:
+            def __init__(self, status: int, headers: list[tuple[str, str]], body: bytes) -> None:
+                self.status = status
+                self._headers = headers
+                self._body = body
+
+            def getheaders(self) -> list[tuple[str, str]]:
+                return self._headers
+
+            def read(self, amt: int = -1) -> bytes:
+                return self._body[:amt] if amt >= 0 else self._body
+
+        class _FakeHTTPConn:
+            resp_to_return: _FakeHTTPResp
+
+            def __init__(self, *_args, **_kwargs) -> None:
+                pass
+
+            def request(self, *_args, **_kwargs) -> None:
+                pass
+
+            def getresponse(self) -> _FakeHTTPResp:
+                return self.resp_to_return
+
+            def close(self) -> None:
+                pass
+
+        resolved = (urllib.parse.urlsplit("http://cdn.example/fav.png"), "93.184.216.34")
+        with patch("backend.fetcher.http.client.HTTPConnection", _FakeHTTPConn):
+            _FakeHTTPConn.resp_to_return = _FakeHTTPResp(200, [("Content-Type", "image/png")], png_raw)
+            _st0, _h0, body_html_mode, *_ = _sync_http_get_hop(
+                "http://cdn.example/fav.png", MAX_FAVICON_BYTES, 3.0, resolved, allow_image_bytes=False
+            )
+            self.assertEqual(body_html_mode, b"")
+
+            _st1, _h1, body_img_mode, *_ = _sync_http_get_hop(
+                "http://cdn.example/fav.png", MAX_FAVICON_BYTES, 3.0, resolved, allow_image_bytes=True
+            )
+            self.assertEqual(body_img_mode, png_raw)
+
+            _FakeHTTPConn.resp_to_return = _FakeHTTPResp(200, [("Content-Type", "video/mp4")], b"MP4DATA")
+            _st2, _h2, body_vid_mode, *_ = _sync_http_get_hop(
+                "http://cdn.example/clip.mp4", MAX_FAVICON_BYTES, 3.0, resolved, allow_image_bytes=True
+            )
+            self.assertEqual(body_vid_mode, b"")
+
+            _FakeHTTPConn.resp_to_return = _FakeHTTPResp(
+                200, [("Content-Type", "application/x-msdownload")], b"MZ\x90\x00"
+            )
+            _st3, _h3, body_exe_mode, *_ = _sync_http_get_hop(
+                "http://cdn.example/drop.exe", MAX_FAVICON_BYTES, 3.0, resolved, allow_image_bytes=True
+            )
+            self.assertEqual(body_exe_mode, b"")
+
+        # 2) Проверка fetch_favicon_bytes: gzip, raw deflate, zip-bomb > 128 KB, 302 редирект и SSRF-блок
+        async def _fake_async_resolve(url_str: str, timeout: float = 2.5):
+            parsed = urllib.parse.urlsplit(url_str)
+            host = (parsed.hostname or "").lower()
+            if host in {"127.0.0.1", "169.254.169.254", "localhost"}:
+                return validate_and_resolve_url(url_str)
+            return parsed, "93.184.216.34"
+
+        zip_bomb_gz = gzip.compress(b"\x00" * (MAX_FAVICON_BYTES + 65_536), compresslevel=9)
+        self.assertLess(len(zip_bomb_gz), 4096)
+
+        def _fav_hop(url_str: str, _max_b: int, _timeout: float):
+            if url_str == "https://phish.example/favicon.ico":
+                return 302, {"Location": "/assets/msft.ico"}, b""
+            if url_str == "https://phish.example/assets/msft.ico":
+                return 200, {"Content-Type": "image/x-icon", "Content-Encoding": "gzip"}, gzipped_ico
+            if url_str == "https://phish.example/deflate.png":
+                return 200, {"Content-Type": "image/png", "Content-Encoding": "deflate"}, deflated_png
+            if url_str == "https://phish.example/bomb.ico":
+                return 200, {"Content-Type": "image/x-icon", "Content-Encoding": "gzip"}, zip_bomb_gz
+            if url_str == "https://phish.example/ssrf.ico":
+                return 302, {"Location": "http://169.254.169.254/latest/meta-data/"}, b""
+            return 404, {"Content-Type": "text/plain"}, b"Not Found"
+
+        with patch("backend.fetcher.async_validate_and_resolve_url", side_effect=_fake_async_resolve):
+            unpacked_ico = asyncio.run(
+                fetch_favicon_bytes("https://phish.example/favicon.ico", hop_fn=_fav_hop)
+            )
+            self.assertEqual(unpacked_ico, ico_raw)
+
+            unpacked_png = asyncio.run(
+                fetch_favicon_bytes("https://phish.example/deflate.png", hop_fn=_fav_hop)
+            )
+            self.assertEqual(unpacked_png, png_raw)
+
+            self.assertIsNone(
+                asyncio.run(fetch_favicon_bytes("https://phish.example/bomb.ico", hop_fn=_fav_hop))
+            )
+            self.assertIsNone(
+                asyncio.run(fetch_favicon_bytes("https://phish.example/ssrf.ico", hop_fn=_fav_hop))
+            )
 
 
 if __name__ == "__main__":
