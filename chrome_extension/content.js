@@ -343,8 +343,8 @@
   function captureSanitizedDomSnapshot() {
     if (!document.documentElement) return "";
     const clone = document.documentElement.cloneNode(true);
-    // Удаляем собственный виджет сканера из слепка
-    const ownWidgets = clone.querySelectorAll("[data-url-checker-widget]");
+    // Удаляем собственные виджеты сканера и hover-тултипа из слепка
+    const ownWidgets = clone.querySelectorAll("[data-url-checker-widget], [data-url-checker-hover]");
     for (const widget of ownWidgets) {
       widget.remove();
     }

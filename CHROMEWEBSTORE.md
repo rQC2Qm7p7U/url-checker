@@ -17,6 +17,7 @@ URL Checker проверяет подозрительные ссылки и ве
 • Проверка любой ссылки в один клик — через контекстное меню по правой кнопке мыши или прямо в окне расширения.
 • Глубокий анализ открытой страницы — выявляет поддельные формы входа, скрытые фреймы, обфусцированный код, атаки ClickFix (подмена буфера обмена) и Web3-дрейнеры.
 • Проактивная автозащита (опционально) — мгновенно блокирует известные фишинговые домены до загрузки страницы, перехватывает скрытую подмену буфера обмена вредоносными терминальными командами (ClickFix) и запрашивает подтверждение перед опасными операциями в криптокошельке на подозрительных сайтах.
+• Щит ссылок до клика для почты и мессенджеров (опционально) — предупреждает о замаскированных адресах, фишинговых доменах и коротких ссылках прямо при наведении курсора без автоматических сетевых запросов, позволяя безопасно раскрыть короткую ссылку в один клик.
 • Защита одноразовых ссылок — ссылки для сброса пароля, подтверждения почты и magic-link проверяются без фонового открытия, чтобы одноразовые токены не сгорали.
 • Понятная панель отчётов — подробная оценка риска от 0 до 100, возраст домена, статус SSL-сертификата, цепочка редиректов, история проверок и личный список исключений.
 
@@ -78,7 +79,7 @@ Russian (ru)
 | `webNavigation` | permissions | Listens to top-level navigation events (`onBeforeNavigate` / `onCommitted` / `onCompleted`) exclusively when the user enables Auto-Guard, so the extension can evaluate destination URLs against the local engine, preserve protection across redirects, and redirect dangerous navigations to the built-in warning page. |
 | `declarativeNetRequest` | permissions | Installs local dynamic block rules for known high-confidence phishing/malware domains and confirmed critical threats when Auto-Guard is enabled, blocking dangerous main-frame requests at 0 ms before page load; all rules are cleared when Auto-Guard is disabled. |
 | `alarms` | permissions | Schedules a periodic 60-minute alarm to keep local `declarativeNetRequest` phishing blocklist rules synchronized with updated threat feeds from the local companion engine across Service Worker restarts. |
-| `http://*/*`, `https://*/*` | optional_host_permissions | Requested only at runtime when the user explicitly turns on Auto-Guard. Needed so `content.js` can be injected into suspicious pages to warn users about password/seed-phrase inputs and ClickFix clipboard hijacking. Core manual scanning works without granting this optional permission. |
+| `http://*/*`, `https://*/*` | optional_host_permissions | Requested only at runtime during an explicit user gesture when the user enables Auto-Guard or Pre-Click Hover Guard (either scoped to webmail/messenger domains or all sites). Needed so protection scripts can warn users on suspicious pages or preview disguised/shortened links before clicking. Core manual scanning works without granting this optional permission. |
 
 ---
 

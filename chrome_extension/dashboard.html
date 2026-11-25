@@ -276,6 +276,28 @@
 
           <div class="setting-row">
             <div class="setting-info">
+              <div class="setting-title">Pre-Click / Hover-щит для почты и мессенджеров</div>
+              <div class="setting-desc">Проверяет ссылки при наведении курсора и фокусе с клавиатуры (0 авто-запросов в сеть): выявляет подмену текста ссылки, фишинговые домены и сокращатели до клика.</div>
+            </div>
+            <label class="toggle-switch">
+              <input type="checkbox" id="setHoverGuard">
+              <span class="toggle-slider"></span>
+            </label>
+          </div>
+
+          <div class="setting-row" id="hoverGuardScopeRow">
+            <div class="setting-info">
+              <div class="setting-title">Охват Pre-Click / Hover-щита</div>
+              <div class="setting-desc">Где проверять ссылки до клика (Gmail, Outlook, Яндекс, Mail.ru, Proton, Telegram, WhatsApp, Discord, Slack, VK — либо все сайты).</div>
+            </div>
+            <select id="setHoverGuardScope" class="setting-select" aria-label="Охват Pre-Click Hover-щита">
+              <option value="mail_messengers">📧 Почта и мессенджеры</option>
+              <option value="all">🌐 Все сайты</option>
+            </select>
+          </div>
+
+          <div class="setting-row">
+            <div class="setting-info">
               <div class="setting-title">Режим проверки по умолчанию</div>
               <div class="setting-desc">Какой режим автоматически выбран на главном экране панели.</div>
             </div>

@@ -4,6 +4,7 @@ importScripts(
   "bg/lite_url_analyzer.js",
   "bg/lite_content_analyzer.js",
   "bg/lite_engine.js",
+  "bg/hover_inspector.js",
   "bg/native_client.js",
   "bg/dnr_manager.js",
   "bg/runtime_hooks_main.js"
@@ -28,12 +29,21 @@ const {
 
 const { installMainWorldRuntimeHooks } = globalThis.UrlCheckerRuntimeHooksMain;
 
+const {
+  MAIL_MESSENGER_HOST_PATTERNS,
+  ALL_URLS_HOST_PATTERNS,
+  extractFeedDomainsFromDnrRules,
+  inspectHoveredLink
+} = globalThis.UrlCheckerHoverInspector;
+
 const liteEngine = globalThis.UrlCheckerLiteEngine.createLiteEngine({
   brandsConfig: globalThis.UrlCheckerLiteBrands
 });
 
 const MENU_SCAN_LINK_ID = "url-checker-scan-link";
 const MENU_SCAN_PAGE_ID = "url-checker-scan-page";
+const HOVER_GUARD_SCRIPT_ID = "url-checker-hover-guard";
+const HOVER_UNSHORTEN_RATE_LIMIT_MS = 500;
 const CACHE_TTL_MS = 5 * 60 * 1000;
 const CACHE_MAX_ITEMS = 50;
 const NATIVE_COOLDOWN_MS = 60 * 1000;
@@ -290,7 +300,7 @@ async function handleDnrSyncError(err) {
 const {
   DNR_SYNC_ALARM_NAME,
   syncUserBlocklistDnrRules,
-  syncPreemptiveDnrRules,
+  syncPreemptiveDnrRules: rawSyncPreemptiveDnrRules,
   ensureDnrSyncAlarm,
   registerSyncBlockRule,
   removeSyncBlockRule
@@ -299,6 +309,133 @@ const {
   onSyncError: handleDnrSyncError,
   utils: globalThis.UrlCheckerUtils
 });
+
+// Лениво мемоизированный Set фидов на один цикл пробуждения SW (источник истины: getDynamicRules 500000..599999)
+let memoizedDnrFeedDomains = null;
+
+function invalidateDnrFeedDomainsCache() {
+  memoizedDnrFeedDomains = null;
+}
+
+async function syncPreemptiveDnrRules() {
+  invalidateDnrFeedDomainsCache();
+  await rawSyncPreemptiveDnrRules();
+  invalidateDnrFeedDomainsCache();
+}
+
+async function getMemoizedDnrFeedDomains() {
+  if (memoizedDnrFeedDomains instanceof Set) {
+    return memoizedDnrFeedDomains;
+  }
+  if (!chrome.declarativeNetRequest?.getDynamicRules) {
+    memoizedDnrFeedDomains = new Set();
+    return memoizedDnrFeedDomains;
+  }
+  try {
+    const rules = await chrome.declarativeNetRequest.getDynamicRules();
+    memoizedDnrFeedDomains = extractFeedDomainsFromDnrRules(rules);
+  } catch (_err) {
+    memoizedDnrFeedDomains = new Set();
+  }
+  return memoizedDnrFeedDomains;
+}
+
+async function syncHoverGuardScripts() {
+  if (!chrome.scripting?.registerContentScripts || !chrome.scripting?.unregisterContentScripts) {
+    return { registered: false, matches: [] };
+  }
+  return withStorageLock("syncHoverGuardScripts", async () => {
+    try {
+      const {
+        hoverGuardEnabled = false,
+        hoverGuardScope = "mail_messengers"
+      } = await chrome.storage.local.get(["hoverGuardEnabled", "hoverGuardScope"]);
+
+      const unregisterExisting = async () => {
+        try {
+          if (chrome.scripting.getRegisteredContentScripts) {
+            const existing = await chrome.scripting.getRegisteredContentScripts({
+              ids: [HOVER_GUARD_SCRIPT_ID]
+            });
+            if (!Array.isArray(existing) || existing.length === 0) {
+              return;
+            }
+          }
+          await chrome.scripting.unregisterContentScripts({ ids: [HOVER_GUARD_SCRIPT_ID] });
+        } catch (_unregErr) {
+          // Игнорируем ошибку, если скрипт ещё не был зарегистрирован
+        }
+      };
+
+      if (!hoverGuardEnabled) {
+        await unregisterExisting();
+        return { registered: false, matches: [] };
+      }
+
+      const candidatePatterns =
+        hoverGuardScope === "all" ? ALL_URLS_HOST_PATTERNS : MAIL_MESSENGER_HOST_PATTERNS;
+
+      const allowedMatches = [];
+      for (const pattern of candidatePatterns) {
+        if (!chrome.permissions?.contains) {
+          allowedMatches.push(pattern);
+          continue;
+        }
+        try {
+          const ok = await chrome.permissions.contains({ origins: [pattern] });
+          if (ok) {
+            allowedMatches.push(pattern);
+          }
+        } catch (_permErr) {
+          // Пропускаем недоступный паттерн без падения SW
+        }
+      }
+
+      await unregisterExisting();
+
+      if (allowedMatches.length === 0) {
+        return { registered: false, matches: [] };
+      }
+
+      await chrome.scripting.registerContentScripts([
+        {
+          id: HOVER_GUARD_SCRIPT_ID,
+          js: ["hover_guard.js"],
+          matches: allowedMatches,
+          runAt: "document_idle",
+          allFrames: false,
+          persistAcrossSessions: true
+        }
+      ]);
+
+      // Best-effort инъекция в уже открытые разрешённые вкладки (чтобы защита включилась без перезагрузки вкладки)
+      if (chrome.tabs?.query) {
+        try {
+          const openTabs = await chrome.tabs.query({ url: allowedMatches });
+          if (Array.isArray(openTabs)) {
+            for (const t of openTabs) {
+              if (!t?.id) continue;
+              try {
+                await chrome.scripting.executeScript({
+                  target: { tabId: t.id },
+                  files: ["hover_guard.js"]
+                });
+              } catch (_tabInjErr) {
+                // Игнорируем системные/закрытые вкладки
+              }
+            }
+          }
+        } catch (_queryErr) {
+          // Игнорируем отсутствие доступа к списку вкладок
+        }
+      }
+
+      return { registered: true, matches: allowedMatches };
+    } catch (_err) {
+      return { registered: false, matches: [] };
+    }
+  });
+}
 
 async function getEffectiveUserRulesFromStorage() {
   const localData = await chrome.storage.local.get(["userRules", "userAllowlistDomains"]);
@@ -393,12 +530,14 @@ chrome.runtime.onInstalled.addListener(async () => {
 
   await ensureDnrSyncAlarm();
   await syncPreemptiveDnrRules();
+  await syncHoverGuardScripts();
 });
 
 chrome.runtime.onStartup.addListener(async () => {
   await chrome.storage.local.remove("tabReports");
   await ensureDnrSyncAlarm();
   await syncPreemptiveDnrRules();
+  await syncHoverGuardScripts();
 });
 
 chrome.storage.onChanged.addListener(async (changes, area) => {
@@ -414,7 +553,22 @@ chrome.storage.onChanged.addListener(async (changes, area) => {
     await syncUserBlocklistDnrRules();
     await syncPreemptiveDnrRules();
   }
+  if (changes.hoverGuardEnabled || changes.hoverGuardScope) {
+    await syncHoverGuardScripts();
+  }
 });
+
+if (chrome.permissions?.onAdded?.addListener) {
+  chrome.permissions.onAdded.addListener(async () => {
+    await syncHoverGuardScripts();
+  });
+}
+
+if (chrome.permissions?.onRemoved?.addListener) {
+  chrome.permissions.onRemoved.addListener(async () => {
+    await syncHoverGuardScripts();
+  });
+}
 
 async function updateTabBadge(tabId, verdict, score) {
   const colors = {
@@ -822,11 +976,16 @@ async function applyAutoGuardAction(tabId, targetUrl, report) {
   }
 }
 
-async function openDashboardTab(scanId = "") {
+async function openDashboardTab(scanId = "", targetUrl = "", unshortenHint = false) {
   const safeId = isValidScanId(scanId) ? scanId : "";
-  const url = safeId
-    ? chrome.runtime.getURL(`dashboard.html?scan_id=${encodeURIComponent(safeId)}`)
-    : chrome.runtime.getURL("dashboard.html");
+  const safeUrl = sanitizeHttpNavUrl(targetUrl);
+  let url = chrome.runtime.getURL("dashboard.html");
+  if (safeId) {
+    url = chrome.runtime.getURL(`dashboard.html?scan_id=${encodeURIComponent(safeId)}`);
+  } else if (safeUrl) {
+    const hintSuffix = unshortenHint ? "&unshorten_hint=1" : "";
+    url = chrome.runtime.getURL(`dashboard.html?url=${encodeURIComponent(safeUrl)}${hintSuffix}`);
+  }
   await chrome.tabs.create({ url });
 }
 
@@ -1126,6 +1285,13 @@ chrome.tabs.onRemoved.addListener(async (tabId) => {
       if (key in tabAllowedOnceUrls) {
         delete tabAllowedOnceUrls[key];
         await chrome.storage.session.set({ tabAllowedOnceUrls });
+      }
+    }),
+    withStorageLock("tabHoverUnshortenTs", async () => {
+      const { tabHoverUnshortenTs = {} } = await chrome.storage.session.get("tabHoverUnshortenTs");
+      if (key in tabHoverUnshortenTs) {
+        delete tabHoverUnshortenTs[key];
+        await chrome.storage.session.set({ tabHoverUnshortenTs });
       }
     })
   ]);
@@ -1467,10 +1633,156 @@ chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
   if (message?.type === "URL_CHECKER_OPEN_DASHBOARD") {
     (async () => {
       try {
-        await openDashboardTab(message.scanId || "");
+        await openDashboardTab(message.scanId || "", message.url || "");
         sendResponse({ ok: true });
       } catch (err) {
         sendResponse({ ok: false, error: err?.message || "Failed to open dashboard" });
+      }
+    })();
+    return true;
+  }
+
+  if (message?.type === "URL_CHECKER_HOVER_INSPECT") {
+    if (!sender.tab?.id) {
+      sendResponse({ ok: false, error: "Forbidden sender" });
+      return false;
+    }
+    const rawHref = typeof message.href === "string" ? message.href.trim() : "";
+    if (!rawHref || rawHref.length > 8192) {
+      sendResponse({ ok: false, error: "Invalid href" });
+      return false;
+    }
+    const visibleText = typeof message.visibleText === "string" ? message.visibleText.slice(0, 1024) : "";
+    const pageHost = typeof message.pageHost === "string" ? message.pageHost.slice(0, 255) : "";
+
+    (async () => {
+      try {
+        const localData = await chrome.storage.local.get([
+          "hoverGuardEnabled",
+          "userRules",
+          "userAllowlistDomains"
+        ]);
+        if (!localData.hoverGuardEnabled) {
+          sendResponse({
+            ok: true,
+            result: { shouldShowTooltip: false, verdict: "SAFE", risk_score: 0 }
+          });
+          return;
+        }
+        const effectiveRules = readEffectiveUserRules(localData);
+        const feedDomains = await getMemoizedDnrFeedDomains();
+        const result = inspectHoveredLink({
+          href: rawHref,
+          visibleText,
+          pageHost,
+          userRules: effectiveRules,
+          feedDomains
+        });
+        sendResponse({ ok: true, result });
+      } catch (err) {
+        sendResponse({ ok: false, error: err?.message || "Hover inspect failed" });
+      }
+    })();
+    return true;
+  }
+
+  if (message?.type === "URL_CHECKER_UNSHORTEN_URL") {
+    const tabId = sender.tab?.id;
+    if (!tabId) {
+      sendResponse({ ok: false, error: "Forbidden sender" });
+      return false;
+    }
+    const safeUrl = sanitizeHttpNavUrl(message.url);
+    if (!safeUrl || safeUrl.length > 4096) {
+      sendResponse({ ok: false, error: "Некорректный URL для раскрытия." });
+      return false;
+    }
+
+    (async () => {
+      try {
+        const {
+          hoverGuardEnabled = false,
+          protectOneTimeLinks = true
+        } = await chrome.storage.local.get(["hoverGuardEnabled", "protectOneTimeLinks"]);
+        if (!hoverGuardEnabled) {
+          sendResponse({ ok: false, error: "Pre-Click / Hover-щит отключён в настройках." });
+          return;
+        }
+
+        // Per-tab rate limit: max 1 request per 500 ms
+        const tabKey = String(tabId);
+        let rateBlocked = false;
+        await withStorageLock("tabHoverUnshortenTs", async () => {
+          const { tabHoverUnshortenTs = {} } = await chrome.storage.session.get("tabHoverUnshortenTs");
+          const now = Date.now();
+          const prevTs = Number(tabHoverUnshortenTs[tabKey]) || 0;
+          if (now - prevTs < HOVER_UNSHORTEN_RATE_LIMIT_MS) {
+            rateBlocked = true;
+            return;
+          }
+          tabHoverUnshortenTs[tabKey] = now;
+          await chrome.storage.session.set({ tabHoverUnshortenTs });
+        });
+
+        if (rateBlocked) {
+          sendResponse({
+            ok: false,
+            rate_limited: true,
+            error: "Подождите полсекунды перед повторным раскрытием ссылки."
+          });
+          return;
+        }
+
+        if (Boolean(protectOneTimeLinks) && isOneTimeOrSensitiveUrl(safeUrl)) {
+          sendResponse({
+            ok: true,
+            mode: "one_time_blocked",
+            data: {
+              target_url: safeUrl,
+              final_url: safeUrl,
+              one_time_protected: true,
+              verdict: "UNVERIFIED",
+              risk_score: 0,
+              summary:
+                "Ссылка содержит признаки одноразового токена (сброс пароля / magic-link) — сетевой запрос не выполнялся, чтобы ссылка не сгорела."
+            }
+          });
+          return;
+        }
+
+        const nativeState = await getNativeHostState();
+        if (!isNativeInCooldown(nativeState)) {
+          try {
+            const data = await sendNativeRequest("unshorten_url", {
+              url: safeUrl,
+              protect_one_time: Boolean(protectOneTimeLinks)
+            });
+            await markNativeAvailable();
+            sendResponse({ ok: true, mode: "deep", data });
+            return;
+          } catch (nativeErr) {
+            if (nativeErr?.isNativeUnavailable !== true) {
+              sendResponse({
+                ok: false,
+                error: nativeErr?.message || "Не удалось раскрыть короткую ссылку."
+              });
+              return;
+            }
+            await markNativeUnavailable(nativeErr.message);
+          }
+        }
+
+        // Fallback в Lite-режиме: открываем dashboard.html?url=... с подсказкой подключить Deep Engine
+        await openDashboardTab("", safeUrl, true);
+        sendResponse({
+          ok: true,
+          mode: "lite_fallback",
+          opened_dashboard: true,
+          message:
+            "Открыта панель проверки. Подключите Deep Engine для серверного раскрытия редиректов без перехода."
+        });
+      } catch (err) {
+        sendResponse({ ok: false, error: err?.message || "Ошибка раскрытия короткой ссылки." });
       }
     })();
     return true;

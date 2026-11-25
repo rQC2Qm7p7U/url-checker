@@ -4,6 +4,7 @@ import { createRequire } from "node:module";
 
 const require = createRequire(import.meta.url);
 const hoverInspector = require("../chrome_extension/bg/hover_inspector.js");
+const hoverGuardUi = require("../chrome_extension/hover_guard.js");
 const liteBrands = require("../chrome_extension/bg/lite_brands.js");
 const liteUrlAnalyzer = require("../chrome_extension/bg/lite_url_analyzer.js");
 const extUtils = require("../chrome_extension/ext_utils.js");
@@ -273,4 +274,202 @@ test("inspectHoveredLink: enforces DNR feed set, user blocklist, user allowlist,
     visibleText: "https://bit.ly/magic?token=secret123"
   });
   assert.equal(oneTimeShort.is_one_time, true);
+});
+
+test("hover_guard.js: closed Shadow DOM tooltip, 180ms debounce, Tier-2 unshorten update, and SPA detach cleanup", async () => {
+  const docListeners = new Map();
+  const winListeners = new Map();
+  const sentMessages = [];
+  let closedShadowRoot = null;
+
+  function makeFakeElement(tag) {
+    const attrs = new Map();
+    const elListeners = new Map();
+    const el = {
+      tagName: tag.toUpperCase(),
+      className: "",
+      textContent: "",
+      hidden: false,
+      disabled: false,
+      dataset: {},
+      style: {},
+      parentNode: null,
+      childNodes: [],
+      isConnected: false,
+      setAttribute(k, v) {
+        attrs.set(k, String(v));
+      },
+      getAttribute(k) {
+        return attrs.has(k) ? attrs.get(k) : null;
+      },
+      appendChild(child) {
+        child.parentNode = el;
+        child.isConnected = el.isConnected;
+        el.childNodes.push(child);
+        return child;
+      },
+      append(...items) {
+        for (const item of items) el.appendChild(item);
+      },
+      removeChild(child) {
+        const idx = el.childNodes.indexOf(child);
+        if (idx !== -1) {
+          el.childNodes.splice(idx, 1);
+          child.parentNode = null;
+          child.isConnected = false;
+        }
+      },
+      remove() {
+        if (el.parentNode) el.parentNode.removeChild(el);
+      },
+      replaceChildren(...items) {
+        for (const c of el.childNodes) {
+          c.parentNode = null;
+          c.isConnected = false;
+        }
+        el.childNodes = [];
+        for (const item of items) el.appendChild(item);
+      },
+      contains(other) {
+        let cur = other;
+        while (cur) {
+          if (cur === el) return true;
+          cur = cur.parentNode;
+        }
+        return false;
+      },
+      addEventListener(type, fn) {
+        if (!elListeners.has(type)) elListeners.set(type, []);
+        elListeners.get(type).push(fn);
+      },
+      dispatch(type, ev = {}) {
+        for (const fn of elListeners.get(type) || []) {
+          fn({ preventDefault() {}, stopPropagation() {}, ...ev });
+        }
+      },
+      getBoundingClientRect() {
+        return { left: 100, top: 120, bottom: 140, right: 260, width: 160, height: 20 };
+      },
+      attachShadow(opts) {
+        assert.equal(opts.mode, "closed");
+        const sr = makeFakeElement("shadow-root");
+        sr.isConnected = true;
+        closedShadowRoot = sr;
+        return sr;
+      }
+    };
+    return el;
+  }
+
+  const docEl = makeFakeElement("html");
+  docEl.isConnected = true;
+
+  const anchor = makeFakeElement("a");
+  anchor.href = "https://bit.ly/3test";
+  anchor.setAttribute("href", "https://bit.ly/3test");
+  anchor.textContent = "https://bit.ly/3test";
+  anchor.closest = (sel) => (sel === "a[href]" ? anchor : null);
+  docEl.appendChild(anchor);
+
+  const fakeDoc = {
+    hidden: false,
+    documentElement: docEl,
+    createElement: (t) => makeFakeElement(t),
+    addEventListener(type, fn) {
+      if (!docListeners.has(type)) docListeners.set(type, []);
+      docListeners.get(type).push(fn);
+    }
+  };
+
+  const fakeWin = {
+    innerWidth: 1280,
+    innerHeight: 800,
+    location: { hostname: "mail.google.com" },
+    setTimeout,
+    clearTimeout,
+    setInterval,
+    clearInterval,
+    addEventListener(type, fn) {
+      if (!winListeners.has(type)) winListeners.set(type, []);
+      winListeners.get(type).push(fn);
+    }
+  };
+
+  const fakeChrome = {
+    runtime: {
+      id: "ext-test-id",
+      async sendMessage(msg) {
+        sentMessages.push(msg);
+        if (msg.type === "URL_CHECKER_HOVER_INSPECT") {
+          return {
+            ok: true,
+            result: inspect({
+              href: msg.href,
+              visibleText: msg.visibleText,
+              pageHost: msg.pageHost
+            })
+          };
+        }
+        if (msg.type === "URL_CHECKER_UNSHORTEN_URL") {
+          return {
+            ok: true,
+            mode: "deep",
+            data: {
+              final_url: "https://paypa1-login.xyz/auth",
+              final_domain: "paypa1-login.xyz",
+              hops_count: 1,
+              verdict: "DANGEROUS",
+              risk_score: 60,
+              summary: "Тайпосквоттинг бренда paypal",
+              findings: [{ title: "Тайпосквоттинг бренда paypal" }]
+            }
+          };
+        }
+        return { ok: true };
+      }
+    }
+  };
+
+  const ctrl = hoverGuardUi.mountHoverGuard({
+    win: fakeWin,
+    doc: fakeDoc,
+    chromeApi: fakeChrome
+  });
+
+  // 1) Hover -> before 180ms debounce expires, tooltip is not yet shown
+  for (const fn of docListeners.get("pointerover")) {
+    fn({ target: anchor });
+  }
+  assert.equal(ctrl.isTooltipVisible(), false);
+
+  // Wait past 180ms debounce -> tooltip mounts in closed Shadow DOM
+  await new Promise((r) => setTimeout(r, 210));
+  assert.equal(ctrl.isTooltipVisible(), true);
+  assert.ok(closedShadowRoot);
+
+  // Find unshorten button inside closedShadowRoot and click it
+  function findByAttr(node, attr, val) {
+    if (node.getAttribute && node.getAttribute(attr) === val) return node;
+    for (const ch of node.childNodes || []) {
+      const found = findByAttr(ch, attr, val);
+      if (found) return found;
+    }
+    return null;
+  }
+
+  const unshortenBtn = findByAttr(closedShadowRoot, "data-action", "unshorten");
+  assert.ok(unshortenBtn, "Expected unshorten button for bit.ly");
+  unshortenBtn.dispatch("click");
+  await new Promise((r) => setTimeout(r, 20));
+  assert.ok(sentMessages.some((m) => m.type === "URL_CHECKER_UNSHORTEN_URL"));
+
+  const cardNode = closedShadowRoot.childNodes.find((n) => n.className === "hg-card");
+  assert.equal(cardNode.dataset.verdict, "DANGEROUS");
+
+  // 2) SPA detach guard: removing <a> from DOM automatically removes orphaned tooltip within ~250ms
+  docEl.removeChild(anchor);
+  assert.equal(anchor.isConnected, false);
+  await new Promise((r) => setTimeout(r, 290));
+  assert.equal(ctrl.isTooltipVisible(), false);
+  assert.equal(ctrl.getActiveAnchor(), null);
 });

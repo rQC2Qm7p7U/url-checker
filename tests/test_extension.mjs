@@ -17,6 +17,8 @@ function createBackgroundHarness({
   failNative = false,
   initialLocal = {},
   initialSession = {},
+  initialDynamicRules = [],
+  permittedOrigins = null,
   tabSnapshotHtml = null,
   failLocalQuotaOnce = false,
   prepareChannelReady = true
@@ -24,6 +26,10 @@ function createBackgroundHarness({
   const localStore = { ...initialLocal };
   const sessionStore = { ...initialSession };
   const dynamicRules = new Map();
+  for (const r of initialDynamicRules) {
+    dynamicRules.set(r.id, r);
+  }
+  const registeredContentScripts = new Map();
   let quotaFailPending = Boolean(failLocalQuotaOnce);
   const listeners = {
     onInstalled: [],
@@ -35,7 +41,9 @@ function createBackgroundHarness({
     onContextMenuClicked: [],
     onTabRemoved: [],
     onMessage: [],
-    onAlarm: []
+    onAlarm: [],
+    onPermissionsAdded: [],
+    onPermissionsRemoved: []
   };
   const alarmsCreated = [];
   const badgeState = { text: "", color: "", title: "" };
@@ -151,9 +159,15 @@ function createBackgroundHarness({
       onCompleted: { addListener: (fn) => listeners.onCompleted.push(fn) }
     },
     permissions: {
-      async contains() {
-        return true;
-      }
+      async contains(query) {
+        if (permittedOrigins === null) {
+          return true;
+        }
+        const origins = Array.isArray(query?.origins) ? query.origins : [];
+        return origins.every((o) => permittedOrigins.has(o));
+      },
+      onAdded: { addListener: (fn) => listeners.onPermissionsAdded.push(fn) },
+      onRemoved: { addListener: (fn) => listeners.onPermissionsRemoved.push(fn) }
     },
     tabs: {
       async update(tabId, props) {
@@ -190,6 +204,25 @@ function createBackgroundHarness({
           hasFunc: typeof details?.func === "function"
         });
         return [];
+      },
+      async registerContentScripts(scripts) {
+        for (const s of scripts) {
+          if (!Array.isArray(s.matches) || s.matches.length === 0) {
+            throw new Error("registerContentScripts requires non-empty matches");
+          }
+          registeredContentScripts.set(s.id, s);
+        }
+      },
+      async unregisterContentScripts(filter) {
+        const ids = filter?.ids || Array.from(registeredContentScripts.keys());
+        for (const id of ids) {
+          registeredContentScripts.delete(id);
+        }
+      },
+      async getRegisteredContentScripts(filter) {
+        const ids = filter?.ids;
+        const all = Array.from(registeredContentScripts.values());
+        return Array.isArray(ids) ? all.filter((s) => ids.includes(s.id)) : all;
       }
     },
     alarms: {
@@ -230,6 +263,7 @@ function createBackgroundHarness({
     tabsCreated,
     tabMessages,
     scriptsExecuted,
+    registeredContentScripts,
     orchestrationTimeline,
     nativeCalls,
     alarmsCreated
@@ -1589,4 +1623,198 @@ test("background.js: Active Runtime Guard enforces 3-step sequence, survives htt
     url: "https://suspicious-nr.xyz/"
   });
   assert.equal(hNotReady.scriptsExecuted.some((s) => s.world === "MAIN"), false);
+});
+
+test("background.js: syncHoverGuardScripts filters unpermitted hosts and does not crash with zero permissions", async () => {
+  const permitted = new Set(["https://mail.google.com/*", "https://web.telegram.org/*"]);
+  const h = createBackgroundHarness({
+    initialLocal: {
+      hoverGuardEnabled: true,
+      hoverGuardScope: "mail_messengers"
+    },
+    permittedOrigins: permitted,
+    failNative: true
+  });
+
+  await h.listeners.onInstalled[0]();
+  const reg = h.registeredContentScripts.get("url-checker-hover-guard");
+  assert.ok(reg, "Expected url-checker-hover-guard to be registered");
+  assert.deepEqual(Array.from(reg.js), ["hover_guard.js"]);
+  assert.deepEqual(Array.from(reg.matches), ["https://mail.google.com/*", "https://web.telegram.org/*"]);
+
+  // User revokes all permissions in chrome://extensions -> unregisters cleanly without throwing
+  permitted.clear();
+  await h.listeners.onPermissionsRemoved[0]();
+  assert.equal(h.registeredContentScripts.has("url-checker-hover-guard"), false);
+
+  // Granting full access + switching scope to 'all' registers http://*/* and https://*/*
+  permitted.add("http://*/*");
+  permitted.add("https://*/*");
+  h.localStore.hoverGuardScope = "all";
+  await h.listeners.onStorageChanged[0](
+    { hoverGuardScope: { newValue: "all" } },
+    "local"
+  );
+  const regAll = h.registeredContentScripts.get("url-checker-hover-guard");
+  assert.ok(regAll);
+  assert.deepEqual(Array.from(regAll.matches), ["http://*/*", "https://*/*"]);
+});
+
+test("background.js: hover inspect restores DNR feed Set from getDynamicRules(), checks sender.tab, and rate-limits unshorten", async () => {
+  const h = createBackgroundHarness({
+    initialLocal: {
+      hoverGuardEnabled: true,
+      protectOneTimeLinks: true
+    },
+    initialDynamicRules: [
+      { id: 500042, condition: { requestDomains: ["persisted-feed-phish.xyz"] } }
+    ],
+    nativeHandler: (msg) => {
+      if (msg.action === "unshorten_url") {
+        return {
+          id: msg.id,
+          ok: true,
+          data: {
+            target_url: msg.payload.url,
+            final_url: "https://paypa1-auth.xyz/login",
+            final_domain: "paypa1-auth.xyz",
+            final_host: "paypa1-auth.xyz",
+            hops_count: 2,
+            verdict: "DANGEROUS",
+            risk_score: 60,
+            summary: "Тайпосквоттинг бренда paypal",
+            findings: [{ title: "Тайпосквоттинг бренда paypal" }]
+          }
+        };
+      }
+      return { id: msg.id, ok: true, data: {} };
+    }
+  });
+
+  // 1) Rejects hover messages without sender.tab
+  const noTabSender = { id: h.EXT_ID, url: `chrome-extension://${h.EXT_ID}/popup.html` };
+  const forbiddenInspect = await new Promise((resolve) => {
+    h.listeners.onMessage[0](
+      { type: "URL_CHECKER_HOVER_INSPECT", href: "https://persisted-feed-phish.xyz/" },
+      noTabSender,
+      resolve
+    );
+  });
+  assert.equal(forbiddenInspect.ok, false);
+
+  const forbiddenUnshorten = await new Promise((resolve) => {
+    h.listeners.onMessage[0](
+      { type: "URL_CHECKER_UNSHORTEN_URL", url: "https://bit.ly/3abc" },
+      noTabSender,
+      resolve
+    );
+  });
+  assert.equal(forbiddenUnshorten.ok, false);
+
+  // 2) Valid content-script sender (with sender.tab.id) restores DNR feed Set after SW wake
+  const tabSender = { id: h.EXT_ID, tab: { id: 91 }, url: "https://mail.google.com/mail/u/0/" };
+  const feedInspect = await new Promise((resolve) => {
+    h.listeners.onMessage[0](
+      {
+        type: "URL_CHECKER_HOVER_INSPECT",
+        href: "https://sub.persisted-feed-phish.xyz/verify",
+        visibleText: "Подтвердить аккаунт",
+        pageHost: "mail.google.com"
+      },
+      tabSender,
+      resolve
+    );
+  });
+  assert.equal(feedInspect.ok, true);
+  assert.equal(feedInspect.result.verdict, "CRITICAL");
+  assert.equal(feedInspect.result.shouldShowTooltip, true);
+  assert.ok(feedInspect.result.findings.some((f) => f.id === "THREAT_FEED_MATCH"));
+
+  // 3) One-time token link is protected BEFORE rate-limit/network burn or via one_time_blocked
+  const oneTimeSender = { id: h.EXT_ID, tab: { id: 92 }, url: "https://mail.google.com/" };
+  const oneTimeResp = await new Promise((resolve) => {
+    h.listeners.onMessage[0](
+      { type: "URL_CHECKER_UNSHORTEN_URL", url: "https://bit.ly/reset?token=secret999" },
+      oneTimeSender,
+      resolve
+    );
+  });
+  assert.equal(oneTimeResp.ok, true);
+  assert.equal(oneTimeResp.mode, "one_time_blocked");
+  assert.equal(h.nativeCalls.length, 0);
+
+  // 4) Unshorten succeeds via Deep Engine & enforces 500ms per-tab rate limit
+  const unshOk = await new Promise((resolve) => {
+    h.listeners.onMessage[0](
+      { type: "URL_CHECKER_UNSHORTEN_URL", url: "https://bit.ly/3phish" },
+      tabSender,
+      resolve
+    );
+  });
+  assert.equal(unshOk.ok, true);
+  assert.equal(unshOk.mode, "deep");
+  assert.equal(unshOk.data.final_domain, "paypa1-auth.xyz");
+
+  const unshRateLimited = await new Promise((resolve) => {
+    h.listeners.onMessage[0](
+      { type: "URL_CHECKER_UNSHORTEN_URL", url: "https://bit.ly/3second" },
+      tabSender,
+      resolve
+    );
+  });
+  assert.equal(unshRateLimited.ok, false);
+  assert.equal(unshRateLimited.rate_limited, true);
+
+  // 5) Lite mode fallback opens dashboard.html?url=...&unshorten_hint=1
+  const hLite = createBackgroundHarness({
+    initialLocal: { hoverGuardEnabled: true },
+    failNative: true
+  });
+  const liteUnsh = await new Promise((resolve) => {
+    hLite.listeners.onMessage[0](
+      { type: "URL_CHECKER_UNSHORTEN_URL", url: "https://t.co/lite123" },
+      { id: hLite.EXT_ID, tab: { id: 93 }, url: "https://web.telegram.org/" },
+      resolve
+    );
+  });
+  assert.equal(liteUnsh.ok, true);
+  assert.equal(liteUnsh.mode, "lite_fallback");
+  assert.equal(hLite.tabsCreated.length, 1);
+  assert.match(hLite.tabsCreated[0].url, /dashboard\.html\?url=https%3A%2F%2Ft\.co%2Flite123&unshorten_hint=1/);
+});
+
+test("settings_view.js: requestHoverGuardPermissionInGesture calls chrome.permissions.request synchronously in user gesture tick", async () => {
+  const { requestHoverGuardPermissionInGesture, HOVER_GUARD_MAIL_ORIGINS, HOVER_GUARD_ALL_ORIGINS } =
+    loadSettingsViewModule();
+
+  let calledSynchronously = false;
+  let microtaskRanBeforeRequest = false;
+  let requestedOrigins = null;
+
+  queueMicrotask(() => {
+    microtaskRanBeforeRequest = true;
+  });
+
+  const permPromise = requestHoverGuardPermissionInGesture("mail_messengers", {
+    request(arg) {
+      calledSynchronously = !microtaskRanBeforeRequest;
+      requestedOrigins = arg.origins;
+      return Promise.resolve(true);
+    }
+  });
+
+  // Must ALREADY have invoked permissions.request BEFORE awaiting!
+  assert.equal(calledSynchronously, true);
+  assert.deepEqual(Array.from(requestedOrigins), Array.from(HOVER_GUARD_MAIL_ORIGINS));
+  assert.equal(await permPromise, true);
+
+  let allOrigins = null;
+  const deniedPromise = requestHoverGuardPermissionInGesture("all", {
+    request(arg) {
+      allOrigins = arg.origins;
+      return Promise.resolve(false);
+    }
+  });
+  assert.deepEqual(Array.from(allOrigins), Array.from(HOVER_GUARD_ALL_ORIGINS));
+  assert.equal(await deniedPromise, false);
 });

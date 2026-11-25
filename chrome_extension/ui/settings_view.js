@@ -30,6 +30,55 @@
     },
   ];
 
+  const HOVER_GUARD_MAIL_ORIGINS = [
+    "https://mail.google.com/*",
+    "https://outlook.live.com/*",
+    "https://outlook.office.com/*",
+    "https://outlook.office365.com/*",
+    "https://mail.yandex.ru/*",
+    "https://mail.yandex.com/*",
+    "https://e.mail.ru/*",
+    "https://octavius.mail.ru/*",
+    "https://mail.proton.me/*",
+    "https://web.telegram.org/*",
+    "https://web.whatsapp.com/*",
+    "https://discord.com/*",
+    "https://ptb.discord.com/*",
+    "https://canary.discord.com/*",
+    "https://app.slack.com/*",
+    "https://vk.com/*",
+    "https://vk.ru/*",
+  ];
+
+  const HOVER_GUARD_ALL_ORIGINS = ["http://*/*", "https://*/*"];
+
+  function getHoverGuardOriginsForScope(scope) {
+    return scope === "all" ? [...HOVER_GUARD_ALL_ORIGINS] : [...HOVER_GUARD_MAIL_ORIGINS];
+  }
+
+  /**
+   * Вызывает chrome.permissions.request СТРОГО синхронно в текущем тике user gesture
+   * (без какого-либо await до вызова API, чтобы Chrome не сбросил флаг user gesture).
+   */
+  function requestHoverGuardPermissionInGesture(
+    scope,
+    permissionsApi = globalThis.chrome?.permissions
+  ) {
+    if (!permissionsApi || typeof permissionsApi.request !== "function") {
+      return Promise.resolve(true);
+    }
+    const origins = getHoverGuardOriginsForScope(scope);
+    try {
+      const reqResult = permissionsApi.request({ origins });
+      return Promise.resolve(reqResult).then(
+        (granted) => Boolean(granted),
+        () => false
+      );
+    } catch (_err) {
+      return Promise.resolve(false);
+    }
+  }
+
   function formatAccelSourceLabel(source) {
     if (source === "managed") return "папка приложения";
     if (source === "system") return "системный Python";
@@ -1033,6 +1082,10 @@
   root.UrlCheckerSettingsView = {
     createSettingsView,
     API_KEY_CATALOG,
+    HOVER_GUARD_MAIL_ORIGINS,
+    HOVER_GUARD_ALL_ORIGINS,
+    getHoverGuardOriginsForScope,
+    requestHoverGuardPermissionInGesture,
     classifyNativeHostError,
     formatNativeHostCommands,
     buildEngineDiagnosticSteps,

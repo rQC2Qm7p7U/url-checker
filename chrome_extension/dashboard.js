@@ -67,6 +67,8 @@
 
   // Элементы страницы настроек
   const setAutoGuard = document.getElementById("setAutoGuard");
+  const setHoverGuard = document.getElementById("setHoverGuard");
+  const setHoverGuardScope = document.getElementById("setHoverGuardScope");
   const setDefaultMode = document.getElementById("setDefaultMode");
   const setProtectOneTime = document.getElementById("setProtectOneTime");
   const setScanExternalJs = document.getElementById("setScanExternalJs");
@@ -139,6 +141,8 @@
 
   const DEFAULT_SETTINGS = {
     autoGuardEnabled: false,
+    hoverGuardEnabled: false,
+    hoverGuardScope: "mail_messengers",
     defaultScanMode: "smart",
     protectOneTimeLinks: true,
     scanExternalScripts: true,
@@ -703,6 +707,12 @@
     appSettings = { ...DEFAULT_SETTINGS, ...stored };
 
     setAutoGuard.checked = Boolean(appSettings.autoGuardEnabled);
+    if (setHoverGuard) {
+      setHoverGuard.checked = Boolean(appSettings.hoverGuardEnabled);
+    }
+    if (setHoverGuardScope) {
+      setHoverGuardScope.value = appSettings.hoverGuardScope === "all" ? "all" : "mail_messengers";
+    }
     setDefaultMode.value = appSettings.defaultScanMode === "deep" ? "deep" : "smart";
     setProtectOneTime.checked = Boolean(appSettings.protectOneTimeLinks);
     setScanExternalJs.checked = Boolean(appSettings.scanExternalScripts);
@@ -773,6 +783,62 @@
         : "✓ Настройки сохранены";
     await saveSettingsPatch({ autoGuardEnabled: enabled }, toastMsg);
   });
+
+  if (setHoverGuard) {
+    setHoverGuard.addEventListener("change", async () => {
+      const enabled = setHoverGuard.checked;
+      const scope = setHoverGuardScope?.value === "all" ? "all" : "mail_messengers";
+      if (!enabled) {
+        await saveSettingsPatch({ hoverGuardEnabled: false }, "✓ Pre-Click / Hover-щит отключён");
+        return;
+      }
+      // Строго синхронный запрос разрешений внутри user gesture ДО любого await
+      const reqFn = globalThis.UrlCheckerSettingsView?.requestHoverGuardPermissionInGesture;
+      const permPromise =
+        typeof reqFn === "function"
+          ? reqFn(scope, chrome.permissions)
+          : Promise.resolve(true);
+      const granted = await permPromise;
+      if (!granted) {
+        setHoverGuard.checked = false;
+        showSettingsToast("⚠ Доступ к выбранным сайтам не выдан — Hover-щит остался выключен");
+        return;
+      }
+      await saveSettingsPatch(
+        { hoverGuardEnabled: true, hoverGuardScope: scope },
+        "✓ Pre-Click / Hover-щит включён"
+      );
+    });
+  }
+
+  if (setHoverGuardScope) {
+    setHoverGuardScope.addEventListener("change", async () => {
+      const nextScope = setHoverGuardScope.value === "all" ? "all" : "mail_messengers";
+      const prevScope = appSettings.hoverGuardScope === "all" ? "all" : "mail_messengers";
+      if (!setHoverGuard?.checked) {
+        await saveSettingsPatch({ hoverGuardScope: nextScope });
+        return;
+      }
+      const reqFn = globalThis.UrlCheckerSettingsView?.requestHoverGuardPermissionInGesture;
+      const permPromise =
+        typeof reqFn === "function"
+          ? reqFn(nextScope, chrome.permissions)
+          : Promise.resolve(true);
+      const granted = await permPromise;
+      if (!granted) {
+        setHoverGuardScope.value = prevScope;
+        showSettingsToast("⚠ Доступ не выдан — сохранён прежний охват Hover-щита");
+        return;
+      }
+      await saveSettingsPatch(
+        { hoverGuardScope: nextScope },
+        nextScope === "all"
+          ? "✓ Охват Hover-щита: все сайты"
+          : "✓ Охват Hover-щита: почта и мессенджеры"
+      );
+    });
+  }
+
   setDefaultMode.addEventListener("change", () => {
     const val = setDefaultMode.value === "deep" ? "deep" : "smart";
     if (val === "deep") modeDeep.checked = true;
@@ -1077,6 +1143,11 @@
     }
     if (urlParam) {
       await runScan(urlParam, false);
+      if (params.get("unshorten_hint") === "1" && isLiteMode()) {
+        showSettingsToast(
+          "ℹ️ Подключите Deep Engine для серверного раскрытия коротких ссылок без перехода"
+        );
+      }
     }
   }
 
