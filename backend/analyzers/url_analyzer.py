@@ -219,6 +219,9 @@ def _cert_san_proves_brand_ownership(
     return page_reg_domain in san_reg_domains and bool(san_reg_domains & official_set)
 
 
+cert_san_proves_brand_ownership = _cert_san_proves_brand_ownership
+
+
 def get_revoked_institution_info(hostname: str) -> dict[str, str] | None:
     """Возвращает метаданные, если домен принадлежит банку/организации с отозванной лицензией."""
     host = (hostname or "").lower().strip(".")
