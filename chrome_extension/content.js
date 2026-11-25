@@ -29,7 +29,7 @@
     return `
       .toast-card {
         font-family: system-ui, -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif;
-        width: 360px;
+        width: 380px;
         max-width: calc(100vw - 40px);
         background: #0f172a;
         color: #f8fafc;
@@ -39,6 +39,9 @@
         padding: 14px 16px;
         line-height: 1.45;
         font-size: 13px;
+      }
+      .toast-card-critical {
+        border-color: #ef4444;
       }
       .header {
         display: flex;
@@ -51,6 +54,9 @@
         font-weight: 700;
         font-size: 13px;
         color: #38bdf8;
+      }
+      .brand-danger {
+        color: #fca5a5;
       }
       .close-btn {
         background: transparent;
@@ -88,9 +94,11 @@
         font-size: 11px;
         color: #94a3b8;
         background: #020617;
-        padding: 5px 8px;
+        padding: 6px 8px;
         border-radius: 6px;
         word-break: break-all;
+        max-height: 96px;
+        overflow-y: auto;
         margin-bottom: 8px;
       }
       .summary {
@@ -109,6 +117,7 @@
       }
       .actions {
         display: flex;
+        flex-wrap: wrap;
         justify-content: flex-end;
         gap: 8px;
       }
@@ -127,7 +136,54 @@
       .link-btn:hover {
         background: #7dd3fc;
       }
+      .reject-btn {
+        display: inline-block;
+        background: #dc2626;
+        color: #ffffff;
+        border: none;
+        cursor: pointer;
+        font-weight: 700;
+        font-size: 12px;
+        padding: 7px 11px;
+        border-radius: 6px;
+      }
+      .reject-btn:hover {
+        background: #ef4444;
+      }
+      .secondary-btn {
+        display: inline-block;
+        background: #1e293b;
+        color: #cbd5e1;
+        border: 1px solid #475569;
+        cursor: pointer;
+        font-weight: 600;
+        font-size: 12px;
+        padding: 6px 10px;
+        border-radius: 6px;
+      }
+      .secondary-btn:hover:not(:disabled) {
+        background: #334155;
+        color: #f8fafc;
+      }
+      .secondary-btn:disabled {
+        opacity: 0.7;
+        cursor: default;
+      }
+      .offscreen-copy-ta {
+        position: fixed;
+        left: -9999px;
+        top: 0;
+        width: 1px;
+        height: 1px;
+        opacity: 0;
+        pointer-events: none;
+      }
     `;
+  }
+
+  function truncateUntrustedText(val, maxLen = 500) {
+    const str = typeof val === "string" ? val : String(val ?? "");
+    return str.length > maxLen ? str.slice(0, maxLen) : str;
   }
 
   function removeWidget() {
@@ -139,6 +195,7 @@
   }
 
   function renderLoadingToast(targetUrl) {
+    if (activeWeb3GateReq) return;
     const root = ensureClosedShadowContainer();
     root.replaceChildren();
 
@@ -163,7 +220,7 @@
 
     const urlBox = document.createElement("div");
     urlBox.className = "url-box";
-    urlBox.textContent = targetUrl;
+    urlBox.textContent = truncateUntrustedText(targetUrl, 500);
 
     const summary = document.createElement("div");
     summary.className = "summary";
@@ -174,6 +231,7 @@
   }
 
   function renderResultToast(report) {
+    if (activeWeb3GateReq) return;
     const root = ensureClosedShadowContainer();
     root.replaceChildren();
 
@@ -207,11 +265,11 @@
 
     const urlBox = document.createElement("div");
     urlBox.className = "url-box";
-    urlBox.textContent = report.final_url || report.target_url;
+    urlBox.textContent = truncateUntrustedText(report.final_url || report.target_url, 500);
 
     const summary = document.createElement("div");
     summary.className = "summary";
-    summary.textContent = report.summary;
+    summary.textContent = truncateUntrustedText(report.summary, 500);
 
     card.append(header, verdictRow, urlBox, summary);
 
@@ -220,7 +278,7 @@
       ul.className = "findings";
       for (const f of report.findings.slice(0, 3)) {
         const li = document.createElement("li");
-        li.textContent = `${f.title} (+${f.score_impact})`;
+        li.textContent = `${truncateUntrustedText(f.title, 180)} (+${f.score_impact})`;
         ul.appendChild(li);
       }
       card.appendChild(ul);
@@ -245,6 +303,7 @@
   }
 
   function renderErrorToast(targetUrl, errorMessage) {
+    if (activeWeb3GateReq) return;
     const root = ensureClosedShadowContainer();
     root.replaceChildren();
 
@@ -269,11 +328,11 @@
 
     const urlBox = document.createElement("div");
     urlBox.className = "url-box";
-    urlBox.textContent = targetUrl;
+    urlBox.textContent = truncateUntrustedText(targetUrl, 500);
 
     const summary = document.createElement("div");
     summary.className = "summary";
-    summary.textContent = errorMessage;
+    summary.textContent = truncateUntrustedText(errorMessage, 500);
 
     card.append(header, urlBox, summary);
     root.append(style, card);
@@ -303,15 +362,65 @@
   }
 
   const RUNTIME_SHELL_CMD_RE =
-    /\b(?:powershell(?:\.exe)?|pwsh(?:\.exe)?|mshta(?:\.exe)?|cmd(?:\.exe)?\s+\/c|Invoke-WebRequest|Invoke-Expression|iex\s*\(|-EncodedCommand|certutil(?:\.exe)?\s+-urlcache|curl\s+-[A-Za-z]+\s+https?:\/\/\S+\s*\|\s*(?:ba)?sh|wget\s+[^\n|]+\|\s*(?:ba)?sh)/i;
+    /(?:\b(?:powershell|pwsh|mshta|certutil|bitsadmin|regsvr32|rundll32|msiexec)(?:\.exe)?\b|\bcmd(?:\.exe)?\s+\/[ck]\b|\b(?:Invoke-WebRequest|Invoke-Expression|Invoke-RestMethod|iwr|iex)\b|(?:^|[\s;|&(])-(?:EncodedCommand|enc)\b|\b(?:curl|wget)\b[^\r\n|]{1,400}\|\s*(?:sudo\s+)?(?:ba|z|da|k)?sh\b|\bosascript\s+-e\b|\bbase64\s+(?:-d|-D|--decode)\b[^\r\n|]{0,200}\|\s*(?:sudo\s+)?(?:ba|z|da|k)?sh\b)/i;
   const RUNTIME_SEED_HINT_RE =
     /\b(?:seed|mnemonic|recovery\s*phrase|12[\s-]*words|24[\s-]*words|private\s*key|сид|мнемоник)/i;
 
   let runtimeGuardConfig = null;
   let runtimeGuardInstalled = false;
   let passwordAlertShown = false;
+  let bypassCopyGuardOnce = false;
+
+  // Private MessageChannel state (ISOLATED <-> MAIN)
+  let runtimePort = null;
+  let pendingBootstrapCleanup = null;
+  const pendingWeb3Queue = [];
+  const MAX_WEB3_QUEUE = 10;
+  let activeWeb3GateReq = null;
+
+  async function copyTextIntentionally(rawText) {
+    const safeText = truncateUntrustedText(rawText, 500);
+    if (!safeText) return false;
+
+    bypassCopyGuardOnce = true;
+    try {
+      if (
+        window.isSecureContext &&
+        navigator.clipboard &&
+        typeof navigator.clipboard.writeText === "function"
+      ) {
+        await navigator.clipboard.writeText(safeText);
+        bypassCopyGuardOnce = false;
+        return true;
+      }
+    } catch (_clipErr) {
+      // Fall through to Shadow DOM textarea + execCommand('copy') fallback
+    }
+
+    try {
+      const root = ensureClosedShadowContainer();
+      const ta = document.createElement("textarea");
+      ta.className = "offscreen-copy-ta";
+      ta.setAttribute("readonly", "");
+      ta.value = safeText;
+      root.appendChild(ta);
+      if (typeof ta.focus === "function") ta.focus();
+      if (typeof ta.select === "function") ta.select();
+      if (typeof ta.setSelectionRange === "function") {
+        ta.setSelectionRange(0, safeText.length);
+      }
+      const ok = Boolean(document.execCommand && document.execCommand("copy"));
+      ta.remove();
+      return ok;
+    } catch (_execErr) {
+      return false;
+    } finally {
+      bypassCopyGuardOnce = false;
+    }
+  }
 
   function renderRuntimeGuardAlert({ title, badgeText, badgeClass, detailText, scanId, topFindings = [] }) {
+    if (activeWeb3GateReq) return;
     const root = ensureClosedShadowContainer();
     root.replaceChildren();
 
@@ -352,7 +461,7 @@
       ul.className = "findings";
       for (const fTitle of topFindings.slice(0, 3)) {
         const li = document.createElement("li");
-        li.textContent = String(fTitle);
+        li.textContent = truncateUntrustedText(fTitle, 200);
         ul.appendChild(li);
       }
       card.appendChild(ul);
@@ -375,11 +484,277 @@
     root.append(style, card);
   }
 
+  function renderClipboardBlockedAlert(rawBlockedCommand) {
+    if (activeWeb3GateReq) return;
+    const safeCmd = truncateUntrustedText(rawBlockedCommand, 500);
+    const root = ensureClosedShadowContainer();
+    root.replaceChildren();
+
+    const style = document.createElement("style");
+    style.textContent = getBaseStyles();
+
+    const card = document.createElement("div");
+    card.className = "toast-card toast-card-critical";
+
+    const header = document.createElement("div");
+    header.className = "header";
+    const brand = document.createElement("span");
+    brand.className = "brand brand-danger";
+    brand.textContent = "🚨 URL Checker — Заблокирован ClickFix";
+    const closeBtn = document.createElement("button");
+    closeBtn.type = "button";
+    closeBtn.className = "close-btn";
+    closeBtn.setAttribute("aria-label", "Закрыть");
+    closeBtn.textContent = "✕";
+    closeBtn.addEventListener("click", removeWidget);
+    header.append(brand, closeBtn);
+
+    const verdictRow = document.createElement("div");
+    verdictRow.className = "verdict-row";
+    const badge = document.createElement("span");
+    badge.className = "badge badge-CRITICAL";
+    badge.textContent = "CRITICAL • Буфер обмена защищён";
+    verdictRow.appendChild(badge);
+
+    const summary = document.createElement("div");
+    summary.className = "summary";
+    summary.textContent =
+      "Скрытая запись системной команды (PowerShell / mshta / cURL) в буфер обмена заблокирована. Не вставляйте команды с сайтов в Win+R или терминал!";
+
+    const cmdBox = document.createElement("div");
+    cmdBox.className = "url-box";
+    cmdBox.textContent = safeCmd;
+
+    const actions = document.createElement("div");
+    actions.className = "actions";
+
+    const copyBtn = document.createElement("button");
+    copyBtn.type = "button";
+    copyBtn.className = "secondary-btn";
+    copyBtn.setAttribute("data-action", "copy-intentionally");
+    copyBtn.textContent = "Скопировать осознанно";
+    copyBtn.addEventListener("click", async () => {
+      const ok = await copyTextIntentionally(safeCmd);
+      if (ok) {
+        copyBtn.textContent = "✓ Скопировано";
+        copyBtn.disabled = true;
+      } else {
+        copyBtn.textContent = "Не удалось скопировать";
+      }
+    });
+
+    const openBtn = document.createElement("button");
+    openBtn.type = "button";
+    openBtn.className = "link-btn";
+    openBtn.textContent = "Открыть отчет →";
+    openBtn.addEventListener("click", () => {
+      chrome.runtime.sendMessage({
+        type: "URL_CHECKER_OPEN_DASHBOARD",
+        scanId: runtimeGuardConfig?.scan_id || ""
+      });
+    });
+
+    actions.append(copyBtn, openBtn);
+    card.append(header, verdictRow, summary, cmdBox, actions);
+    root.append(style, card);
+  }
+
+  function resolveActiveWeb3Gate(decision) {
+    const current = activeWeb3GateReq;
+    activeWeb3GateReq = null;
+    if (current && runtimePort) {
+      try {
+        runtimePort.postMessage({
+          reqId: current.reqId,
+          decision: decision === "allow" ? "allow" : "reject"
+        });
+      } catch (_err) {
+        // Ignore closed port
+      }
+    }
+    if (pendingWeb3Queue.length > 0) {
+      showNextWeb3DecisionGate();
+    } else {
+      removeWidget();
+    }
+  }
+
+  function showNextWeb3DecisionGate() {
+    if (activeWeb3GateReq || pendingWeb3Queue.length === 0) return;
+    const reqItem = pendingWeb3Queue.shift();
+    activeWeb3GateReq = reqItem;
+
+    const root = ensureClosedShadowContainer();
+    root.replaceChildren();
+
+    const style = document.createElement("style");
+    style.textContent = getBaseStyles();
+
+    const card = document.createElement("div");
+    card.className = "toast-card toast-card-critical";
+
+    const header = document.createElement("div");
+    header.className = "header";
+    const brand = document.createElement("span");
+    brand.className = "brand brand-danger";
+    brand.textContent = "🛑 URL Checker — Защита Web3-кошелька";
+    const closeBtn = document.createElement("button");
+    closeBtn.type = "button";
+    closeBtn.className = "close-btn";
+    closeBtn.setAttribute("aria-label", "Отклонить и закрыть");
+    closeBtn.textContent = "✕";
+    closeBtn.addEventListener("click", () => resolveActiveWeb3Gate("reject"));
+    header.append(brand, closeBtn);
+
+    const verdictRow = document.createElement("div");
+    verdictRow.className = "verdict-row";
+    const isCritical = reqItem.severity === "CRITICAL";
+    const badge = document.createElement("span");
+    badge.className = isCritical ? "badge badge-CRITICAL" : "badge badge-DANGEROUS";
+    badge.textContent = `${isCritical ? "CRITICAL" : "HIGH"} • ${reqItem.method}`;
+    verdictRow.appendChild(badge);
+
+    const summary = document.createElement("div");
+    summary.className = "summary";
+    summary.textContent =
+      reqItem.reason ||
+      "Подозрительный сайт запрашивает опасную операцию в криптокошельке.";
+
+    const previewBox = document.createElement("div");
+    previewBox.className = "url-box";
+    previewBox.textContent = reqItem.preview || reqItem.method;
+
+    const actions = document.createElement("div");
+    actions.className = "actions";
+
+    const allowBtn = document.createElement("button");
+    allowBtn.type = "button";
+    allowBtn.className = "secondary-btn";
+    allowBtn.setAttribute("data-action", "web3-allow");
+    allowBtn.textContent = "Продолжить в кошельке";
+    allowBtn.addEventListener("click", () => resolveActiveWeb3Gate("allow"));
+
+    const rejectBtn = document.createElement("button");
+    rejectBtn.type = "button";
+    rejectBtn.className = "reject-btn";
+    rejectBtn.setAttribute("data-action", "web3-reject");
+    rejectBtn.textContent = "🛑 Отклонить запрос (рекомендуется)";
+    rejectBtn.addEventListener("click", () => resolveActiveWeb3Gate("reject"));
+
+    actions.append(allowBtn, rejectBtn);
+    card.append(header, verdictRow, summary, previewBox, actions);
+    root.append(style, card);
+  }
+
+  function attachRuntimePort(port) {
+    if (runtimePort && runtimePort !== port) {
+      if (activeWeb3GateReq) {
+        try {
+          runtimePort.postMessage({ reqId: activeWeb3GateReq.reqId, decision: "reject" });
+        } catch (_e) {
+          // Ignore
+        }
+        activeWeb3GateReq = null;
+      }
+      while (pendingWeb3Queue.length > 0) {
+        const queued = pendingWeb3Queue.shift();
+        try {
+          runtimePort.postMessage({ reqId: queued.reqId, decision: "reject" });
+        } catch (_e) {
+          // Ignore
+        }
+      }
+      try {
+        if (typeof runtimePort.close === "function") {
+          runtimePort.close();
+        }
+      } catch (_e) {
+        // Ignore
+      }
+    }
+
+    runtimePort = port;
+    port.onmessage = (ev) => {
+      const data = ev && ev.data;
+      if (!data || typeof data !== "object") return;
+
+      if (data.kind === "CLIPBOARD_SHELL_BLOCKED") {
+        renderClipboardBlockedAlert(truncateUntrustedText(data.text, 500));
+        return;
+      }
+
+      if (data.kind === "WEB3_DECISION_REQUEST") {
+        const reqId = typeof data.reqId === "string" ? data.reqId.slice(0, 120) : "";
+        if (!reqId) return;
+        if (pendingWeb3Queue.length >= MAX_WEB3_QUEUE) {
+          try {
+            port.postMessage({ reqId, decision: "reject" });
+          } catch (_e) {
+            // Ignore
+          }
+          return;
+        }
+        pendingWeb3Queue.push({
+          reqId,
+          severity: data.severity === "CRITICAL" ? "CRITICAL" : "HIGH",
+          chain: truncateUntrustedText(data.chain || "evm", 32),
+          method: truncateUntrustedText(data.method || "unknown", 80),
+          reason: truncateUntrustedText(data.reason || "", 300),
+          preview: truncateUntrustedText(data.preview || "", 500)
+        });
+        showNextWeb3DecisionGate();
+      }
+    };
+
+    if (typeof port.start === "function") {
+      port.start();
+    }
+  }
+
+  function prepareBootstrapChannelListener(expectedInitToken) {
+    if (typeof pendingBootstrapCleanup === "function") {
+      pendingBootstrapCleanup();
+    }
+
+    const cleanupTimer = setTimeout(() => {
+      if (typeof pendingBootstrapCleanup === "function") {
+        pendingBootstrapCleanup();
+      }
+    }, 10000);
+
+    function onBootstrapMessage(ev) {
+      if (ev.source !== window) return;
+      const payload = ev.data;
+      if (!payload || typeof payload !== "object" || payload.__uc_init !== expectedInitToken) {
+        return;
+      }
+      const transferredPort = ev.ports && ev.ports[0];
+      if (!transferredPort) return;
+
+      if (typeof ev.stopImmediatePropagation === "function") {
+        ev.stopImmediatePropagation();
+      }
+      cleanup();
+      attachRuntimePort(transferredPort);
+    }
+
+    function cleanup() {
+      clearTimeout(cleanupTimer);
+      window.removeEventListener("message", onBootstrapMessage, true);
+      if (pendingBootstrapCleanup === cleanup) {
+        pendingBootstrapCleanup = null;
+      }
+    }
+
+    pendingBootstrapCleanup = cleanup;
+    window.addEventListener("message", onBootstrapMessage, true);
+  }
+
   function isSensitiveCredentialField(el) {
-    if (!el || !(el instanceof HTMLElement)) return false;
+    if (!el || typeof el !== "object" || typeof el.tagName !== "string") return false;
     const tag = el.tagName.toLowerCase();
     if (tag !== "input" && tag !== "textarea") return false;
-    if (tag === "input" && (el.type || "").toLowerCase() === "password") {
+    if (tag === "input" && String(el.type || "").toLowerCase() === "password") {
       return true;
     }
     try {
@@ -391,7 +766,8 @@
     } catch (_e) {
       // Ignore computedStyle errors
     }
-    const attrs = `${el.getAttribute("name") || ""} ${el.getAttribute("id") || ""} ${el.getAttribute("placeholder") || ""} ${el.getAttribute("aria-label") || ""}`;
+    const getAttr = typeof el.getAttribute === "function" ? (k) => el.getAttribute(k) || "" : () => "";
+    const attrs = `${getAttr("name")} ${getAttr("id")} ${getAttr("placeholder")} ${getAttr("aria-label")}`;
     return RUNTIME_SEED_HINT_RE.test(attrs);
   }
 
@@ -422,6 +798,10 @@
     document.addEventListener(
       "copy",
       (ev) => {
+        if (bypassCopyGuardOnce) {
+          bypassCopyGuardOnce = false;
+          return;
+        }
         if (!runtimeGuardConfig) return;
         let copiedText = "";
         try {
@@ -429,19 +809,32 @@
         } catch (_e) {
           copiedText = "";
         }
+        if (!copiedText) {
+          try {
+            const active = document.activeElement;
+            const tag = active && active.tagName ? active.tagName.toLowerCase() : "";
+            if ((tag === "input" || tag === "textarea") && typeof active.value === "string") {
+              const start = typeof active.selectionStart === "number" ? active.selectionStart : 0;
+              const end = typeof active.selectionEnd === "number" ? active.selectionEnd : active.value.length;
+              copiedText = end > start ? active.value.slice(start, end) : active.value;
+            }
+          } catch (_e) {
+            copiedText = "";
+          }
+        }
         if (!copiedText && window.getSelection) {
           copiedText = String(window.getSelection() || "");
         }
-        if (copiedText && RUNTIME_SHELL_CMD_RE.test(copiedText)) {
-          renderRuntimeGuardAlert({
-            title: "🚨 URL Checker — Обнаружен ClickFix / Pastejacking",
-            badgeText: "CRITICAL • Буфер обмена",
-            badgeClass: "badge-CRITICAL",
-            detailText:
-              "В буфер обмена скопирована команда системного терминала (PowerShell / mshta / cURL). Не вставляйте её в Win+R или терминал!",
-            scanId: runtimeGuardConfig.scan_id,
-            topFindings: [copiedText.slice(0, 120)]
-          });
+        if (copiedText && RUNTIME_SHELL_CMD_RE.test(copiedText.slice(0, 4096))) {
+          try {
+            ev.clipboardData?.setData("text/plain", "");
+            if (typeof ev.preventDefault === "function") {
+              ev.preventDefault();
+            }
+          } catch (_e) {
+            // Ignore read-only clipboardData
+          }
+          renderClipboardBlockedAlert(copiedText.slice(0, 500));
         }
       },
       true
@@ -456,6 +849,22 @@
       sendResponse({
         html: captureSanitizedDomSnapshot()
       });
+      return false;
+    }
+
+    if (message?.type === "URL_CHECKER_PREPARE_RUNTIME_CHANNEL") {
+      const initToken = typeof message.initToken === "string" ? message.initToken : "";
+      if (!initToken) {
+        sendResponse({ ready: false });
+        return false;
+      }
+      if (message.guard && typeof message.guard === "object") {
+        runtimeGuardConfig = message.guard;
+        passwordAlertShown = false;
+      }
+      installRuntimeGuardListeners();
+      prepareBootstrapChannelListener(initToken);
+      sendResponse({ ready: true });
       return false;
     }
 
