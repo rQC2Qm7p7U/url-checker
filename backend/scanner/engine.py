@@ -8,12 +8,21 @@ import uuid
 from typing import Callable, Optional
 
 from backend.analyzers.dom_analyzer import analyze_dom
+from backend.analyzers.favicon_analyzer import (
+    FaviconBrandMatch,
+    FaviconCandidate,
+    build_favicon_finding,
+    extract_best_favicon_candidate,
+    match_favicon_digest,
+    resolve_candidate_digest,
+    resolve_page_reg_domain,
+)
 from backend.analyzers.js_analyzer import analyze_js
 from backend.analyzers.scorer import compute_contextual_risk, compute_recommended_action
-from backend.analyzers.url_analyzer import analyze_url
+from backend.analyzers.url_analyzer import analyze_url, get_effective_brands_map
 from backend.analyzers.web3_analyzer import analyze_web3
 from backend.demos import resolve_demo_html
-from backend.fetcher import safe_fetch_page
+from backend.fetcher import fetch_favicon_bytes, is_safe_demo_loopback, safe_fetch_page
 from backend.headless import HeadlessInspectResult, inspect_with_headless_browser
 from backend.html_dom import parse_html_document
 from backend.metrics import metrics_registry
@@ -197,6 +206,7 @@ async def execute_scan(
     storage: Optional[ScanStorage] = None,
     page_fetcher: Optional[Callable] = None,
     headless_inspector: Optional[Callable] = None,
+    favicon_fetcher: Optional[Callable] = None,
 ) -> ScanReport:
     active_storage = storage or get_default_storage()
     fetch_fn = page_fetcher or safe_fetch_page
@@ -271,6 +281,7 @@ async def execute_scan(
     headless_already_ran = False
     headless_executed = False
     headless_findings: list[Finding] = []
+    explicit_headless_html = ""
 
     # Опциональный 2-й этап: запуск Headless-песочницы (Playwright), если явно запрошен enable_headless
     if req.enable_headless and not fetch_res.error:
@@ -278,6 +289,7 @@ async def execute_scan(
         headless_already_ran = True
         if headless_res.executed:
             headless_executed = True
+            explicit_headless_html = headless_res.rendered_html or ""
             headless_findings.extend(headless_res.findings)
             merge_headless_result(fetch_res, headless_res, extra_findings)
 
@@ -290,11 +302,12 @@ async def execute_scan(
     )
     extra_findings.extend(rep_res.findings)
 
+    tls_san_domains = fetch_res.ssl_cert_san_domains if fetch_res.ssl_valid is True else None
     url_res = analyze_url(
         target_url=normalized_target,
         final_url=fetch_res.final_url,
         redirect_chain=fetch_res.redirect_chain,
-        tls_san_domains=fetch_res.ssl_cert_san_domains if fetch_res.ssl_valid is True else None,
+        tls_san_domains=tls_san_domains,
     )
     if is_user_allowlisted:
         url_res.is_trusted_domain = True
@@ -305,8 +318,81 @@ async def execute_scan(
         url_res,
     )
 
-    # Автоматическая эскалация на 2-й этап (Headless Playwright), если страница выглядит как пустой SPA-загрузчик
-    # или содержит обфускацию: после рендеринга повторно запускаются ВСЕ анализаторы (Unpacker, DOM, JS, Web3)
+    async def _default_favicon_fetcher(fav_url: str) -> Optional[bytes]:
+        return await fetch_favicon_bytes(fav_url, hop_fn=hop_fetcher)
+
+    eff_favicon_fetcher = favicon_fetcher or _default_favicon_fetcher
+    is_demo_loopback = is_safe_demo_loopback(urllib.parse.urlsplit(fetch_res.final_url))
+    has_custom_page_mock_only = (
+        page_fetcher is not None
+        and page_fetcher is not safe_fetch_page
+        and hop_fetcher is None
+        and favicon_fetcher is None
+    )
+    allow_favicon_network_fetch = bool(
+        not req.skip_network_fetch
+        and not (req.rendered_html and not req.scan_external_scripts)
+        and not has_custom_page_mock_only
+        and (not is_demo_loopback or hop_fetcher is not None or favicon_fetcher is not None)
+    )
+    has_html_for_favicon = bool(
+        not fetch_res.error
+        and not fetch_res.direct_malware_download
+        and not fetch_res.ssrf_redirect_blocked
+        and (fetch_res.html_text.strip() or unpack_res.unpacked_fragments)
+    )
+
+    active_fav_cand: Optional[FaviconCandidate] = None
+    favicon_match: Optional[FaviconBrandMatch] = None
+    favicon_finding: Optional[Finding] = None
+    page_reg_domain = resolve_page_reg_domain(fetch_res.final_url)
+    effective_brands = get_effective_brands_map() if not url_res.is_trusted_domain else None
+
+    if not url_res.is_trusted_domain and not is_user_allowlisted and has_html_for_favicon:
+        combined_stage1_html = (
+            fetch_res.html_text + "\n" + "\n".join(unpack_res.unpacked_fragments)
+            if unpack_res.unpacked_fragments
+            else fetch_res.html_text
+        )
+        if explicit_headless_html:
+            hl_cand = extract_best_favicon_candidate(explicit_headless_html, fetch_res.final_url)
+            active_fav_cand = (
+                hl_cand
+                if (hl_cand is not None and not hl_cand.is_default_fallback)
+                else extract_best_favicon_candidate(combined_stage1_html, fetch_res.final_url)
+            )
+        else:
+            active_fav_cand = extract_best_favicon_candidate(combined_stage1_html, fetch_res.final_url)
+
+        fav_digest = await resolve_candidate_digest(
+            active_fav_cand,
+            allow_network_fetch=allow_favicon_network_fetch,
+            favicon_fetcher=eff_favicon_fetcher,
+        )
+        favicon_match = match_favicon_digest(
+            fav_digest,
+            page_reg_domain=page_reg_domain,
+            is_trusted_domain=url_res.is_trusted_domain,
+            is_user_allowlisted=is_user_allowlisted,
+            tls_san_domains=tls_san_domains,
+            effective_brands=effective_brands,
+            source_url_or_data=active_fav_cand.url_or_data if active_fav_cand else "",
+        )
+        if favicon_match is not None:
+            favicon_finding = build_favicon_finding(
+                favicon_match,
+                final_url=fetch_res.final_url,
+                dom_findings=dom_res.findings,
+                password_inputs=dom_res.stats.password_inputs,
+                seed_phrase_inputs=dom_res.stats.seed_phrase_inputs,
+                has_first_step_login_form=dom_res.has_first_step_login_form,
+                touches_wallet_provider=web3_res.touches_wallet_provider,
+                candidate=active_fav_cand,
+            )
+
+    # Автоматическая эскалация на 2-й этап (Headless Playwright), если страница выглядит как пустой SPA-загрузчик,
+    # содержит обфускацию ИЛИ обнаружено несоответствие фавиконки бренда без видимой статической формы входа:
+    # после рендеринга повторно запускаются ВСЕ анализаторы и при необходимости апгрейдится статус фавиконки.
     if (
         not headless_already_ran
         and not req.rendered_html
@@ -317,7 +403,10 @@ async def execute_scan(
         raw_doc = parse_html_document(fetch_res.html_text)
         vis_len = len(raw_doc.get_text(" ", strip=True, exclude_tags={"script", "style", "noscript"}))
         is_empty_spa_shell = vis_len < 40 and bool(all_scripts or fetch_res.external_script_urls)
-        if is_empty_spa_shell or js_res.has_obfuscation:
+        has_favicon_mismatch_escalation = (
+            favicon_finding is not None and favicon_finding.id == "DOM_FAVICON_BRAND_MISMATCH"
+        )
+        if is_empty_spa_shell or js_res.has_obfuscation or has_favicon_mismatch_escalation:
             auto_hl = await headless_fn(fetch_res.final_url)
             if auto_hl.executed:
                 headless_executed = True
@@ -328,6 +417,50 @@ async def execute_scan(
                     fetch_res,
                     url_res,
                 )
+                if not url_res.is_trusted_domain and not is_user_allowlisted:
+                    stage2_cand = (
+                        extract_best_favicon_candidate(auto_hl.rendered_html, fetch_res.final_url)
+                        if auto_hl.rendered_html
+                        else None
+                    )
+                    icon_changed_in_stage2 = (
+                        stage2_cand is not None
+                        and not stage2_cand.is_default_fallback
+                        and (active_fav_cand is None or stage2_cand.url_or_data != active_fav_cand.url_or_data)
+                    )
+                    if icon_changed_in_stage2 and stage2_cand is not None:
+                        stage2_digest = await resolve_candidate_digest(
+                            stage2_cand,
+                            allow_network_fetch=allow_favicon_network_fetch,
+                            favicon_fetcher=eff_favicon_fetcher,
+                        )
+                        favicon_match = match_favicon_digest(
+                            stage2_digest,
+                            page_reg_domain=page_reg_domain,
+                            is_trusted_domain=url_res.is_trusted_domain,
+                            is_user_allowlisted=is_user_allowlisted,
+                            tls_san_domains=tls_san_domains,
+                            effective_brands=effective_brands,
+                            source_url_or_data=stage2_cand.url_or_data,
+                        )
+                        active_fav_cand = stage2_cand
+
+                    if favicon_match is not None:
+                        favicon_finding = build_favicon_finding(
+                            favicon_match,
+                            final_url=fetch_res.final_url,
+                            dom_findings=dom_res.findings,
+                            password_inputs=dom_res.stats.password_inputs,
+                            seed_phrase_inputs=dom_res.stats.seed_phrase_inputs,
+                            has_first_step_login_form=dom_res.has_first_step_login_form,
+                            touches_wallet_provider=web3_res.touches_wallet_provider,
+                            candidate=active_fav_cand,
+                        )
+                    else:
+                        favicon_finding = None
+
+    if favicon_finding is not None:
+        dom_res.findings.append(favicon_finding)
 
     target_scheme = urllib.parse.urlsplit(normalized_target).scheme.lower()
     is_non_web_action_scheme = target_scheme in {"mailto", "tel", "sms"}

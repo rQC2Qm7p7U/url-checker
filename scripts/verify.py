@@ -26,6 +26,13 @@ def main() -> int:
     if sync_rc != 0:
         return sync_rc
 
+    fav_rc = _run_step(
+        "Favicon reference database schema and collision check",
+        [sys.executable, "-B", "scripts/sync_favicons.py", "--check"],
+    )
+    if fav_rc != 0:
+        return fav_rc
+
     py_rc = _run_step(
         "Python test suite (strict ResourceWarning)",
         [

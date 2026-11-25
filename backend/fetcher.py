@@ -272,6 +272,9 @@ def _is_safe_demo_loopback(parsed: urllib.parse.SplitResult) -> bool:
     )
 
 
+is_safe_demo_loopback = _is_safe_demo_loopback
+
+
 def _is_forbidden_ip(ip_obj: ipaddress.IPv4Address | ipaddress.IPv6Address) -> bool:
     candidates: list[ipaddress.IPv4Address | ipaddress.IPv6Address] = [ip_obj]
     if isinstance(ip_obj, ipaddress.IPv6Address):

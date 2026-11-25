@@ -35,11 +35,16 @@ from backend.analyzers.url_analyzer import BRAND_OFFICIAL_DOMAINS
 from backend.common.cache import TTLLRUCache
 from backend.fetcher import (
     MAX_FAVICON_BYTES,
+    FetchResult,
     _sync_http_get_hop,
     fetch_favicon_bytes,
     validate_and_resolve_url,
 )
-from backend.models import Finding
+from backend.headless import HeadlessInspectResult
+from backend.models import Finding, ScanRequest
+from backend.scanner.engine import execute_scan
+from backend.storage import ScanStorage
+from backend.user_rules import UserRulesStore
 from scripts.sync_favicons import run_favicon_sync
 
 ROOT_DIR = Path(__file__).resolve().parent.parent
@@ -739,6 +744,321 @@ class TestFaviconAnalyzerCore(unittest.TestCase):
             self.assertIsNone(
                 asyncio.run(fetch_favicon_bytes("https://phish.example/ssrf.ico", hop_fn=_fav_hop))
             )
+
+
+class TestFaviconEngineAndScoringIntegration(unittest.TestCase):
+    def setUp(self) -> None:
+        clear_favicon_cache()
+        self._tmp = tempfile.TemporaryDirectory()
+        self.storage = ScanStorage(db_path=Path(self._tmp.name) / "favicon_int.db")
+        rgba32, palette, idx_grid = _make_msft_quadrant_pixels(32)
+        self.msft_ico = _build_ico_from_entries(
+            [(32, 32, 4, _encode_ico_indexed_dib(32, 32, 4, palette, idx_grid))]
+        )
+        self.msft_png = _encode_rgba_png(32, 32, rgba32)
+        self.msft_data_uri = "data:image/png;base64," + base64.b64encode(self.msft_png).decode("ascii")
+
+    def tearDown(self) -> None:
+        self.storage.close()
+        self._tmp.cleanup()
+        clear_favicon_cache()
+
+    def test_aitm_login_form_triggers_spoof_login_and_compound_critical_hard_block(self) -> None:
+        # Evilginx / SingleFile клон с обфусцированным текстом (без слова Microsoft в URL/Title),
+        # но с оригинальной фавиконкой и формой входа -> CRITICAL / hard_block
+        async def _fake_page(**_kwargs):
+            return FetchResult(
+                final_url="https://sso-auth-gateway.xyz/session",
+                status_code=200,
+                content_type="text/html; charset=utf-8",
+                redirect_chain=["https://sso-auth-gateway.xyz/session"],
+                ssl_valid=True,
+                html_text=(
+                    f'<html><head><title>Corporate Portal Sign In</title>'
+                    f'<link rel="icon" href="{self.msft_data_uri}"></head>'
+                    f'<body><form action="/post"><input type="password" name="pw"></form></body></html>'
+                ),
+            )
+
+        rep = asyncio.run(
+            execute_scan(
+                ScanRequest(url="https://sso-auth-gateway.xyz/session", force_rescan=True),
+                storage=self.storage,
+                page_fetcher=_fake_page,
+            )
+        )
+        f_ids = {f.id for f in rep.findings}
+        self.assertIn("DOM_FAVICON_BRAND_SPOOF_LOGIN", f_ids)
+        self.assertIn("COMPOUND_CREDENTIAL_PHISHING", f_ids)
+        self.assertEqual(rep.verdict, "CRITICAL")
+        self.assertGreaterEqual(rep.risk_score, 88)
+        self.assertEqual(rep.recommended_action, "hard_block")
+        compound = next(f for f in rep.findings if f.id == "COMPOUND_CREDENTIAL_PHISHING")
+        self.assertIn("MICROSOFT", compound.title)
+        dom_check = next(c for c in rep.checks if c.id == "dom_phishing")
+        self.assertEqual(dom_check.status, "fail")
+
+    def test_mismatch_without_login_avoids_false_hard_block_and_escalates_to_stage2(self) -> None:
+        fav_calls: list[str] = []
+
+        async def _fake_fav_fetch(url: str):
+            fav_calls.append(url)
+            return self.msft_ico
+
+        # 1) Страница с фавиконкой бренда БЕЗ формы входа + шумные эвристики (DANGEROUS 50..79)
+        #    НЕ должна вызывать ложный hard_block (только soft_warn), если Stage 2 не нашёл форму!
+        async def _page_no_login_noisy(**_kwargs):
+            return FetchResult(
+                final_url="https://promo-landing.org/welcome",
+                status_code=200,
+                content_type="text/html; charset=utf-8",
+                redirect_chain=["https://promo-landing.org/welcome"],
+                ssl_valid=True,
+                html_text=(
+                    "<html><head><title>Welcome to Annual Tech Conference</title>"
+                    '<link rel="icon" href="/static/fav.ico"></head>'
+                    '<body oncontextmenu="return false">'
+                    "<p>Welcome to our annual independent developer community event registration overview page.</p>"
+                    "</body></html>"
+                ),
+                inline_scripts=["navigator.clipboard.readText();"],
+            )
+
+        hl_calls_1 = 0
+
+        async def _hl_unavailable(_url: str):
+            nonlocal hl_calls_1
+            hl_calls_1 += 1
+            return HeadlessInspectResult(executed=False)
+
+        rep_soft = asyncio.run(
+            execute_scan(
+                ScanRequest(url="https://promo-landing.org/welcome", force_rescan=True),
+                storage=self.storage,
+                page_fetcher=_page_no_login_noisy,
+                headless_inspector=_hl_unavailable,
+                favicon_fetcher=_fake_fav_fetch,
+            )
+        )
+        self.assertEqual(hl_calls_1, 1)  # Авто-эскалация в Stage 2 была запрошена!
+        soft_ids = {f.id for f in rep_soft.findings}
+        self.assertIn("DOM_FAVICON_BRAND_MISMATCH", soft_ids)
+        self.assertNotIn("DOM_FAVICON_BRAND_SPOOF_LOGIN", soft_ids)
+        self.assertEqual(rep_soft.verdict, "DANGEROUS")
+        self.assertEqual(rep_soft.recommended_action, "soft_warn")  # НЕ hard_block!
+
+        # 2) Авто-эскалация в Stage 2 Playwright: в живом DOM появляется форма пароля при неизменном <link rel="icon">
+        #    -> 0 повторных скачиваний фавиконки + апгрейд до DOM_FAVICON_BRAND_SPOOF_LOGIN и CRITICAL / hard_block!
+        clear_favicon_cache()
+        fav_calls.clear()
+
+        async def _page_cloaked_gate(**_kwargs):
+            return FetchResult(
+                final_url="https://cloaked-aitm-gate.org/check",
+                status_code=200,
+                content_type="text/html; charset=utf-8",
+                redirect_chain=["https://cloaked-aitm-gate.org/check"],
+                ssl_valid=True,
+                html_text=(
+                    "<html><head><title>Checking your browser connection security</title>"
+                    '<link rel="icon" href="https://cloaked-aitm-gate.org/fav.ico"></head>'
+                    "<body><p>Please wait a moment while we verify your session parameters before redirecting.</p></body></html>"
+                ),
+            )
+
+        async def _hl_reveals_password(_url: str):
+            return HeadlessInspectResult(
+                executed=True,
+                rendered_html=(
+                    "<html><head><link rel='icon' href='https://cloaked-aitm-gate.org/fav.ico'></head>"
+                    "<body><form action='/harvest'><input type='password' name='passwd'></form></body></html>"
+                ),
+            )
+
+        rep_upgraded = asyncio.run(
+            execute_scan(
+                ScanRequest(url="https://cloaked-aitm-gate.org/check", force_rescan=True),
+                storage=self.storage,
+                page_fetcher=_page_cloaked_gate,
+                headless_inspector=_hl_reveals_password,
+                favicon_fetcher=_fake_fav_fetch,
+            )
+        )
+        self.assertEqual(fav_calls, ["https://cloaked-aitm-gate.org/fav.ico"])  # Ровно 1 загрузка, без пересчёта!
+        upg_ids = {f.id for f in rep_upgraded.findings}
+        self.assertIn("DOM_FAVICON_BRAND_SPOOF_LOGIN", upg_ids)
+        self.assertIn("COMPOUND_CREDENTIAL_PHISHING", upg_ids)
+        self.assertNotIn("DOM_FAVICON_BRAND_MISMATCH", upg_ids)
+        self.assertEqual(rep_upgraded.verdict, "CRITICAL")
+        self.assertEqual(rep_upgraded.recommended_action, "hard_block")
+
+        # 3) Смена URL <link rel="icon"> в живом DOM Stage 2 вызывает дельта-перепроверку новой иконки
+        clear_favicon_cache()
+        fav_calls.clear()
+        blank_png = _encode_rgba_png(16, 16, [[(245, 245, 245, 255) for _ in range(16)] for _ in range(16)])
+
+        async def _fav_delta_fetch(url: str):
+            fav_calls.append(url)
+            if url.endswith("/initial-blank.png"):
+                return blank_png
+            return self.msft_ico
+
+        async def _page_dynamic_icon(**_kwargs):
+            return FetchResult(
+                final_url="https://dyn-icon-phish.org/app",
+                status_code=200,
+                content_type="text/html; charset=utf-8",
+                redirect_chain=["https://dyn-icon-phish.org/app"],
+                ssl_valid=True,
+                html_text=(
+                    "<html><head><link rel='icon' href='https://dyn-icon-phish.org/initial-blank.png'></head>"
+                    "<body><div id='root'></div><script src='/bundle.js'></script></body></html>"
+                ),
+                external_script_urls=["https://dyn-icon-phish.org/bundle.js"],
+            )
+
+        async def _hl_swaps_icon_and_form(_url: str):
+            return HeadlessInspectResult(
+                executed=True,
+                rendered_html=(
+                    "<html><head><link rel='icon' href='https://dyn-icon-phish.org/real-msft.ico'></head>"
+                    "<body><form><input type='password' name='pw'></form></body></html>"
+                ),
+            )
+
+        rep_dyn = asyncio.run(
+            execute_scan(
+                ScanRequest(url="https://dyn-icon-phish.org/app", force_rescan=True),
+                storage=self.storage,
+                page_fetcher=_page_dynamic_icon,
+                headless_inspector=_hl_swaps_icon_and_form,
+                favicon_fetcher=_fav_delta_fetch,
+            )
+        )
+        self.assertEqual(
+            fav_calls,
+            [
+                "https://dyn-icon-phish.org/initial-blank.png",
+                "https://dyn-icon-phish.org/real-msft.ico",
+            ],
+        )
+        self.assertEqual(rep_dyn.verdict, "CRITICAL")
+        self.assertIn("DOM_FAVICON_BRAND_SPOOF_LOGIN", {f.id for f in rep_dyn.findings})
+
+    def test_official_domains_tls_san_allowlist_and_skip_network_fetch_privacy(self) -> None:
+        net_calls: list[str] = []
+
+        async def _should_not_be_called(url: str):
+            net_calls.append(url)
+            return self.msft_ico
+
+        # 1) Официальный доверенный домен (login.microsoftonline.com) -> SAFE, 0 запросов фавиконки
+        async def _official_msft(**_kwargs):
+            return FetchResult(
+                final_url="https://login.microsoftonline.com/common/oauth2/v2.0/authorize",
+                status_code=200,
+                content_type="text/html; charset=utf-8",
+                redirect_chain=["https://login.microsoftonline.com/common/oauth2/v2.0/authorize"],
+                ssl_valid=True,
+                html_text="<html><head><link rel='icon' href='/favicon.ico'></head><body><form><input type='password'></form></body></html>",
+            )
+
+        rep_off = asyncio.run(
+            execute_scan(
+                ScanRequest(url="https://login.microsoftonline.com/common/oauth2/v2.0/authorize", force_rescan=True),
+                storage=self.storage,
+                page_fetcher=_official_msft,
+                favicon_fetcher=_should_not_be_called,
+            )
+        )
+        self.assertEqual(rep_off.verdict, "SAFE")
+        self.assertEqual(net_calls, [])
+
+        # 2) Валидный TLS SAN сертификат, связывающий дочерний домен с microsoft.com -> SAFE (0 ложных!)
+        async def _san_subsidiary(**_kwargs):
+            return FetchResult(
+                final_url="https://sso.msft-regional-auth.net/login",
+                status_code=200,
+                content_type="text/html; charset=utf-8",
+                redirect_chain=["https://sso.msft-regional-auth.net/login"],
+                ssl_valid=True,
+                ssl_cert_san_domains=["*.msft-regional-auth.net", "microsoft.com"],
+                html_text=(
+                    f'<html><head><link rel="icon" href="{self.msft_data_uri}"></head>'
+                    "<body><h1>Welcome</h1></body></html>"
+                ),
+            )
+
+        rep_san = asyncio.run(
+            execute_scan(
+                ScanRequest(url="https://sso.msft-regional-auth.net/login", force_rescan=True),
+                storage=self.storage,
+                page_fetcher=_san_subsidiary,
+            )
+        )
+        self.assertEqual(rep_san.verdict, "SAFE")
+        self.assertEqual(rep_san.findings, [])
+
+        # 3) skip_network_fetch=True и rendered_html при scan_external_scripts=False -> 0 сетевых запросов!
+        async def _skip_page(**_kwargs):
+            return FetchResult(
+                final_url="https://one-time-magic.org/verify?token=secret123",
+                status_code=200,
+                html_text="<html><head><link rel='icon' href='https://one-time-magic.org/fav.ico'></head><body>ok</body></html>",
+            )
+
+        rep_skip = asyncio.run(
+            execute_scan(
+                ScanRequest(
+                    url="https://one-time-magic.org/verify?token=secret123",
+                    skip_network_fetch=True,
+                    force_rescan=True,
+                ),
+                storage=self.storage,
+                page_fetcher=_skip_page,
+                favicon_fetcher=_should_not_be_called,
+            )
+        )
+        self.assertEqual(net_calls, [])
+        self.assertEqual(rep_skip.verdict, "SAFE")
+
+        rep_live_dom_no_ext = asyncio.run(
+            execute_scan(
+                ScanRequest(
+                    url="https://tab-snapshot.org/page",
+                    rendered_html="<html><head><link rel='icon' href='https://tab-snapshot.org/fav.ico'></head><body>ok</body></html>",
+                    scan_external_scripts=False,
+                    force_rescan=True,
+                ),
+                storage=self.storage,
+                favicon_fetcher=_should_not_be_called,
+            )
+        )
+        self.assertEqual(net_calls, [])
+        self.assertEqual(rep_live_dom_no_ext.verdict, "SAFE")
+
+        # 4) Пользовательский Allowlist -> 0 сетевых запросов за фавиконкой
+        async def _allow_page(**_kwargs):
+            return FetchResult(
+                final_url="https://partner-sso.example/login",
+                status_code=200,
+                redirect_chain=["https://partner-sso.example/login"],
+                html_text="<html><head><link rel='icon' href='https://partner-sso.example/fav.ico'></head><body>ok</body></html>",
+            )
+
+        rules = UserRulesStore(file_path=Path(self._tmp.name) / "rules.json")
+        rules.save_rules({"allowlist_domains": ["partner-sso.example"]})
+        with patch("backend.scanner.engine.user_rules", rules):
+            rep_allow = asyncio.run(
+                execute_scan(
+                    ScanRequest(url="https://partner-sso.example/login", force_rescan=True),
+                    storage=self.storage,
+                    page_fetcher=_allow_page,
+                    favicon_fetcher=_should_not_be_called,
+                )
+            )
+        self.assertEqual(net_calls, [])
+        self.assertEqual(rep_allow.verdict, "SAFE")
 
 
 if __name__ == "__main__":

@@ -49,6 +49,8 @@ _MATURE_SOFT_CAP_BLOCKERS = frozenset(
         "DOM_SUSPICIOUS_FORM_ACTION",
         "DOM_CLICKFIX_USER_INSTRUCTION",
         "DOM_TITLE_BRAND_MISMATCH",
+        "DOM_FAVICON_BRAND_SPOOF_LOGIN",
+        "DOM_FAVICON_BRAND_MISMATCH",
     }
 )
 
@@ -71,6 +73,7 @@ HIGH_CONFIDENCE_FINDING_IDS = frozenset(
         "DOM_SEED_PHRASE_HARVEST",
         "DOM_BITB_FAKE_WINDOW",
         "DOM_AITM_BRAND_CANONICAL_MISMATCH",
+        "DOM_FAVICON_BRAND_SPOOF_LOGIN",
         "DOM_HOMOGLYPH_BRAND_SPOOF",
         "DOM_CLICKFIX_TEXT_LURE",
         "JS_CLICKFIX_PASTEJACKING",
@@ -257,8 +260,13 @@ def _apply_contextual_adjustments(
     is_young_domain = domain_age_days is not None and domain_age_days <= 30
     is_fresh_tls_cert = ssl_cert_age_hours is not None and ssl_cert_age_hours <= 48
 
+    has_favicon_brand_signal = any(
+        f.id in {"DOM_FAVICON_BRAND_SPOOF_LOGIN", "DOM_FAVICON_BRAND_MISMATCH"} for f in all_findings
+    )
+
     has_hard_attack_signal = (
         any(f.id in HIGH_CONFIDENCE_FINDING_IDS for f in all_findings)
+        or has_favicon_brand_signal
         or has_password_or_seed
         or has_first_step_login
         or dom_res.has_suspicious_password_mechanic
@@ -318,7 +326,11 @@ def _apply_contextual_adjustments(
             )
         )
 
-    has_brand_spoof = bool((url_res.impersonated_brand and not downgraded_combosquat) or dom_res.claimed_brand_in_title)
+    has_brand_spoof = bool(
+        (url_res.impersonated_brand and not downgraded_combosquat)
+        or dom_res.claimed_brand_in_title
+        or has_favicon_brand_signal
+    )
     is_established_domain = is_reputable_mature_base and not has_brand_spoof and not dom_res.has_aitm_indicator
 
     # Свежий TLS-сертификат (<= 48 ч) — вспомогательный сигнал риска на недоверенном незрелом сайте
@@ -383,7 +395,16 @@ def _apply_compound_synergies(
         ctx.has_brand_spoof or dom_res.has_aitm_indicator or dom_res.has_suspicious_password_mechanic
     )
     if not url_res.is_trusted_domain and (is_password_phish or is_first_step_phish):
-        brand_label = (url_res.impersonated_brand or dom_res.claimed_brand_in_title or "целевого сервиса").upper()
+        favicon_brand = ""
+        for f in all_findings:
+            if f.id in {"DOM_FAVICON_BRAND_SPOOF_LOGIN", "DOM_FAVICON_BRAND_MISMATCH"}:
+                m_fav = re.match(r"Brand=([a-z0-9_-]+)", f.evidence or "", re.IGNORECASE)
+                if m_fav:
+                    favicon_brand = m_fav.group(1)
+                    break
+        brand_label = (
+            url_res.impersonated_brand or dom_res.claimed_brand_in_title or favicon_brand or "целевого сервиса"
+        ).upper()
         all_findings.append(
             Finding(
                 id="COMPOUND_CREDENTIAL_PHISHING",
