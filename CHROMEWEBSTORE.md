@@ -1,6 +1,6 @@
 # Chrome Web Store Listing — URL Checker — Deep Phishing & Exploit Scanner
 
-> Last Updated: 2026-11-21
+> Last Updated: 2026-11-25
 
 ## Store Listing
 
@@ -16,7 +16,7 @@ URL Checker проверяет подозрительные ссылки и ве
 ВОЗМОЖНОСТИ
 • Проверка любой ссылки в один клик — через контекстное меню по правой кнопке мыши или прямо в окне расширения.
 • Глубокий анализ открытой страницы — выявляет поддельные формы входа, скрытые фреймы, обфусцированный код, атаки ClickFix (подмена буфера обмена) и Web3-дрейнеры.
-• Проактивная автозащита (опционально) — мгновенно блокирует известные фишинговые домены до загрузки страницы и предупреждает при попытке ввести пароль или скопировать опасную терминальную команду на подозрительном сайте.
+• Проактивная автозащита (опционально) — мгновенно блокирует известные фишинговые домены до загрузки страницы, перехватывает скрытую подмену буфера обмена вредоносными терминальными командами (ClickFix) и запрашивает подтверждение перед опасными операциями в криптокошельке на подозрительных сайтах.
 • Защита одноразовых ссылок — ссылки для сброса пароля, подтверждения почты и magic-link проверяются без фонового открытия, чтобы одноразовые токены не сгорали.
 • Понятная панель отчётов — подробная оценка риска от 0 до 100, возраст домена, статус SSL-сертификата, цепочка редиректов, история проверок и личный список исключений.
 
@@ -74,8 +74,8 @@ Russian (ru)
 | `contextMenus` | permissions | Adds two right-click context menu items: "Scan link in URL Checker" (on hyperlinks) and "Scan current page in URL Checker" (on pages), allowing users to check any link before clicking it. |
 | `storage` | permissions | Stores user preferences (Auto-Guard toggle, scan mode, one-time link protection, domain allowlist) and a short 5-minute scan cache locally (`chrome.storage.local`), plus ephemeral per-tab reports and warning session payloads (`chrome.storage.session`). Cloud sync (`chrome.storage.sync`) is never used. |
 | `activeTab` | permissions | Grants temporary access to the active tab only when the user explicitly clicks the toolbar popup or context menu to scan the current page's sanitized DOM and display the result toast. |
-| `scripting` | permissions | Programmatically injects `content.js` on demand (never globally on all pages) to capture a sanitized DOM snapshot (with form input values stripped), display floating scan result toasts in a closed Shadow DOM, and activate Runtime Guard alerts on suspicious pages. |
-| `webNavigation` | permissions | Listens to top-level navigation events (`onBeforeNavigate` / `onCompleted`) exclusively when the user enables Auto-Guard, so the extension can evaluate destination URLs against the local engine and redirect dangerous navigations to the built-in warning page. |
+| `scripting` | permissions | Programmatically injects protection scripts on demand (never globally on all pages) to capture a sanitized page snapshot (with form input values stripped), display floating scan result alerts, and block silent clipboard command hijacking or risky crypto-wallet signature requests on suspicious pages. |
+| `webNavigation` | permissions | Listens to top-level navigation events (`onBeforeNavigate` / `onCommitted` / `onCompleted`) exclusively when the user enables Auto-Guard, so the extension can evaluate destination URLs against the local engine, preserve protection across redirects, and redirect dangerous navigations to the built-in warning page. |
 | `declarativeNetRequest` | permissions | Installs local dynamic block rules for known high-confidence phishing/malware domains and confirmed critical threats when Auto-Guard is enabled, blocking dangerous main-frame requests at 0 ms before page load; all rules are cleared when Auto-Guard is disabled. |
 | `alarms` | permissions | Schedules a periodic 60-minute alarm to keep local `declarativeNetRequest` phishing blocklist rules synchronized with updated threat feeds from the local companion engine across Service Worker restarts. |
 | `http://*/*`, `https://*/*` | optional_host_permissions | Requested only at runtime when the user explicitly turns on Auto-Guard. Needed so `content.js` can be injected into suspicious pages to warn users about password/seed-phrase inputs and ClickFix clipboard hijacking. Core manual scanning works without granting this optional permission. |

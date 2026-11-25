@@ -18,7 +18,8 @@ function createBackgroundHarness({
   initialLocal = {},
   initialSession = {},
   tabSnapshotHtml = null,
-  failLocalQuotaOnce = false
+  failLocalQuotaOnce = false,
+  prepareChannelReady = true
 }) {
   const localStore = { ...initialLocal };
   const sessionStore = { ...initialSession };
@@ -29,6 +30,7 @@ function createBackgroundHarness({
     onStartup: [],
     onStorageChanged: [],
     onBeforeNavigate: [],
+    onCommitted: [],
     onCompleted: [],
     onContextMenuClicked: [],
     onTabRemoved: [],
@@ -40,6 +42,8 @@ function createBackgroundHarness({
   const tabUpdates = [];
   const tabsCreated = [];
   const tabMessages = [];
+  const scriptsExecuted = [];
+  const orchestrationTimeline = [];
   const nativeCalls = [];
 
   const EXT_ID = "abcdefghijklmnopabcdefghijklmnop";
@@ -143,6 +147,7 @@ function createBackgroundHarness({
     },
     webNavigation: {
       onBeforeNavigate: { addListener: (fn) => listeners.onBeforeNavigate.push(fn) },
+      onCommitted: { addListener: (fn) => listeners.onCommitted.push(fn) },
       onCompleted: { addListener: (fn) => listeners.onCompleted.push(fn) }
     },
     permissions: {
@@ -159,15 +164,31 @@ function createBackgroundHarness({
       },
       async sendMessage(tabId, payload) {
         tabMessages.push({ tabId, payload });
+        orchestrationTimeline.push({
+          step: "sendMessage",
+          tabId,
+          type: payload?.type || ""
+        });
         if (payload?.type === "URL_CHECKER_GET_DOM_SNAPSHOT" && tabSnapshotHtml) {
           return { html: tabSnapshotHtml };
+        }
+        if (payload?.type === "URL_CHECKER_PREPARE_RUNTIME_CHANNEL") {
+          return { ready: Boolean(prepareChannelReady) };
         }
         return {};
       },
       onRemoved: { addListener: (fn) => listeners.onTabRemoved.push(fn) }
     },
     scripting: {
-      async executeScript() {
+      async executeScript(details) {
+        scriptsExecuted.push(details);
+        orchestrationTimeline.push({
+          step: "executeScript",
+          tabId: details?.target?.tabId,
+          world: details?.world || "ISOLATED",
+          files: details?.files || null,
+          hasFunc: typeof details?.func === "function"
+        });
         return [];
       }
     },
@@ -208,6 +229,8 @@ function createBackgroundHarness({
     tabUpdates,
     tabsCreated,
     tabMessages,
+    scriptsExecuted,
+    orchestrationTimeline,
     nativeCalls,
     alarmsCreated
   };
@@ -517,13 +540,19 @@ test("background.js: tiered reactions (soft_warn without DNR, runtime_guard with
   const softPayload = Object.values(h.sessionStore.warningPayloads)[0];
   assert.equal(softPayload.action_mode, "soft_warn");
 
-  // 2) runtime_guard -> НЕ блокирует вкладку, но включает Runtime Guard в content.js
+  // 2) runtime_guard -> НЕ блокирует вкладку, но вооружает 3-шаговый Active Runtime Guard (ISOLATED + MAIN)
   const guardUrl = "https://suspicious-blog.example/post";
   await h.listeners.onBeforeNavigate[0]({ frameId: 0, tabId: 22, url: guardUrl });
   assert.equal(h.tabUpdates.length, 1); // не изменилось!
   assert.equal(h.sessionStore.tabRuntimeGuards["22"].url, guardUrl);
-  const guardMsg = h.tabMessages.find((m) => m.tabId === 22 && m.payload.type === "URL_CHECKER_ENABLE_RUNTIME_GUARD");
-  assert.ok(guardMsg, "Expected URL_CHECKER_ENABLE_RUNTIME_GUARD message");
+  const guardMsg = h.tabMessages.find(
+    (m) => m.tabId === 22 && m.payload.type === "URL_CHECKER_PREPARE_RUNTIME_CHANNEL"
+  );
+  assert.ok(guardMsg, "Expected URL_CHECKER_PREPARE_RUNTIME_CHANNEL message");
+  assert.ok(
+    h.scriptsExecuted.some((s) => s.target?.tabId === 22 && s.world === "MAIN"),
+    "Expected MAIN world runtime hooks injection"
+  );
 
   // 3) URL_CHECKER_TRUST_DOMAIN от warning.html добавляет домен в userAllowlistDomains
   const trustResp = await new Promise((resolve) => {
@@ -1392,4 +1421,172 @@ test("settings_view.js: classifyNativeHostError recognizes translated Russian no
   );
   assert.equal(res.code, "not_found");
   assert.equal(res.showDoctorHint, false);
+});
+
+test("background.js: Active Runtime Guard enforces 3-step sequence, survives http->https 301 redirect, arms on allowedOnceUrls, and stays silent on SAFE/allowlisted sites", async () => {
+  const h = createBackgroundHarness({
+    initialLocal: {
+      autoGuardEnabled: true,
+      userAllowlistDomains: ["trusted-partner.example"]
+    },
+    nativeHandler: (msg) => {
+      if (msg.action === "scan") {
+        const u = msg.payload.url;
+        if (u.includes("evil-redirect.xyz")) {
+          return {
+            id: msg.id,
+            ok: true,
+            data: {
+              scan_id: "scan-redir-1",
+              target_url: u,
+              final_url: u,
+              verdict: "SUSPICIOUS",
+              risk_score: 38,
+              recommended_action: "runtime_guard",
+              summary: "Suspicious domain",
+              findings: [{ title: "High-risk TLD .xyz" }]
+            }
+          };
+        }
+        if (u.includes("blocked-once.xyz")) {
+          return {
+            id: msg.id,
+            ok: true,
+            data: {
+              scan_id: "scan-crit-once",
+              target_url: u,
+              final_url: u,
+              verdict: "CRITICAL",
+              risk_score: 88,
+              recommended_action: "hard_block",
+              summary: "Known drainer",
+              findings: [{ title: "Drainer kit" }]
+            }
+          };
+        }
+        return {
+          id: msg.id,
+          ok: true,
+          data: {
+            scan_id: "scan-safe-1",
+            target_url: u,
+            final_url: u,
+            verdict: "SAFE",
+            risk_score: 0,
+            recommended_action: "allow",
+            summary: "Safe site",
+            findings: []
+          }
+        };
+      }
+      return { id: msg.id, ok: true, data: {} };
+    }
+  });
+
+  // 1) Strict 3-step sequence on initial SUSPICIOUS http://evil-redirect.xyz navigation
+  await h.listeners.onBeforeNavigate[0]({
+    frameId: 0,
+    tabId: 51,
+    url: "http://evil-redirect.xyz/"
+  });
+  assert.equal(h.orchestrationTimeline.length, 3);
+  assert.deepEqual(
+    h.orchestrationTimeline.map((e) => `${e.step}:${e.world || e.type}`),
+    [
+      "executeScript:ISOLATED",
+      "sendMessage:URL_CHECKER_PREPARE_RUNTIME_CHANNEL",
+      "executeScript:MAIN"
+    ]
+  );
+  const firstMainInject = h.scriptsExecuted.find((s) => s.world === "MAIN");
+  const initialGuardProp = firstMainInject.args[0].guardProp;
+  const firstPrepMsg = h.tabMessages.find(
+    (m) => m.tabId === 51 && m.payload.type === "URL_CHECKER_PREPARE_RUNTIME_CHANNEL"
+  );
+  assert.equal(firstMainInject.args[0].initToken, firstPrepMsg.payload.initToken);
+  assert.ok(initialGuardProp.startsWith("__uc_"));
+
+  // 2) HTTP 301 redirect http://evil-redirect.xyz/ -> https://evil-redirect.xyz/login on onCommitted & onCompleted
+  await h.listeners.onCommitted[0]({
+    frameId: 0,
+    tabId: 51,
+    url: "https://evil-redirect.xyz/login"
+  });
+  assert.equal(h.sessionStore.tabRuntimeGuards["51"].url, "https://evil-redirect.xyz/login");
+  assert.equal(h.sessionStore.tabRuntimeGuards["51"].guardProp, initialGuardProp);
+
+  await h.listeners.onCompleted[0]({
+    frameId: 0,
+    tabId: 51,
+    url: "https://evil-redirect.xyz/login"
+  });
+  const mainInjectsFor51 = h.scriptsExecuted.filter(
+    (s) => s.target?.tabId === 51 && s.world === "MAIN"
+  );
+  assert.equal(mainInjectsFor51.length, 3); // onBeforeNavigate + onCommitted + onCompleted
+  assert.ok(mainInjectsFor51.every((s) => s.args[0].guardProp === initialGuardProp));
+
+  // 3) Navigating the same tab 51 to SAFE or allowlisted site disarms runtime_guard & never injects MAIN world
+  const prevMainCount = h.scriptsExecuted.filter((s) => s.world === "MAIN").length;
+  await h.listeners.onBeforeNavigate[0]({
+    frameId: 0,
+    tabId: 51,
+    url: "https://google.com/"
+  });
+  await h.listeners.onCommitted[0]({
+    frameId: 0,
+    tabId: 51,
+    url: "https://google.com/"
+  });
+  assert.equal(h.sessionStore.tabRuntimeGuards["51"], undefined);
+  assert.equal(h.scriptsExecuted.filter((s) => s.world === "MAIN").length, prevMainCount);
+
+  await h.listeners.onBeforeNavigate[0]({
+    frameId: 0,
+    tabId: 52,
+    url: "https://trusted-partner.example/dashboard"
+  });
+  assert.equal(h.scriptsExecuted.filter((s) => s.world === "MAIN").length, prevMainCount);
+
+  // 4) Bypassing warning via allowedOnceUrls arms safety-net runtime_guard without redirect looping
+  const blockedUrl = "https://blocked-once.xyz/claim";
+  await h.listeners.onBeforeNavigate[0]({ frameId: 0, tabId: 53, url: blockedUrl });
+  assert.equal(h.tabUpdates.length, 1);
+
+  h.localStore.allowedOnceUrls = [blockedUrl];
+  await h.listeners.onBeforeNavigate[0]({ frameId: 0, tabId: 53, url: blockedUrl });
+  await h.listeners.onCommitted[0]({ frameId: 0, tabId: 53, url: blockedUrl });
+  assert.equal(h.tabUpdates.length, 1); // No second redirect to warning.html!
+  assert.equal(h.sessionStore.tabRuntimeGuards["53"].url, blockedUrl);
+  assert.equal(h.sessionStore.tabRuntimeGuards["53"].scan_id, "scan-crit-once");
+  assert.ok(
+    h.scriptsExecuted.some((s) => s.target?.tabId === 53 && s.world === "MAIN"),
+    "Expected safety-net MAIN world hooks on allowedOnceUrls navigation"
+  );
+
+  // 5) If content.js does not confirm { ready: true }, MAIN world script is NOT executed
+  const hNotReady = createBackgroundHarness({
+    initialLocal: { autoGuardEnabled: true },
+    prepareChannelReady: false,
+    nativeHandler: (msg) => ({
+      id: msg.id,
+      ok: true,
+      data: {
+        scan_id: "scan-nr",
+        target_url: msg.payload?.url,
+        final_url: msg.payload?.url,
+        verdict: "SUSPICIOUS",
+        risk_score: 30,
+        recommended_action: "runtime_guard",
+        summary: "Suspicious",
+        findings: []
+      }
+    })
+  });
+  await hNotReady.listeners.onBeforeNavigate[0]({
+    frameId: 0,
+    tabId: 60,
+    url: "https://suspicious-nr.xyz/"
+  });
+  assert.equal(hNotReady.scriptsExecuted.some((s) => s.world === "MAIN"), false);
 });

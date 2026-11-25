@@ -5,7 +5,8 @@ importScripts(
   "bg/lite_content_analyzer.js",
   "bg/lite_engine.js",
   "bg/native_client.js",
-  "bg/dnr_manager.js"
+  "bg/dnr_manager.js",
+  "bg/runtime_hooks_main.js"
 );
 
 const {
@@ -20,6 +21,13 @@ const {
   sanitizeHttpNavUrl
 } = globalThis.UrlCheckerUtils;
 
+const {
+  getRegistrableDomain,
+  analyzeUrl: analyzeLiteUrl
+} = globalThis.UrlCheckerLiteUrlAnalyzer;
+
+const { installMainWorldRuntimeHooks } = globalThis.UrlCheckerRuntimeHooksMain;
+
 const liteEngine = globalThis.UrlCheckerLiteEngine.createLiteEngine({
   brandsConfig: globalThis.UrlCheckerLiteBrands
 });
@@ -31,6 +39,7 @@ const CACHE_MAX_ITEMS = 50;
 const NATIVE_COOLDOWN_MS = 60 * 1000;
 const LITE_HISTORY_MAX_ITEMS = 50;
 const LITE_HISTORY_TTL_MS = 7 * 24 * 60 * 60 * 1000;
+const RUNTIME_GUARD_REDIRECT_WINDOW_MS = 15 * 1000;
 
 const LITE_DEMO_ITEMS = [
   {
@@ -616,29 +625,178 @@ async function createWarningEntry(targetUrl, report, actionMode = "hard_block") 
   return warningId;
 }
 
+function extractHostnameSafe(rawUrl) {
+  try {
+    return new URL(String(rawUrl || "")).hostname.toLowerCase().replace(/\.+$/, "");
+  } catch (_e) {
+    return "";
+  }
+}
+
+function hasSameRegistrableDomain(urlA, urlB) {
+  const hostA = extractHostnameSafe(urlA);
+  const hostB = extractHostnameSafe(urlB);
+  if (!hostA || !hostB) return false;
+  const regA = getRegistrableDomain(hostA);
+  const regB = getRegistrableDomain(hostB);
+  return Boolean(regA && regB && regA === regB);
+}
+
+async function disarmRuntimeGuardForTab(tabId) {
+  if (!tabId) return;
+  const tabKey = String(tabId);
+  await withStorageLock("tabRuntimeGuards", async () => {
+    const { tabRuntimeGuards = {} } = await chrome.storage.session.get("tabRuntimeGuards");
+    if (tabKey in tabRuntimeGuards) {
+      delete tabRuntimeGuards[tabKey];
+      await chrome.storage.session.set({ tabRuntimeGuards });
+    }
+  });
+}
+
+async function injectRuntimeGuardIntoTab(tabId, guardPayload) {
+  if (!tabId || !guardPayload) return false;
+  return withStorageLock(`injectRuntimeGuard_${tabId}`, async () => {
+    // Step 1: Ensure ISOLATED world content.js is injected
+    const injected = await ensureContentScriptInjected(tabId);
+    if (!injected) return false;
+
+    // Step 2: Prepare capture bootstrap listener in content.js with one-time initToken
+    const initToken = crypto.randomUUID();
+    const guardProp =
+      typeof guardPayload.guardProp === "string" && guardPayload.guardProp
+        ? guardPayload.guardProp
+        : `__uc_${crypto.randomUUID().replace(/-/g, "").slice(0, 16)}`;
+
+    let prepResp = null;
+    try {
+      prepResp = await chrome.tabs.sendMessage(tabId, {
+        type: "URL_CHECKER_PREPARE_RUNTIME_CHANNEL",
+        initToken,
+        guard: guardPayload
+      });
+    } catch (_err) {
+      return false;
+    }
+    if (!prepResp || prepResp.ready !== true) {
+      return false;
+    }
+
+    // Step 3: Execute MAIN world runtime hooks ONLY after content.js confirmed { ready: true }
+    if (!chrome.scripting?.executeScript) return false;
+    try {
+      await chrome.scripting.executeScript({
+        target: { tabId },
+        world: "MAIN",
+        func: installMainWorldRuntimeHooks,
+        args: [{ initToken, guardProp }]
+      });
+      return true;
+    } catch (_err) {
+      return false;
+    }
+  });
+}
+
 async function armRuntimeGuardForTab(tabId, targetUrl, report) {
   if (!tabId) return;
+  const tabKey = String(tabId);
   const topFindings = Array.isArray(report?.findings)
     ? report.findings.slice(0, 3).map((f) => String(f?.title || "").slice(0, 140)).filter(Boolean)
     : [];
-  const guardPayload = {
-    url: targetUrl,
-    verdict: report.verdict,
-    risk_score: report.risk_score,
-    summary: String(report.summary || "").slice(0, 300),
-    scan_id: report.scan_id || "",
-    top_findings: topFindings
-  };
+
+  let guardPayload = null;
   await withStorageLock("tabRuntimeGuards", async () => {
     const { tabRuntimeGuards = {} } = await chrome.storage.session.get("tabRuntimeGuards");
-    tabRuntimeGuards[String(tabId)] = guardPayload;
+    const existing = tabRuntimeGuards[tabKey];
+    const guardProp =
+      existing && typeof existing.guardProp === "string" && existing.guardProp
+        ? existing.guardProp
+        : `__uc_${crypto.randomUUID().replace(/-/g, "").slice(0, 16)}`;
+    guardPayload = {
+      url: targetUrl,
+      verdict: report?.verdict || "SUSPICIOUS",
+      risk_score: report?.risk_score ?? 30,
+      summary: String(report?.summary || "").slice(0, 300),
+      scan_id: report?.scan_id || "",
+      top_findings: topFindings,
+      guardProp,
+      armedAt: Date.now()
+    };
+    tabRuntimeGuards[tabKey] = guardPayload;
     await chrome.storage.session.set({ tabRuntimeGuards });
   });
 
-  await sendToastToTab(tabId, {
-    type: "URL_CHECKER_ENABLE_RUNTIME_GUARD",
-    guard: guardPayload
+  await injectRuntimeGuardIntoTab(tabId, guardPayload);
+}
+
+async function resolveActiveGuardForNavigation(tabId, navUrl) {
+  if (!tabId) return null;
+  if (!navUrl.startsWith("http://") && !navUrl.startsWith("https://")) return null;
+  const navHost = extractHostnameSafe(navUrl);
+  if (!navHost) return null;
+
+  const localData = await chrome.storage.local.get(["userRules", "userAllowlistDomains"]);
+  const effectiveRules = readEffectiveUserRules(localData);
+  const isBlocked = isDomainBlocklisted(navHost, effectiveRules.blocklist_domains);
+  if (!isBlocked && isDomainAllowlisted(navHost, effectiveRules.allowlist_domains)) {
+    await disarmRuntimeGuardForTab(tabId);
+    return null;
+  }
+
+  const tabKey = String(tabId);
+  const { tabRuntimeGuards = {}, tabReports = {} } = await chrome.storage.session.get([
+    "tabRuntimeGuards",
+    "tabReports"
+  ]);
+  const existingGuard = tabRuntimeGuards[tabKey];
+  if (!existingGuard) return null;
+
+  const currentTabReport = tabReports[tabKey];
+  if (
+    currentTabReport &&
+    (currentTabReport.target_url === navUrl || currentTabReport.final_url === navUrl) &&
+    currentTabReport.verdict === "SAFE"
+  ) {
+    await disarmRuntimeGuardForTab(tabId);
+    return null;
+  }
+
+  const exactMatch = existingGuard.url === navUrl;
+  const sameRegDomain = hasSameRegistrableDomain(existingGuard.url, navUrl);
+  const withinRedirectWindow =
+    typeof existingGuard.armedAt === "number" &&
+    Date.now() - existingGuard.armedAt <= RUNTIME_GUARD_REDIRECT_WINDOW_MS;
+
+  let isBuiltInTrustedHost = false;
+  if (!exactMatch && !sameRegDomain && !isBlocked && typeof analyzeLiteUrl === "function") {
+    const urlCheck = analyzeLiteUrl(navUrl, globalThis.UrlCheckerLiteBrands, effectiveRules);
+    isBuiltInTrustedHost = Boolean(urlCheck && urlCheck.isTrustedDomain);
+  }
+
+  if (isBuiltInTrustedHost) {
+    await disarmRuntimeGuardForTab(tabId);
+    return null;
+  }
+
+  if (!exactMatch && !sameRegDomain && !withinRedirectWindow) {
+    return null;
+  }
+
+  if (existingGuard.url === navUrl) {
+    return existingGuard;
+  }
+
+  let updatedGuard = null;
+  await withStorageLock("tabRuntimeGuards", async () => {
+    const { tabRuntimeGuards: latestGuards = {} } = await chrome.storage.session.get("tabRuntimeGuards");
+    const cur = latestGuards[tabKey];
+    if (!cur) return;
+    updatedGuard = { ...cur, url: navUrl };
+    latestGuards[tabKey] = updatedGuard;
+    await chrome.storage.session.set({ tabRuntimeGuards: latestGuards });
   });
+  return updatedGuard;
 }
 
 async function applyAutoGuardAction(tabId, targetUrl, report) {
@@ -650,7 +808,8 @@ async function applyAutoGuardAction(tabId, targetUrl, report) {
     }
 
     const { tabLatestNavUrl: latestMap = {} } = await chrome.storage.session.get("tabLatestNavUrl");
-    if (latestMap[String(tabId)] !== targetUrl) {
+    const latestUrl = latestMap[String(tabId)] || "";
+    if (latestUrl !== targetUrl && !hasSameRegistrableDomain(latestUrl, targetUrl)) {
       return;
     }
 
@@ -658,6 +817,8 @@ async function applyAutoGuardAction(tabId, targetUrl, report) {
     await chrome.tabs.update(tabId, { url: warnPage });
   } else if (action === "runtime_guard") {
     await armRuntimeGuardForTab(tabId, targetUrl, report);
+  } else if (report?.verdict === "SAFE") {
+    await disarmRuntimeGuardForTab(tabId);
   }
 }
 
@@ -712,6 +873,7 @@ chrome.webNavigation.onBeforeNavigate.addListener(async (details) => {
   }
 
   if (isDomainAllowlisted(navHost, effectiveRules.allowlist_domains)) {
+    await disarmRuntimeGuardForTab(details.tabId);
     return;
   }
 
@@ -724,6 +886,38 @@ chrome.webNavigation.onBeforeNavigate.addListener(async (details) => {
       tabAllowedOnceUrls[String(details.tabId)] = targetUrl;
       await chrome.storage.session.set({ tabAllowedOnceUrls });
     });
+
+    // Страховочный runtime_guard при обходе предупреждения ("Открыть один раз")
+    const { warningPayloads = {}, tabReports = {} } = await chrome.storage.session.get([
+      "warningPayloads",
+      "tabReports"
+    ]);
+    const matchingWarning = Object.values(warningPayloads).find((w) => w && w.url === targetUrl);
+    const prevReport = tabReports[String(details.tabId)];
+    const safetyReport = matchingWarning
+      ? {
+          verdict: matchingWarning.verdict || "DANGEROUS",
+          risk_score: matchingWarning.score ?? 65,
+          summary:
+            matchingWarning.summary ||
+            "Переход выполнен по одноразовому разрешению (активна защита Runtime Guard).",
+          scan_id: matchingWarning.scan_id || "",
+          findings: Array.isArray(matchingWarning.top_findings)
+            ? matchingWarning.top_findings.map((t) => ({ title: t }))
+            : []
+        }
+      : prevReport && (prevReport.target_url === targetUrl || prevReport.final_url === targetUrl)
+        ? prevReport
+        : {
+            verdict: "DANGEROUS",
+            risk_score: 65,
+            summary:
+              "Переход выполнен по одноразовому разрешению (активна защита Runtime Guard).",
+            scan_id: "",
+            findings: []
+          };
+
+    await armRuntimeGuardForTab(details.tabId, targetUrl, safetyReport);
     return;
   }
 
@@ -740,24 +934,28 @@ chrome.webNavigation.onBeforeNavigate.addListener(async (details) => {
   }
 });
 
+if (chrome.webNavigation?.onCommitted?.addListener) {
+  chrome.webNavigation.onCommitted.addListener(async (details) => {
+    if (details.frameId !== 0) return;
+    const committedUrl = details.url || "";
+    if (!committedUrl.startsWith("http://") && !committedUrl.startsWith("https://")) return;
+
+    const guard = await resolveActiveGuardForNavigation(details.tabId, committedUrl);
+    if (guard) {
+      await injectRuntimeGuardIntoTab(details.tabId, guard);
+    }
+  });
+}
+
 if (chrome.webNavigation?.onCompleted?.addListener) {
   chrome.webNavigation.onCompleted.addListener(async (details) => {
     if (details.frameId !== 0) return;
     const tabKey = String(details.tabId);
     const completedUrl = details.url || "";
 
-    const {
-      tabRuntimeGuards = {},
-      tabAllowedOnceUrls = {},
-      tabReports = {}
-    } = await chrome.storage.session.get(["tabRuntimeGuards", "tabAllowedOnceUrls", "tabReports"]);
-
-    const guard = tabRuntimeGuards[tabKey];
-    if (guard && guard.url === completedUrl) {
-      await sendToastToTab(details.tabId, {
-        type: "URL_CHECKER_ENABLE_RUNTIME_GUARD",
-        guard
-      });
+    const guard = await resolveActiveGuardForNavigation(details.tabId, completedUrl);
+    if (guard) {
+      await injectRuntimeGuardIntoTab(details.tabId, guard);
     }
 
     // Lite Auto-Guard post-load DOM scan upgrade (only if URL-only Lite report was UNVERIFIED/SUSPICIOUS)
@@ -771,7 +969,16 @@ if (chrome.webNavigation?.onCompleted?.addListener) {
     const autoGuardEnabled = Boolean(localCompletedData.autoGuardEnabled);
     if (!autoGuardEnabled) return;
 
-    if (tabAllowedOnceUrls[tabKey] === completedUrl) {
+    const {
+      tabAllowedOnceUrls = {},
+      tabReports = {}
+    } = await chrome.storage.session.get(["tabAllowedOnceUrls", "tabReports"]);
+
+    const allowedOnceUrl = tabAllowedOnceUrls[tabKey] || "";
+    if (
+      allowedOnceUrl &&
+      (allowedOnceUrl === completedUrl || hasSameRegistrableDomain(allowedOnceUrl, completedUrl))
+    ) {
       return;
     }
 
