@@ -363,6 +363,37 @@ class UrlCheckerHTTPRequestHandler(BaseHTTPRequestHandler):
             return None
         return payload
 
+    def _handle_unshorten_post(self) -> None:
+        payload = self._read_json_body(16 * 1024)
+        if payload is None:
+            return
+        url_val = str(payload.get("url", "")).strip()
+        if not url_val or len(url_val) > 4096:
+            self._send_json(422, {"detail": "Поле 'url' обязательно и не должно превышать 4096 символов."})
+            return
+
+        if not SCAN_SEMAPHORE.acquire(blocking=False):
+            metrics_registry.record_rate_limit()
+            self._send_json(
+                429,
+                {"detail": "Превышен лимит одновременных запросов. Повторите попытку через несколько секунд."},
+            )
+            return
+
+        try:
+            protect_one_time = bool(payload.get("protect_one_time", True))
+            result = run_async_task(
+                default_scanner_service.unshorten_url(url_val, protect_one_time=protect_one_time),
+                timeout=10.0,
+            )
+            self._send_json(200, result)
+        except TimeoutError:
+            self._send_json(504, {"detail": "Превышено время ожидания раскрытия ссылки."})
+        except Exception:
+            self._send_json(500, {"detail": "Внутренняя ошибка при раскрытии короткой ссылки."})
+        finally:
+            SCAN_SEMAPHORE.release()
+
     def _handle_user_rules_save(self) -> None:
         payload = self._read_json_body(MAX_IMPORT_BYTES)
         if payload is None:
@@ -411,6 +442,10 @@ class UrlCheckerHTTPRequestHandler(BaseHTTPRequestHandler):
 
         if parsed.path == "/api/v1/scan":
             self._handle_scan_post()
+            return
+
+        if parsed.path == "/api/v1/unshorten":
+            self._handle_unshorten_post()
             return
 
         if parsed.path == "/api/v1/user-rules":

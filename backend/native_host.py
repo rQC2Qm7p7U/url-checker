@@ -145,6 +145,21 @@ async def handle_native_request(msg: dict[str, Any]) -> dict[str, Any]:
         if action == "export_user_rules":
             return {"id": req_id, "ok": True, "data": default_scanner_service.export_user_rules()}
 
+        if action == "unshorten_url":
+            url_val = str(payload.get("url", "")).strip()
+            if not url_val or len(url_val) > 4096:
+                return {
+                    "id": req_id,
+                    "ok": False,
+                    "error": "Поле 'url' обязательно и не должно превышать 4096 символов.",
+                }
+            protect_one_time = bool(payload.get("protect_one_time", True))
+            data = await asyncio.wait_for(
+                default_scanner_service.unshorten_url(url_val, protect_one_time=protect_one_time),
+                timeout=10.0,
+            )
+            return {"id": req_id, "ok": True, "data": data}
+
         if action == "get_scan":
             scan_id = str(payload.get("scan_id", "")).strip()
             if not scan_id:

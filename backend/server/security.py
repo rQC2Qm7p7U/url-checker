@@ -305,6 +305,7 @@ def verify_api_request_security(
 
     protected_api = (
         path == "/api/v1/scan"
+        or path == "/api/v1/unshorten"
         or path == "/api/v1/history"
         or path == "/api/v1/metrics"
         or path == "/api/v1/auth/rotate-token"

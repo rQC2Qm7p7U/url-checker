@@ -1127,6 +1127,262 @@ class TestSecurityAndTransport(unittest.TestCase):
                 self.assertTrue(rpc_exp["ok"])
                 self.assertEqual(rpc_exp["data"]["custom_brands"], {"acme": ["acme.org"]})
 
+    def test_safe_unshorten_3xx_zero_bytes_tco_meta_refresh_ssrf_and_http_semaphore(self) -> None:
+        import io
+        import json
+        import urllib.parse
+        from backend.app_service import default_scanner_service
+        from backend.fetcher import MAX_UNSHORTEN_META_REFRESH_BYTES, _sync_unshorten_hop
+        from backend.native_host import handle_native_request
+        from backend.scanner.engine import MAX_CONCURRENT_SCANS, SCAN_SEMAPHORE
+        from backend.server.http_server import UrlCheckerHTTPRequestHandler
+        from backend.server.security import get_api_token
+        from backend.user_rules import UserRulesStore
+
+        # 1) Direct socket/response verification of _sync_unshorten_hop:
+        #    - 302 reads 0 bytes (resp.read never called)
+        #    - 200 on non-shortener (max_peek_bytes=0) reads 0 bytes
+        #    - 200 text/html on t.co (max_peek_bytes=4096) reads <= 4096 bytes and closes connection
+        class _FakeHTTPResp:
+            def __init__(self, status: int, headers: list[tuple[str, str]], payload: bytes) -> None:
+                self.status = status
+                self._headers = headers
+                self._payload = payload
+                self.read_calls: list[int] = []
+
+            def getheaders(self):
+                return self._headers
+
+            def read(self, amt: int = -1) -> bytes:
+                self.read_calls.append(amt)
+                return self._payload[:amt] if amt >= 0 else self._payload
+
+        class _FakeHTTPConn:
+            def __init__(self, resp: _FakeHTTPResp) -> None:
+                self._resp = resp
+                self.closed = False
+
+            def request(self, method: str, path: str, headers=None) -> None:
+                return
+
+            def getresponse(self) -> _FakeHTTPResp:
+                return self._resp
+
+            def close(self) -> None:
+                self.closed = True
+
+        parsed_bitly = urllib.parse.urlsplit("http://bit.ly/abc")
+        resp_302 = _FakeHTTPResp(302, [("Location", "https://t.co/xyz")], b"IGNORED_BODY" * 500)
+        conn_302 = _FakeHTTPConn(resp_302)
+        with patch("backend.fetcher.http.client.HTTPConnection", return_value=conn_302):
+            st, hdrs, body, ip = _sync_unshorten_hop(
+                "http://bit.ly/abc",
+                max_peek_bytes=MAX_UNSHORTEN_META_REFRESH_BYTES,
+                pre_resolved=(parsed_bitly, "93.184.216.34"),
+            )
+        self.assertEqual(st, 302)
+        self.assertEqual(body, b"")
+        self.assertEqual(resp_302.read_calls, [])
+        self.assertTrue(conn_302.closed)
+
+        parsed_dest = urllib.parse.urlsplit("http://github.com/org/repo")
+        resp_200_dest = _FakeHTTPResp(200, [("Content-Type", "text/html")], b"<html>big page</html>" * 1000)
+        conn_200_dest = _FakeHTTPConn(resp_200_dest)
+        with patch("backend.fetcher.http.client.HTTPConnection", return_value=conn_200_dest):
+            st2, _, body2, _ = _sync_unshorten_hop(
+                "http://github.com/org/repo",
+                max_peek_bytes=0,
+                pre_resolved=(parsed_dest, "140.82.121.4"),
+            )
+        self.assertEqual(st2, 200)
+        self.assertEqual(body2, b"")
+        self.assertEqual(resp_200_dest.read_calls, [])
+        self.assertTrue(conn_200_dest.closed)
+
+        tco_html = (
+            b"<noscript><META http-equiv=\"refresh\" content=\"0;URL=https://github.com/torvalds/linux\"></noscript>"
+            + b"X" * 32768
+        )
+        parsed_tco = urllib.parse.urlsplit("http://t.co/xyz")
+        resp_tco = _FakeHTTPResp(200, [("Content-Type", "text/html; charset=utf-8")], tco_html)
+        conn_tco = _FakeHTTPConn(resp_tco)
+        with patch("backend.fetcher.http.client.HTTPConnection", return_value=conn_tco):
+            st3, _, body3, _ = _sync_unshorten_hop(
+                "http://t.co/xyz",
+                max_peek_bytes=MAX_UNSHORTEN_META_REFRESH_BYTES,
+                pre_resolved=(parsed_tco, "104.244.42.1"),
+            )
+        self.assertEqual(st3, 200)
+        self.assertLessEqual(len(body3), 4096)
+        self.assertEqual(resp_tco.read_calls, [4096])
+        self.assertTrue(conn_tco.closed)
+
+        # 2) End-to-end chain: 302 (bit.ly) -> 301 (tinyurl.com) -> 200 meta-refresh (t.co) -> final URL
+        async def _fake_resolve(url_str: str, timeout: float = 2.5):
+            # Keep real SSRF validation on internal IPs while mocking public DNS
+            parsed = urllib.parse.urlsplit(url_str)
+            host = (parsed.hostname or "").lower()
+            if host in {"127.0.0.1", "169.254.169.254", "localhost"} or host.startswith("192.168."):
+                return validate_and_resolve_url(url_str)
+            return parsed, "93.184.216.34"
+
+        fetched_hops: list[tuple[str, int]] = []
+
+        def _chain_hop_fetcher(url_str: str, peek_limit: int, _timeout: float):
+            fetched_hops.append((url_str, peek_limit))
+            if url_str == "https://bit.ly/step1":
+                return 302, {"location": "https://tinyurl.com/step2"}, b""
+            if url_str == "https://tinyurl.com/step2":
+                return 301, {"location": "https://t.co/step3"}, b""
+            if url_str == "https://t.co/step3":
+                return (
+                    200,
+                    {"content-type": "text/html; charset=utf-8"},
+                    b'<head><meta content="0; url=https://paypa1-security.xyz/login" http-equiv="refresh"></head>',
+                )
+            return 200, {"content-type": "text/html"}, b""
+
+        with tempfile.TemporaryDirectory() as tmpdir:
+            isolated_rules = UserRulesStore(file_path=Path(tmpdir) / "rules.json")
+            with patch("backend.fetcher.async_validate_and_resolve_url", side_effect=_fake_resolve), patch(
+                "backend.app_service.user_rules", isolated_rules
+            ):
+                res_chain = asyncio.run(
+                    default_scanner_service.unshorten_url(
+                        "https://bit.ly/step1",
+                        hop_fetcher=_chain_hop_fetcher,
+                    )
+                )
+                self.assertEqual(res_chain["final_url"], "https://paypa1-security.xyz/login")
+                self.assertEqual(res_chain["hops_count"], 3)
+                self.assertIn(res_chain["verdict"], ("SUSPICIOUS", "DANGEROUS", "CRITICAL"))
+                # Destination non-shortener hop has peek_limit == 0 (0 bytes read!)
+                self.assertEqual(fetched_hops[-1], ("https://paypa1-security.xyz/login", 0))
+
+                # 3) SSRF block on 302 redirect to 127.0.0.1 AND on t.co meta-refresh to 169.254.169.254
+                res_ssrf_302 = asyncio.run(
+                    default_scanner_service.unshorten_url(
+                        "https://bit.ly/ssrf302",
+                        hop_fetcher=lambda u, _p, _t: (302, {"location": "http://127.0.0.1/admin"}, b""),
+                    )
+                )
+                self.assertTrue(res_ssrf_302["ssrf_blocked"])
+                self.assertEqual(res_ssrf_302["verdict"], "CRITICAL")
+                self.assertTrue(
+                    any(f["id"] == "NET_SSRF_REDIRECT_BLOCKED" for f in res_ssrf_302["findings"])
+                )
+
+                res_ssrf_meta = asyncio.run(
+                    default_scanner_service.unshorten_url(
+                        "https://t.co/ssrfmeta",
+                        hop_fetcher=lambda u, _p, _t: (
+                            200,
+                            {"content-type": "text/html"},
+                            b'<meta http-equiv="refresh" content="0;url=http://169.254.169.254/latest/meta-data/">',
+                        ),
+                    )
+                )
+                self.assertTrue(res_ssrf_meta["ssrf_blocked"])
+                self.assertEqual(res_ssrf_meta["verdict"], "CRITICAL")
+
+                # 4) Hidden magic-link behind shortener stops BEFORE hitting the magic-link
+                magic_calls: list[str] = []
+
+                def _magic_hop(u: str, _p: int, _t: float):
+                    magic_calls.append(u)
+                    return 301, {"location": "https://service.org/magic-link?token=one-time-123"}, b""
+
+                res_magic = asyncio.run(
+                    default_scanner_service.unshorten_url("https://bit.ly/magic1", hop_fetcher=_magic_hop)
+                )
+                self.assertEqual(res_magic["final_url"], "https://service.org/magic-link?token=one-time-123")
+                self.assertTrue(res_magic["one_time_protected"])
+                self.assertEqual(magic_calls, ["https://bit.ly/magic1"])
+
+                # 5) HTTP POST /api/v1/unshorten auth, CORS, SCAN_SEMAPHORE + Native Host RPC
+                class _DummyHandler(UrlCheckerHTTPRequestHandler):
+                    def __init__(self, path: str, headers_dict: dict[str, str], body: bytes = b"") -> None:
+                        self.path = path
+                        self.headers = headers_dict  # type: ignore[assignment]
+                        self.client_address = ("127.0.0.1", 55556)
+                        self.sent_status = 0
+                        self.sent_headers: dict[str, str] = {}
+                        self.rfile = io.BytesIO(body)
+                        self.wfile = io.BytesIO()
+
+                    def send_response(self, code: int, message=None) -> None:
+                        self.sent_status = code
+
+                    def send_header(self, keyword: str, value: str) -> None:
+                        self.sent_headers[keyword.lower()] = value
+
+                    def end_headers(self) -> None:
+                        return
+
+                token = get_api_token()
+                req_body = json.dumps({"url": "https://bit.ly/magic?token=abc"}).encode("utf-8")
+
+                # Missing auth -> 401/403
+                h_no_auth = _DummyHandler(
+                    "/api/v1/unshorten",
+                    {"Host": "127.0.0.1:8000", "Content-Length": str(len(req_body))},
+                    body=req_body,
+                )
+                h_no_auth.do_POST()
+                self.assertIn(h_no_auth.sent_status, (401, 403))
+
+                # Evil Origin -> 403
+                h_evil_cors = _DummyHandler(
+                    "/api/v1/unshorten",
+                    {
+                        "Host": "127.0.0.1:8000",
+                        "Origin": "https://evil.example",
+                        "Sec-Fetch-Site": "cross-site",
+                        "X-Scanner-Token": token,
+                        "Content-Length": str(len(req_body)),
+                    },
+                    body=req_body,
+                )
+                h_evil_cors.do_POST()
+                self.assertEqual(h_evil_cors.sent_status, 403)
+
+                auth_hdrs = {
+                    "Host": "127.0.0.1:8000",
+                    "Origin": "http://127.0.0.1:8000",
+                    "Sec-Fetch-Site": "same-origin",
+                    "X-Scanner-Token": token,
+                    "Content-Length": str(len(req_body)),
+                }
+
+                # Exhaust SCAN_SEMAPHORE -> 429
+                acquired = 0
+                try:
+                    for _ in range(MAX_CONCURRENT_SCANS):
+                        if SCAN_SEMAPHORE.acquire(blocking=False):
+                            acquired += 1
+                    h_busy = _DummyHandler("/api/v1/unshorten", auth_hdrs, body=req_body)
+                    h_busy.do_POST()
+                    self.assertEqual(h_busy.sent_status, 429)
+                finally:
+                    for _ in range(acquired):
+                        SCAN_SEMAPHORE.release()
+
+                # Valid authorized POST -> 200 + one_time_protected
+                h_ok = _DummyHandler("/api/v1/unshorten", auth_hdrs, body=req_body)
+                h_ok.do_POST()
+                self.assertEqual(h_ok.sent_status, 200)
+                ok_json = json.loads(h_ok.wfile.getvalue().decode("utf-8"))
+                self.assertTrue(ok_json["one_time_protected"])
+
+                # Native Host RPC action == "unshorten_url"
+                rpc_unsh = asyncio.run(
+                    handle_native_request(
+                        {"id": "unsh-1", "action": "unshorten_url", "payload": {"url": "https://bit.ly/x?token=1"}}
+                    )
+                )
+                self.assertTrue(rpc_unsh["ok"])
+                self.assertTrue(rpc_unsh["data"]["one_time_protected"])
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -841,3 +841,282 @@ async def _extract_and_fetch_scripts_async(
                 result.external_scripts_content.append(content)
 
     return result
+
+
+MAX_UNSHORTEN_REDIRECTS = 6
+UNSHORTEN_HOP_TIMEOUT_SECONDS = 4.0
+MAX_UNSHORTEN_META_REFRESH_BYTES = 4096
+
+KNOWN_SHORTENER_HOSTS: frozenset[str] = frozenset(
+    {
+        "bit.ly",
+        "bitly.com",
+        "tinyurl.com",
+        "t.co",
+        "goo.gl",
+        "cutt.ly",
+        "is.gd",
+        "v.gd",
+        "rb.gy",
+        "shorturl.at",
+        "rebrand.ly",
+        "clck.ru",
+        "vk.cc",
+        "ow.ly",
+        "buff.ly",
+        "lnkd.in",
+        "s.id",
+        "tiny.cc",
+        "short.io",
+        "bl.ink",
+        "t.ly",
+        "youtu.be",
+        "amzn.to",
+        "fb.me",
+    }
+)
+
+_META_TAG_RE = re.compile(r"<meta\b[^>]*>", re.IGNORECASE)
+_HTML_ATTR_RE = re.compile(
+    r"""([a-zA-Z_:][-a-zA-Z0-9_:.]*)\s*=\s*(?:"([^"]*)"|'([^']*)'|([^\s"'=<>`]+))"""
+)
+_META_REFRESH_URL_RE = re.compile(
+    r"""^\s*\d+(?:\.\d+)?\s*[;,]\s*(?:url\s*=\s*)?['"]?([^'">\r\n]+)['"]?\s*$""",
+    re.IGNORECASE,
+)
+
+
+@dataclass
+class UnshortenResult:
+    target_url: str
+    final_url: str
+    redirect_chain: list[str] = field(default_factory=list)
+    hops_count: int = 0
+    status_code: Optional[int] = None
+    ssrf_blocked: bool = False
+    ssrf_blocked_url: Optional[str] = None
+    one_time_protected: bool = False
+    error: Optional[str] = None
+
+
+def is_known_shortener_host(hostname: str) -> bool:
+    h = (hostname or "").strip().lower().rstrip(".")
+    if not h:
+        return False
+    if h in KNOWN_SHORTENER_HOSTS:
+        return True
+    return any(h.endswith("." + sh) for sh in KNOWN_SHORTENER_HOSTS)
+
+
+def extract_meta_refresh_url(html_snippet: str, base_url: str) -> Optional[str]:
+    """
+    Извлекает целевой URL из <meta http-equiv="refresh" content="0;url=..."> (включая внутри <noscript>,
+    как на t.co) на основе ограниченного фрагмента <= 4 КБ без выполнения JS.
+    """
+    if not html_snippet:
+        return None
+    import html as _html
+
+    snippet = html_snippet[: MAX_UNSHORTEN_META_REFRESH_BYTES * 2]
+    for tag_match in _META_TAG_RE.finditer(snippet):
+        attrs: dict[str, str] = {}
+        for attr_match in _HTML_ATTR_RE.finditer(tag_match.group(0)):
+            key = attr_match.group(1).lower()
+            val = (
+                attr_match.group(2)
+                if attr_match.group(2) is not None
+                else attr_match.group(3)
+                if attr_match.group(3) is not None
+                else attr_match.group(4) or ""
+            )
+            attrs[key] = _html.unescape(val).strip()
+
+        if attrs.get("http-equiv", "").lower() != "refresh":
+            continue
+        content_val = attrs.get("content", "")
+        if not content_val:
+            continue
+        m_url = _META_REFRESH_URL_RE.match(content_val)
+        if not m_url:
+            continue
+        raw_target = m_url.group(1).strip().strip("'\"")
+        if not raw_target:
+            continue
+        resolved = urllib.parse.urljoin(base_url, raw_target)
+        scheme = (urllib.parse.urlsplit(resolved).scheme or "").lower()
+        if scheme in {"http", "https"}:
+            return resolved
+    return None
+
+
+def _sync_unshorten_hop(
+    url: str,
+    max_peek_bytes: int = 0,
+    timeout: float = UNSHORTEN_HOP_TIMEOUT_SECONDS,
+    pre_resolved: Optional[tuple[urllib.parse.SplitResult, str]] = None,
+) -> tuple[int, dict[str, str], bytes, str]:
+    """
+    Выполняет один хоп безопасного раскрытия сокращателя с IP-pinning:
+    - На 301/302/303/307/308 и любых не-HTML ответах читает ровно 0 байт тела;
+    - На 200 text/html у известного сокращателя (max_peek_bytes > 0) читает не более 4096 байт
+      для извлечения <meta http-equiv="refresh">.
+    """
+    if pre_resolved is not None:
+        parsed, verified_ip = pre_resolved
+    else:
+        parsed, verified_ip = validate_and_resolve_url(url)
+
+    scheme = parsed.scheme.lower()
+    hostname = parsed.hostname or ""
+    port = parsed.port or (443 if scheme == "https" else 80)
+    path = parsed.path or "/"
+    if parsed.query:
+        path = f"{path}?{parsed.query}"
+
+    headers = {
+        **BROWSER_HEADERS,
+        "Host": hostname if parsed.port is None else f"{hostname}:{port}",
+    }
+
+    if scheme == "https":
+        conn, _, _, _, _ = _open_https_connection(verified_ip, hostname, port, timeout)
+    else:
+        conn = http.client.HTTPConnection(verified_ip, port, timeout=timeout)
+
+    try:
+        conn.request("GET", path, headers=headers)
+        resp = conn.getresponse()
+        status = resp.status
+        resp_headers = {k.lower(): v for k, v in resp.getheaders()}
+
+        if status in {301, 302, 303, 307, 308} or max_peek_bytes <= 0 or status != 200:
+            return status, resp_headers, b"", verified_ip
+
+        ct = resp_headers.get("content-type", "")
+        cd = resp_headers.get("content-disposition", "")
+        mime_base = ct.split(";")[0].strip().lower()
+        if mime_base not in {"text/html", "application/xhtml+xml"} or detect_direct_binary_malware(url, ct, cd):
+            return status, resp_headers, b"", verified_ip
+
+        bounded_peek = min(max_peek_bytes, MAX_UNSHORTEN_META_REFRESH_BYTES)
+        raw_chunk = resp.read(bounded_peek)
+        return status, resp_headers, raw_chunk[:bounded_peek], verified_ip
+    finally:
+        conn.close()
+
+
+async def unshorten_url(
+    target_url: str,
+    *,
+    max_redirects: int = MAX_UNSHORTEN_REDIRECTS,
+    hop_timeout: float = UNSHORTEN_HOP_TIMEOUT_SECONDS,
+    protect_one_time: bool = True,
+    hop_fetcher=None,
+) -> UnshortenResult:
+    """
+    Безопасно раскрывает цепочку редиректов сокращённой ссылки (HTTP 3xx + <= 4 КБ meta-refresh для t.co)
+    с полной проверкой каждого хопа через async_validate_and_resolve_url (SSRF IP-pinning).
+    """
+    clean_url = (target_url or "").strip()
+    res = UnshortenResult(
+        target_url=clean_url,
+        final_url=clean_url,
+        redirect_chain=[clean_url] if clean_url else [],
+    )
+    if not clean_url:
+        res.error = "Пустой URL"
+        return res
+
+    if protect_one_time and is_one_time_or_sensitive_url(clean_url):
+        res.one_time_protected = True
+        return res
+
+    current_url = clean_url
+    bounded_redirects = max(1, min(MAX_UNSHORTEN_REDIRECTS, int(max_redirects)))
+    dns_timeout = min(DNS_TIMEOUT_SECONDS, hop_timeout)
+
+    try:
+        resolved_hop = await async_validate_and_resolve_url(current_url, timeout=dns_timeout)
+    except SSRFBlockedError as exc:
+        res.ssrf_blocked = True
+        res.ssrf_blocked_url = current_url
+        res.redirect_chain.append(f"[BLOCKED SSRF] {current_url}")
+        res.error = str(exc)
+        return res
+    except Exception as exc:
+        res.error = f"Ошибка проверки URL: {exc}"
+        return res
+
+    try:
+        for hop_idx in range(bounded_redirects + 1):
+            cur_host = (resolved_hop[0].hostname or "").lower().rstrip(".")
+            peek_limit = MAX_UNSHORTEN_META_REFRESH_BYTES if is_known_shortener_host(cur_host) else 0
+
+            if hop_fetcher is not None:
+                hop_out = await asyncio.to_thread(hop_fetcher, current_url, peek_limit, hop_timeout)
+                status, resp_headers, raw_body = hop_out[0], hop_out[1], hop_out[2]
+                if peek_limit <= 0 or status in {301, 302, 303, 307, 308}:
+                    raw_body = b""
+                else:
+                    raw_body = bytes(raw_body or b"")[:MAX_UNSHORTEN_META_REFRESH_BYTES]
+            else:
+                status, resp_headers, raw_body, _verified_ip = await asyncio.to_thread(
+                    _sync_unshorten_hop,
+                    current_url,
+                    peek_limit,
+                    hop_timeout,
+                    resolved_hop,
+                )
+
+            res.status_code = status
+            next_url: Optional[str] = None
+
+            if status in {301, 302, 303, 307, 308}:
+                loc = (resp_headers.get("location") or "").strip()
+                if not loc:
+                    break
+                next_url = urllib.parse.urljoin(current_url, loc)
+            elif status == 200 and peek_limit > 0 and raw_body:
+                ct = resp_headers.get("content-type", "")
+                mime_base = ct.split(";")[0].strip().lower()
+                if mime_base in {"text/html", "application/xhtml+xml"}:
+                    snippet = decode_http_body(
+                        raw_body,
+                        ct,
+                        resp_headers.get("content-encoding", ""),
+                        MAX_UNSHORTEN_META_REFRESH_BYTES,
+                    )
+                    next_url = extract_meta_refresh_url(snippet, current_url)
+
+            if not next_url or next_url == current_url:
+                break
+
+            if hop_idx >= bounded_redirects:
+                res.error = f"Превышен лимит переходов ({bounded_redirects})"
+                break
+
+            try:
+                resolved_hop = await async_validate_and_resolve_url(next_url, timeout=dns_timeout)
+            except SSRFBlockedError as redir_exc:
+                res.ssrf_blocked = True
+                res.ssrf_blocked_url = next_url
+                res.redirect_chain.append(f"[BLOCKED SSRF] {next_url}")
+                res.error = f"Редирект с '{current_url}' на внутренний адрес '{next_url}' заблокирован: {redir_exc}"
+                return res
+
+            current_url = next_url
+            res.final_url = current_url
+            res.hops_count += 1
+            if current_url not in res.redirect_chain:
+                res.redirect_chain.append(current_url)
+
+            if protect_one_time and is_one_time_or_sensitive_url(current_url):
+                res.one_time_protected = True
+                break
+    except SSRFBlockedError as ssrf_exc:
+        res.ssrf_blocked = True
+        res.error = str(ssrf_exc)
+    except Exception as exc:
+        res.error = f"Ошибка сетевого соединения: {exc}"
+
+    return res
