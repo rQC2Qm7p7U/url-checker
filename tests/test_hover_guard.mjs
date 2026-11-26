@@ -473,3 +473,60 @@ test("hover_guard.js: closed Shadow DOM tooltip, 180ms debounce, Tier-2 unshorte
   assert.equal(ctrl.isTooltipVisible(), false);
   assert.equal(ctrl.getActiveAnchor(), null);
 });
+
+test("inspectHoveredLink: unwraps Gmail & Outlook SafeLinks around OAuth Illicit Consent without losing nested params", () => {
+  const maliciousMsOauth =
+    "https://login.microsoftonline.com/common/oauth2/v2.0/authorize" +
+    "?client_id=11111111-2222-3333-4444-555555555555" +
+    "&response_type=code" +
+    "&scope=openid+00000003-0000-0000-c000-000000000000%2FMail.ReadWrite" +
+    "&redirect_uri=https%3A%2F%2Fevil-stealer.workers.dev%2Foauth%2Fcb" +
+    "&login_hint=cfo%40company.example";
+
+  // 1) Gmail redirector wrapper
+  const gmailHref =
+    "https://www.google.com/url?q=" + encodeURIComponent(maliciousMsOauth) + "&sa=D&source=gmail";
+  const gmailRes = inspect({
+    href: gmailHref,
+    visibleText: "Sign in with Microsoft 365",
+    pageHost: "mail.google.com"
+  });
+  assert.equal(gmailRes.was_unwrapped, true);
+  assert.equal(gmailRes.verdict, "CRITICAL");
+  assert.equal(gmailRes.risk_score, 80);
+  assert.equal(gmailRes.shouldShowTooltip, true);
+  assert.ok(gmailRes.findings.some((f) => f.id === "URL_OAUTH_ILLICIT_CONSENT"));
+  const ev = gmailRes.findings.find((f) => f.id === "URL_OAUTH_ILLICIT_CONSENT").evidence;
+  assert.equal(ev.includes("cfo@company.example"), false);
+  assert.ok(ev.includes("[REDACTED]"));
+
+  // 2) Outlook SafeLinks wrapper
+  const safeLinksHref =
+    "https://eur01.safelinks.protection.outlook.com/?url=" +
+    encodeURIComponent(maliciousMsOauth) +
+    "&data=05%7C02";
+  const slRes = inspect({
+    href: safeLinksHref,
+    visibleText: "Review shared document",
+    pageHost: "outlook.office.com"
+  });
+  assert.equal(slRes.was_unwrapped, true);
+  assert.equal(slRes.verdict, "CRITICAL");
+  assert.equal(slRes.shouldShowTooltip, true);
+  assert.ok(slRes.findings.some((f) => f.id === "URL_OAUTH_ILLICIT_CONSENT"));
+
+  // 3) Legitimate "Sign in with Google" & Calendly OAuth links stay silent (shouldShowTooltip: false)
+  const benignGoogleOidc =
+    "https://www.google.com/url?q=" +
+    encodeURIComponent(
+      "https://accounts.google.com/o/oauth2/v2/auth?client_id=123&response_type=code&scope=openid+email+profile&redirect_uri=https%3A%2F%2Fcalendly.com%2Fauth%2Fcallback"
+    );
+  const benignRes = inspect({
+    href: benignGoogleOidc,
+    visibleText: "Sign in with Google",
+    pageHost: "mail.google.com"
+  });
+  assert.equal(benignRes.verdict, "SAFE");
+  assert.equal(benignRes.risk_score, 0);
+  assert.equal(benignRes.shouldShowTooltip, false);
+});

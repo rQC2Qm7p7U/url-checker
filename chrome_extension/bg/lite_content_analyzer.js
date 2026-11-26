@@ -38,6 +38,28 @@
   const RE_SCRIPT_SRC = /<script\b[^>]*\bsrc\s*=/gi;
   const RE_TITLE_TAG = /<title\b[^>]*>([^<]{1,200})<\/title>/i;
 
+  const RE_DEVICE_LOGIN_ENDPOINT = /(?:microsoft\.com\/devicelogin|aka\.ms\/devicelogin|oauth2\/(?:v2\.0\/)?deviceauth|(?:accounts\.|www\.)?google\.com\/device|github\.com\/login\/device|device\.sso\.[a-z0-9.-]+\.amazonaws\.com)/i;
+  // Strictly case-sensitive UPPERCASE device code (NO /i flag!)
+  const RE_DEVICE_USER_CODE_UPPER = /(?<![A-Za-z0-9_-])(?:(?=[A-Z0-9-]*[A-Z])[A-Z0-9]{4}-[A-Z0-9]{4}|(?=[A-Z0-9]*[A-Z])(?=[A-Z0-9]*\d)[A-Z0-9]{8,9})(?![A-Za-z0-9_-])/g;
+  const DEVICE_CODE_STOPWORDS = new Set([
+    "OFFICE365", "WINDOWS10", "WINDOWS11", "WINDOWS95", "WINDOWS98",
+    "MICROSOFT", "AUTHENTIC", "SHAREPOINT", "LOCALHOST",
+    "ISO27001", "SHA256SUM", "SHA512SUM", "UTF8BOM0", "HTTPONLY",
+  ]);
+  const RE_DEVICE_INSTRUCTION = /(?:\b(?:enter|input|type|copy|paste|use|submit)\s+(?:the\s+|this\s+|your\s+|following\s+|one[-\s]?time\s+)?(?:(?:device|verification|activation|security|registration|user|auth(?:entication)?)\s+)?code\b|\b(?:verification|device|activation|one[-\s]?time|registration)\s+code\b|\bpaste\b|(?:введите|вставьте|скопируйте|используйте)\s+(?:этот\s+|ваш\s+|данный\s+|следующий\s+)?(?:код\b)?|\bкод\s+(?:подтверждения|устройства|активации|авторизации|проверки|доступа)\b)/gi;
+  const RE_DEVICE_API_POLL = /(?:oauth2\/(?:v2\.0\/)?devicecode|\/device\/code\b|\/login\/device\/code\b|["']user_code["']|\.user_code\b|["']device_code["']|\.device_code\b)/i;
+  const RE_DEVICE_ARTICLE_MARKERS = /(?:\bRFC\s*8628\b|\bDevice\s+Authorization\s+Grant\b|\bStorm-2372\b|\bSquarePhish\b|\bdevice\s+code\s+phishing\b|фишинг[а-я]*\s+(?:через\s+)?код[а-я]*\s+устройств)/i;
+  const RE_DEVICE_INTERACTIVE_TAG = /<(?:a|form|meta)\b[^>]*(?:microsoft\.com\/devicelogin|aka\.ms\/devicelogin|oauth2\/(?:v2\.0\/)?deviceauth|(?:accounts\.|www\.)?google\.com\/device|github\.com\/login\/device|device\.sso\.[a-z0-9.-]+\.amazonaws\.com)[^>]*>/i;
+  const RE_DEVICE_ACTION_BTN = /<button\b[^>]*>[\s\S]{0,160}<\/button>|<input\b[^>]*\btype\s*=\s*["']?(?:button|submit)["']?[^>]*>/gi;
+  const RE_DEVICE_BTN_TEXT = /\b(?:devicelogin|device|microsoft|google|github|continue|proceed|verify|authenticate|sign\s*in|log\s*in|copy|paste|code|next|далее|продолжить|войти|код|скопировать|ввести|подтвердить)\b/i;
+
+  const OFFICIAL_DEVICE_PROVIDER_DOMAINS = new Set([
+    "microsoft.com", "microsoftonline.com", "live.com", "office.com",
+    "google.com", "github.com", "apple.com", "yandex.ru", "yandex.com",
+    "vk.com", "slack.com", "discord.com", "auth0.com", "okta.com", "awsapps.com",
+  ]);
+  const RE_AWS_SSO_DEVICE_HOST = /^device\.sso\.[a-z0-9-]+\.amazonaws\.com$/i;
+
   function makeFinding(id, category, severity, scoreImpact, title, description, evidence) {
     return {
       id,
@@ -68,6 +90,120 @@
     return parts.length >= 2 ? parts.slice(-2).join(".") : parts.join(".");
   }
 
+  function detectDeviceCodePhishingLure(html, urlAnalysis) {
+    // O(N) pre-filter: immediately bail out if no device login endpoint is mentioned
+    const endpointMatch = html.match(RE_DEVICE_LOGIN_ENDPOINT);
+    if (!endpointMatch) return null;
+
+    const host = String((urlAnalysis && urlAnalysis.host) || "").toLowerCase().replace(/\.+$/, "");
+    const regDomain = (urlAnalysis && urlAnalysis.registrableDomain) || getRegDomain(host);
+    const isUgc = Boolean(urlAnalysis && urlAnalysis.isUgcOrShortener);
+    const isTrusted = Boolean(urlAnalysis && (urlAnalysis.isTrustedDomain || urlAnalysis.isIntrinsicIdpHost));
+    const isPrivateOrLocal = Boolean(urlAnalysis && urlAnalysis.isPrivateOrLocal);
+
+    if (isPrivateOrLocal) return null;
+    if (!isUgc) {
+      if (isTrusted) return null;
+      if (RE_AWS_SSO_DEVICE_HOST.test(host) || OFFICIAL_DEVICE_PROVIDER_DOMAINS.has(regDomain)) {
+        return null;
+      }
+    }
+
+    // Extract executable JS (<script> blocks + inline on*= handlers)
+    const jsParts = [];
+    const scriptBlockRe = /<script\b[^>]*>([\s\S]*?)<\/script>/gi;
+    let sm;
+    while ((sm = scriptBlockRe.exec(html)) !== null) {
+      if (sm[1]) jsParts.push(sm[1]);
+    }
+    const inlineHandlerRe = /\bon[a-z]+\s*=\s*(?:"([^"]*)"|'([^']*)'|([^\s>]+))/gi;
+    let hm;
+    while ((hm = inlineHandlerRe.exec(html)) !== null) {
+      jsParts.push(hm[1] || hm[2] || hm[3] || "");
+    }
+    const execJs = jsParts.join("\n");
+
+    const hasClipboardCopy = RE_CLICKFIX_CLIPBOARD.test(execJs);
+    const apiMatch = execJs.match(RE_DEVICE_API_POLL);
+
+    // Strip <script>, <style>, <noscript>, comments, and HTML tags to compute visibleText
+    const visibleText = html
+      .replace(/<(?:script|style|noscript)\b[^>]*>[\s\S]*?<\/(?:script|style|noscript)>/gi, " ")
+      .replace(/<!--[\s\S]*?-->/g, " ")
+      .replace(/<[^>]+>/g, " ")
+      .replace(/\s+/g, " ")
+      .trim();
+
+    let matchedCode = "";
+    const instrSpans = [];
+    RE_DEVICE_INSTRUCTION.lastIndex = 0;
+    let im;
+    while ((im = RE_DEVICE_INSTRUCTION.exec(visibleText)) !== null) {
+      instrSpans.push([im.index, im.index + im[0].length]);
+    }
+
+    if (instrSpans.length > 0) {
+      RE_DEVICE_USER_CODE_UPPER.lastIndex = 0;
+      let cm;
+      while ((cm = RE_DEVICE_USER_CODE_UPPER.exec(visibleText)) !== null) {
+        const tok = cm[0];
+        if (DEVICE_CODE_STOPWORDS.has(tok) || DEVICE_CODE_STOPWORDS.has(tok.replace(/-/g, ""))) {
+          continue;
+        }
+        const cStart = cm.index;
+        const cEnd = cStart + tok.length;
+        for (let i = 0; i < instrSpans.length; i++) {
+          const [iStart, iEnd] = instrSpans[i];
+          const dist = Math.max(0, cStart - iEnd, iStart - cEnd);
+          if (dist <= 250) {
+            matchedCode = tok;
+            break;
+          }
+        }
+        if (matchedCode) break;
+      }
+    }
+
+    if (!matchedCode && !hasClipboardCopy && !apiMatch) {
+      return null;
+    }
+
+    // Check interactive transition to prevent Text Stuffing bypass
+    let hasInteractiveTransition =
+      RE_DEVICE_INTERACTIVE_TAG.test(html) || RE_DEVICE_LOGIN_ENDPOINT.test(execJs);
+    if (!hasInteractiveTransition) {
+      const btnMatches = html.match(RE_DEVICE_ACTION_BTN) || [];
+      for (const btnHtml of btnMatches) {
+        if (RE_DEVICE_BTN_TEXT.test(btnHtml)) {
+          hasInteractiveTransition = true;
+          break;
+        }
+      }
+    }
+
+    if (!hasClipboardCopy && !apiMatch && !hasInteractiveTransition) {
+      const isRawIp = /^(?:\d{1,3}\.){3}\d{1,3}$/.test(host) || host.includes(":");
+      if (!isRawIp && visibleText.length > 2500 && RE_DEVICE_ARTICLE_MARKERS.test(visibleText)) {
+        return null;
+      }
+    }
+
+    const ev = [`endpoint=${endpointMatch[0]}`];
+    if (matchedCode) ev.push(`user_code=${matchedCode}`);
+    if (hasClipboardCopy) ev.push("clipboard_copy=true");
+    if (apiMatch) ev.push(`api=${apiMatch[0].slice(0, 32)}`);
+
+    return makeFinding(
+      "DOM_DEVICE_CODE_PHISHING_LURE",
+      "phishing",
+      "critical",
+      80,
+      "Атака Device Code Phishing (приманка с кодом активации устройства)",
+      `Страница на стороннем домене выдаёт код авторизации устройства и направляет на официальный портал (${endpointMatch[0]}) для перехвата OAuth-сессии.`,
+      ev.join(" | ")
+    );
+  }
+
   function analyzeContent(renderedHtml, urlAnalysis, brandsConfig) {
     const domStats = {
       forms_count: 0,
@@ -88,7 +224,7 @@
       ? renderedHtml.slice(0, MAX_HTML_CHARS)
       : renderedHtml;
 
-    const isTrusted = Boolean(urlAnalysis && urlAnalysis.isTrustedDomain);
+    const isTrusted = Boolean(urlAnalysis && (urlAnalysis.isTrustedDomain || urlAnalysis.isIntrinsicIdpHost));
     const isPrivateOrLocal = Boolean(urlAnalysis && urlAnalysis.isPrivateOrLocal);
     const pageUrl = (urlAnalysis && urlAnalysis.normalizedUrl) || "";
     const pageRegDomain = (urlAnalysis && urlAnalysis.registrableDomain) || "";
@@ -251,6 +387,12 @@
           )
         );
       }
+    }
+
+    // 3.5. Device Code Phishing (Storm-2372 / SquarePhish)
+    const deviceCodeFinding = detectDeviceCodePhishingLure(html, urlAnalysis);
+    if (deviceCodeFinding) {
+      findings.push(deviceCodeFinding);
     }
 
     // 4. Browser-in-the-Browser (BitB)

@@ -958,7 +958,13 @@ async function applyAutoGuardAction(tabId, targetUrl, report) {
   if (action === "hard_block" || action === "soft_warn") {
     const warningId = await createWarningEntry(targetUrl, report, action);
     if (action === "hard_block") {
-      await registerSyncBlockRule(targetUrl);
+      const onlyQueryScopedOauthThreat =
+        Array.isArray(report?.findings) &&
+        report.findings.length > 0 &&
+        report.findings.every((f) => String(f?.id || "").startsWith("URL_OAUTH_"));
+      if (!onlyQueryScopedOauthThreat) {
+        await registerSyncBlockRule(targetUrl);
+      }
     }
 
     const { tabLatestNavUrl: latestMap = {} } = await chrome.storage.session.get("tabLatestNavUrl");

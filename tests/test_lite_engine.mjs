@@ -221,3 +221,168 @@ test("performance: 1.5 MB HTML is scanned in under 50 ms without ReDoS", () => {
   assert.equal(report.engine_mode, "lite");
   assert.ok(elapsed < 50, `Expected < 50 ms on 1.5 MB HTML, took ${elapsed.toFixed(2)} ms`);
 });
+
+test("OAuth Illicit Consent Grant: MS GUID scope, Google continue=, Chained Open Redirect, and PII masking", () => {
+  assert.ok(engine.LITE_HIGH_CONFIDENCE_IDS.has("URL_OAUTH_ILLICIT_CONSENT"));
+  assert.ok(engine.LITE_HIGH_CONFIDENCE_IDS.has("DOM_DEVICE_CODE_PHISHING_LURE"));
+
+  // 1) MS Graph GUID scope + workers.dev redirect_uri + login_hint PII masking
+  const msUrl =
+    "https://login.microsoftonline.com/common/oauth2/v2.0/authorize" +
+    "?client_id=11111111-2222-3333-4444-555555555555" +
+    "&response_type=code" +
+    "&redirect_uri=https%3A%2F%2Fevil-collector.workers.dev%2Fcallback" +
+    "&scope=openid+00000003-0000-0000-c000-000000000000%2FMail%2EReadWrite" +
+    "&login_hint=victim.user%40corp-example.com&state=sec_state_1&nonce=sec_nonce_2";
+
+  const msRep = engine.scan({ url: msUrl });
+  assert.equal(msRep.verdict, "CRITICAL");
+  assert.equal(msRep.risk_score, 80);
+  assert.equal(msRep.recommended_action, "hard_block");
+  assert.equal(msRep.network.is_trusted_domain, false);
+  assert.ok(findingIds(msRep).has("URL_OAUTH_ILLICIT_CONSENT"));
+  assert.equal(findingIds(msRep).has("URL_OPEN_REDIRECT_PARAM"), false);
+  const oauthFinding = msRep.findings.find((f) => f.id === "URL_OAUTH_ILLICIT_CONSENT");
+  assert.equal(oauthFinding.evidence.includes("victim.user"), false);
+  assert.equal(oauthFinding.evidence.includes("sec_state_1"), false);
+  assert.ok(oauthFinding.evidence.includes("[REDACTED]"));
+
+  // 2) Google 302 -> /v3/signin/identifier?continue=<encoded_authorize>
+  const innerGoogle =
+    "https://accounts.google.com/o/oauth2/v2/auth" +
+    "?client_id=123.apps.googleusercontent.com&response_type=code" +
+    "&scope=https%3A%2F%2Fmail.google.com%2F" +
+    "&redirect_uri=https%3A%2F%2Fsteal.trycloudflare.com%2Fcb";
+  const googleContinue =
+    "https://accounts.google.com/v3/signin/identifier?continue=" + encodeURIComponent(innerGoogle);
+  const gRep = engine.scan({ url: googleContinue });
+  assert.equal(gRep.verdict, "CRITICAL");
+  assert.equal(gRep.recommended_action, "hard_block");
+  assert.ok(findingIds(gRep).has("URL_OAUTH_ILLICIT_CONSENT"));
+
+  // 3) Chained Open Redirect inside trusted redirect_uri -> forced Tier A CRITICAL
+  const chainedRedir = "https://www.google.com/url?q=https%3A%2F%2Fevil-drop.xyz%2Fcollect";
+  const chainedOauth =
+    "https://accounts.google.com/o/oauth2/v2/auth" +
+    "?client_id=123.apps.googleusercontent.com&response_type=code" +
+    "&scope=https%3A%2F%2Fwww.googleapis.com%2Fauth%2Fdrive" +
+    "&redirect_uri=" + encodeURIComponent(chainedRedir);
+  const chRep = engine.scan({ url: chainedOauth });
+  assert.equal(chRep.verdict, "CRITICAL");
+  assert.equal(chRep.recommended_action, "hard_block");
+  assert.ok(findingIds(chRep).has("URL_OAUTH_ILLICIT_CONSENT"));
+});
+
+test("OAuth Lite calibration: soft_warn vs runtime_guard and 0 FP on OIDC & reputable SaaS (Notion, Calendly, Zoom)", () => {
+  // Critical mail scope on unverified HTTPS -> +55 DANGEROUS (soft_warn)
+  const critMailUnverified = engine.scan({
+    url:
+      "https://login.microsoftonline.com/common/oauth2/v2.0/authorize" +
+      "?client_id=abc&response_type=code&scope=Mail.ReadWrite" +
+      "&redirect_uri=https%3A%2F%2Funknown-crm-tool.io%2Foauth%2Fcallback",
+  });
+  assert.equal(critMailUnverified.risk_score, 55);
+  assert.equal(critMailUnverified.verdict, "DANGEROUS");
+  assert.equal(critMailUnverified.recommended_action, "soft_warn");
+
+  // Non-mail scope (drive.file / repo) on unverified HTTPS without Tranco -> +38 SUSPICIOUS (runtime_guard)
+  const modScopeUnverified = engine.scan({
+    url:
+      "https://github.com/login/oauth/authorize" +
+      "?client_id=Iv1.123&scope=repo&redirect_uri=https%3A%2F%2Fcustom-ci-app.io%2Fcb",
+  });
+  assert.equal(modScopeUnverified.risk_score, 38);
+  assert.equal(modScopeUnverified.verdict, "SUSPICIOUS");
+  assert.equal(modScopeUnverified.recommended_action, "runtime_guard");
+
+  // OAuth Callback Trampoline (OIDC + Tier A) -> +28 SUSPICIOUS (runtime_guard)
+  const trampoline = engine.scan({
+    url:
+      "https://accounts.google.com/o/oauth2/v2/auth" +
+      "?client_id=123&response_type=code&scope=openid+email+profile" +
+      "&redirect_uri=https%3A%2F%2Ftrampoline-login.vercel.app%2Fapi%2Fcb",
+  });
+  assert.equal(trampoline.risk_score, 28);
+  assert.equal(trampoline.verdict, "SUSPICIOUS");
+  assert.equal(trampoline.recommended_action, "runtime_guard");
+
+  // Benign standard OIDC + Reputable SaaS (Calendly / Notion / Zoom) -> SAFE (0/100)
+  const safeOauthUrls = [
+    "https://accounts.google.com/o/oauth2/v2/auth?client_id=123&response_type=code&scope=openid+email+profile&redirect_uri=https%3A%2F%2Fordinary-saas.org%2Fauth%2Fcb",
+    "https://accounts.google.com/o/oauth2/v2/auth?client_id=456&response_type=code&scope=https%3A%2F%2Fwww.googleapis.com%2Fauth%2Fgmail.send&redirect_uri=https%3A%2F%2Fcalendly.com%2Fgoogle%2Fcb",
+    "https://login.microsoftonline.com/common/oauth2/v2.0/authorize?client_id=789&response_type=code&scope=Files.ReadWrite.All&redirect_uri=https%3A%2F%2Fwww.notion.so%2FmicrosoftCallback",
+    "https://oauth.yandex.ru/authorize?response_type=code&client_id=999&redirect_uri=https%3A%2F%2Fzoom.us%2Foauth%2Fcb",
+  ];
+  for (const url of safeOauthUrls) {
+    const rep = engine.scan({ url });
+    assert.equal(rep.verdict, "SAFE", `Expected SAFE for ${url}`);
+    assert.equal(rep.risk_score, 0);
+    assert.equal(rep.recommended_action, "allow");
+    assert.equal(rep.findings.length, 0);
+  }
+});
+
+test("Device Code Phishing in Lite Engine: sites.google.com lure, UPPERCASE check, and anti-Text-Stuffing", () => {
+  // 1) Active lure on sites.google.com UGC -> CRITICAL hard_block
+  const ugcLureHtml = `
+    <html><body>
+      <h2>Corporate Document Portal</h2>
+      <p>Copy code <b>B7K9M2X4P</b> and enter code on Microsoft portal:</p>
+      <a href="https://microsoft.com/devicelogin">Continue to Microsoft</a>
+    </body></html>
+  `;
+  const lureRep = engine.scan({
+    url: "https://sites.google.com/view/q4-board-deck",
+    renderedHtml: ugcLureHtml,
+  });
+  assert.ok(findingIds(lureRep).has("DOM_DEVICE_CODE_PHISHING_LURE"));
+  assert.equal(lureRep.verdict, "CRITICAL");
+  assert.equal(lureRep.recommended_action, "hard_block");
+
+  // 2) Lowercase office365 / windows11 -> 0 FP
+  const lowercaseHtml = `
+    <html><body>
+      <p>On windows11 with office365, never enter code from emails on microsoft.com/devicelogin.</p>
+    </body></html>
+  `;
+  const lowRep = engine.scan({
+    url: "https://helpdesk-portal-example.org/guide",
+    renderedHtml: lowercaseHtml,
+  });
+  assert.equal(findingIds(lowRep).has("DOM_DEVICE_CODE_PHISHING_LURE"), false);
+  assert.equal(lowRep.verdict, "SAFE");
+
+  // 3) Text stuffing (3000+ chars of RFC 8628 + interactive link to /devicelogin) -> STILL CRITICAL!
+  const rfcText =
+    "Analysis of Storm-2372 abusing RFC 8628 Device Authorization Grant in enterprise tenants. ".repeat(36);
+  const stuffedHtml = `
+    <html><body>
+      <p>Please enter verification code F9K3M7Q2X to sign in:</p>
+      <a href="https://microsoft.com/devicelogin">Verify Account</a>
+      <div>${rfcText}</div>
+    </body></html>
+  `;
+  const stuffedRep = engine.scan({
+    url: "https://teams-auth-portal.org/verify",
+    renderedHtml: stuffedHtml,
+  });
+  assert.ok(findingIds(stuffedRep).has("DOM_DEVICE_CODE_PHISHING_LURE"));
+  assert.equal(stuffedRep.verdict, "CRITICAL");
+
+  // 4) Genuine static educational article (> 2500 chars, NO interactive link/button/clipboard) -> SAFE
+  const staticArticleHtml = `
+    <html><body>
+      <article>
+        <h1>Threat Report: Storm-2372 Device Code Phishing</h1>
+        <p>${rfcText}</p>
+        <p>Attackers display an example string such as enter code F9K3M7Q2X on microsoft.com/devicelogin.</p>
+      </article>
+    </body></html>
+  `;
+  const articleRep = engine.scan({
+    url: "https://cyber-defense-blog.org/storm-2372",
+    renderedHtml: staticArticleHtml,
+  });
+  assert.equal(findingIds(articleRep).has("DOM_DEVICE_CODE_PHISHING_LURE"), false);
+  assert.equal(articleRep.verdict, "SAFE");
+});

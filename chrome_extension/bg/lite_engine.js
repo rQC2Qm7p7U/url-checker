@@ -33,6 +33,8 @@
     "URL_BRAND_TYPOSQUATTING",
     "URL_USERINFO_SPOOF",
     "URL_OBFUSCATED_IP_HOST",
+    "URL_OAUTH_ILLICIT_CONSENT",
+    "DOM_DEVICE_CODE_PHISHING_LURE",
     "DOM_CROSS_ORIGIN_PASSWORD",
     "DOM_SEED_PHRASE_HARVEST",
     "DOM_EXFIL_TELEGRAM",
@@ -169,7 +171,7 @@
     function scan({ url, renderedHtml = null, userRules = null } = {}) {
       const startedAt = Date.now();
       const effectiveBrandsConfig = buildEffectiveBrandsConfig(brandsConfig, userRules?.custom_brands);
-      const urlRes = urlAnalyzer.analyzeUrl(url, effectiveBrandsConfig);
+      const urlRes = urlAnalyzer.analyzeUrl(url, effectiveBrandsConfig, userRules);
       const finalUrl = urlRes.normalizedUrl || String(url || "");
       const host = (urlRes.host || "").toLowerCase().replace(/\.+$/, "");
 
@@ -231,10 +233,12 @@
       }
 
       const isUserAllowlisted = Boolean(host && hostMatchesDomainList(host, userRules?.allowlist_domains));
-      const hasDangerousScheme = urlRes.findings.some((f) => f.id === "URL_DANGEROUS_SCHEME");
+      const hasInvariantUrlThreat = urlRes.findings.some(
+        (f) => f.id === "URL_DANGEROUS_SCHEME" || f.id === "URL_OAUTH_ILLICIT_CONSENT"
+      );
 
-      // 2. Пользовательский Allowlist (не отключает опасные схемы javascript:/data:)
-      if (isUserAllowlisted && !hasDangerousScheme) {
+      // 2. Пользовательский Allowlist (не отключает опасные схемы javascript:/data: и OAuth Illicit Consent на чужой redirect_uri)
+      if (isUserAllowlisted && !hasInvariantUrlThreat) {
         return {
           scan_id: generateScanId(),
           engine_mode: "lite",

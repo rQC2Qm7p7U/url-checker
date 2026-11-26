@@ -512,7 +512,7 @@
     const targetUrl = unwrapInfo.unwrappedUrl || rawHref;
     const effectiveBrands = buildEffectiveBrandsConfig(baseBrands, userRules?.custom_brands);
 
-    const urlRes = analyzer.analyzeUrl(targetUrl, effectiveBrands);
+    const urlRes = analyzer.analyzeUrl(targetUrl, effectiveBrands, userRules);
     const host = (urlRes.host || "").toLowerCase().replace(/\.+$/, "");
     const regDomain = urlRes.registrableDomain || "";
     const shortener = isShortenerHost(host);
@@ -523,10 +523,12 @@
 
     const findings = [];
     const hasDangerousScheme = urlRes.findings.some((f) => f.id === "URL_DANGEROUS_SCHEME");
+    const hasOauthIllicitConsent = urlRes.findings.some((f) => f.id === "URL_OAUTH_ILLICIT_CONSENT");
     const isBlocklisted = Boolean(host && hostMatchesList(host, userRules?.blocklist_domains));
     const isAllowlisted = Boolean(
       !isBlocklisted &&
         !hasDangerousScheme &&
+        !hasOauthIllicitConsent &&
         host &&
         hostMatchesList(host, userRules?.allowlist_domains)
     );
