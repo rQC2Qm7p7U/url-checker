@@ -334,5 +334,184 @@ class TestOAuthConsentPhishing(unittest.TestCase):
         self.assertIn("code_challenge=[REDACTED]", masked)
 
 
+class TestDeviceCodePhishing(unittest.TestCase):
+    def setUp(self) -> None:
+        self._tmp_dir = tempfile.TemporaryDirectory()
+        self.storage = ScanStorage(db_path=Path(self._tmp_dir.name) / "test_device.db")
+        user_rules.save_rules(
+            {
+                "allowlist_domains": [],
+                "blocklist_domains": [],
+                "custom_brands": {},
+            }
+        )
+
+    def tearDown(self) -> None:
+        self._tmp_dir.cleanup()
+
+    def _scan_html(
+        self,
+        url: str,
+        html_text: str,
+        *,
+        simulated_domain_age_days: int = 1200,
+    ):
+        async def fake_fetcher(**_kwargs):
+            return FetchResult(
+                final_url=url,
+                status_code=200,
+                content_type="text/html; charset=utf-8",
+                redirect_chain=[url],
+                ip_address="93.184.216.34",
+                ssl_valid=True,
+                ssl_cert_age_hours=720,
+                html_text=html_text,
+            )
+
+        req = ScanRequest(
+            url=url,
+            force_rescan=True,
+            simulated_domain_age_days=simulated_domain_age_days,
+        )
+        return asyncio.run(
+            execute_scan(
+                req,
+                storage=self.storage,
+                page_fetcher=fake_fetcher,
+            )
+        )
+
+    def test_device_code_lure_on_sites_google_com_ugc_triggers_critical_hard_block(self) -> None:
+        html = """
+        <html>
+          <head><title>Shared Corporate Document</title></head>
+          <body>
+            <h2>Microsoft 365 Document Verification</h2>
+            <p>To view this encrypted PDF, copy code <strong>B7K9M2X4P</strong> and enter it at the portal below:</p>
+            <a href="https://microsoft.com/devicelogin">Open Microsoft Device Login</a>
+          </body>
+        </html>
+        """
+        report = self._scan_html("https://sites.google.com/view/shared-q4-report", html)
+        ids = {f.id for f in report.findings}
+        self.assertIn("DOM_DEVICE_CODE_PHISHING_LURE", ids)
+        self.assertEqual(report.verdict, "CRITICAL")
+        self.assertGreaterEqual(report.risk_score, 80)
+        self.assertEqual(report.recommended_action, "hard_block")
+        checks = {c.id: c for c in report.checks}
+        self.assertEqual(checks["dom_phishing"].status, "fail")
+
+    def test_hyphenated_code_and_dynamic_clipboard_or_devicecode_api_detection(self) -> None:
+        # 1) Hyphenated XXXX-XXXX code for GitHub / Google device flow
+        gh_html = """
+        <html><body>
+          <p>Please enter verification code <code>WDJB-MJHT</code> on github.com/login/device to continue.</p>
+          <a href="https://github.com/login/device">Verify Device</a>
+        </body></html>
+        """
+        gh_rep = self._scan_html("https://git-ci-runner-check.org/auth", gh_html)
+        self.assertIn("DOM_DEVICE_CODE_PHISHING_LURE", {f.id for f in gh_rep.findings})
+        self.assertEqual(gh_rep.verdict, "CRITICAL")
+
+        # 2) Dynamic JS lure using navigator.clipboard.writeText + aka.ms/devicelogin
+        js_lure_html = """
+        <html><body>
+          <p>Click below to copy your one-time code and authenticate.</p>
+          <script>
+            async function go() {
+              const r = await fetch("/api/oauth2/v2.0/devicecode");
+              const data = await r.json();
+              await navigator.clipboard.writeText(data.user_code);
+              window.open("https://aka.ms/devicelogin", "_blank");
+            }
+          </script>
+        </body></html>
+        """
+        js_rep = self._scan_html("https://portal-meeting-join.com/room", js_lure_html)
+        self.assertIn("DOM_DEVICE_CODE_PHISHING_LURE", {f.id for f in js_rep.findings})
+        self.assertEqual(js_rep.verdict, "CRITICAL")
+        self.assertEqual(js_rep.recommended_action, "hard_block")
+
+    def test_case_sensitivity_stopwords_and_250_char_window_prevent_false_positives(self) -> None:
+        # Lowercase words ('office365', 'windows11', 'b7k9m2x4p') and uppercase stopwords ('OFFICE365', 'WINDOWS11')
+        benign_it_helpdesk_html = """
+        <html><body>
+          <h1>IT Helpdesk Guide</h1>
+          <p>When setting up office365 on windows11 (or OFFICE365 / WINDOWS10 / MICROSOFT),
+          never enter code from strangers on microsoft.com/devicelogin or b7k9m2x4p.</p>
+        </body></html>
+        """
+        rep_helpdesk = self._scan_html("https://it-docs-company.org/mfa-guide", benign_it_helpdesk_html)
+        self.assertNotIn("DOM_DEVICE_CODE_PHISHING_LURE", {f.id for f in rep_helpdesk.findings})
+        self.assertEqual(rep_helpdesk.verdict, "SAFE")
+
+        # Uppercase code > 250 chars away from instruction without clipboard/API
+        far_padding = "This is neutral corporate compliance documentation text without instructions. " * 6
+        self.assertGreater(len(far_padding), 300)
+        far_html = f"""
+        <html><body>
+          <p>Reference ticket ID: B7K9M2X4P</p>
+          <p>{far_padding}</p>
+          <p>Never enter code on microsoft.com/devicelogin unless initiated by your own CLI.</p>
+        </body></html>
+        """
+        rep_far = self._scan_html("https://it-docs-company.org/ticket-log", far_html)
+        self.assertNotIn("DOM_DEVICE_CODE_PHISHING_LURE", {f.id for f in rep_far.findings})
+
+    def test_text_stuffing_resistance_vs_genuine_static_security_article(self) -> None:
+        rfc_research_prose = (
+            "Technical analysis of Storm-2372 and SquarePhish campaigns abusing OAuth 2.0 "
+            "Device Authorization Grant (RFC 8628). Defenders should monitor Entra ID sign-in logs "
+            "for device code phishing anomalies across corporate tenants. "
+        ) * 16
+        self.assertGreater(len(rfc_research_prose), 2800)
+
+        # 1) Phishing page attempting Text Stuffing bypass (has interactive <a href="...devicelogin"> button)
+        stuffed_phish_html = f"""
+        <html><body>
+          <div class="card">
+            <h2>Action Required: Re-verify Teams Session</h2>
+            <p>Copy verification code <b>F9K3M7Q2X</b> and enter code at Microsoft portal:</p>
+            <a href="https://microsoft.com/devicelogin" class="btn">Continue to Microsoft</a>
+          </div>
+          <div style="font-size:1px;color:#fff">{rfc_research_prose}</div>
+        </body></html>
+        """
+        rep_stuffed = self._scan_html("https://teams-session-sync.org/verify", stuffed_phish_html)
+        self.assertIn("DOM_DEVICE_CODE_PHISHING_LURE", {f.id for f in rep_stuffed.findings})
+        self.assertEqual(rep_stuffed.verdict, "CRITICAL")
+        self.assertEqual(rep_stuffed.recommended_action, "hard_block")
+
+        # 2) Genuine static educational security article (> 2500 chars, NO interactive link/button/clipboard)
+        genuine_article_html = f"""
+        <html>
+          <head><title>Understanding Storm-2372 Device Code Phishing (RFC 8628)</title></head>
+          <body>
+            <article>
+              <h1>Detecting Storm-2372 Device Code Phishing</h1>
+              <p>{rfc_research_prose}</p>
+              <p>In observed lures, the attacker instructs the victim to enter code F9K3M7Q2X
+              at the plain-text URL microsoft.com/devicelogin within 15 minutes.</p>
+            </article>
+          </body>
+        </html>
+        """
+        rep_article = self._scan_html("https://security-research-blog.org/storm-2372-analysis", genuine_article_html)
+        self.assertNotIn("DOM_DEVICE_CODE_PHISHING_LURE", {f.id for f in rep_article.findings})
+        self.assertEqual(rep_article.verdict, "SAFE")
+        self.assertEqual(rep_article.risk_score, 0)
+
+        # 3) Official Device Login provider page itself -> SAFE (0 FP)
+        official_aws_html = """
+        <html><body>
+          <h1>Authorize AWS CLI request</h1>
+          <p>Confirm verification code B7K9-M2X4 on device.sso.us-east-1.amazonaws.com</p>
+          <button>Approve</button>
+        </body></html>
+        """
+        rep_aws = self._scan_html("https://device.sso.us-east-1.amazonaws.com/?user_code=B7K9-M2X4", official_aws_html)
+        self.assertNotIn("DOM_DEVICE_CODE_PHISHING_LURE", {f.id for f in rep_aws.findings})
+
+
 if __name__ == "__main__":
     unittest.main()

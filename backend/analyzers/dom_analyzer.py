@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import ipaddress
 import re
 import urllib.parse
 from dataclasses import dataclass, field
@@ -13,6 +14,7 @@ from backend.analyzers.url_analyzer import (
     analyze_url,
     get_effective_brands_map,
     get_registrable_domain,
+    is_ugc_or_ddns_host,
 )
 from backend.html_dom import parse_html_document
 from backend.models import DomStats, Finding
@@ -125,6 +127,89 @@ _DYNAMIC_PASSWORD_JS_RE = re.compile(
     r"""(?:\.type\s*=\s*['"]password['"]|setAttribute\s*\(\s*['"]type['"]\s*,\s*['"]password['"]\s*\)|<input[^>]*type\s*=\s*['"]?password['"]?)""",
     re.IGNORECASE,
 )
+
+_DEVICE_LOGIN_ENDPOINT_RE = re.compile(
+    r"""(?:microsoft\.com/devicelogin|aka\.ms/devicelogin|oauth2/(?:v2\.0/)?deviceauth|(?:accounts\.|www\.)?google\.com/device|github\.com/login/device|device\.sso\.[a-z0-9.-]+\.amazonaws\.com)""",
+    re.IGNORECASE,
+)
+
+# Строго регистрозависимый (UPPERCASE, БЕЗ re.IGNORECASE!) паттерн кода устройства (8–9 символов или XXXX-XXXX)
+_DEVICE_USER_CODE_UPPER_RE = re.compile(
+    r"""(?<![A-Za-z0-9_-])(?:(?=[A-Z0-9-]*[A-Z])[A-Z0-9]{4}-[A-Z0-9]{4}|(?=[A-Z0-9]*[A-Z])(?=[A-Z0-9]*\d)[A-Z0-9]{8,9})(?![A-Za-z0-9_-])"""
+)
+
+_DEVICE_CODE_STOPWORDS: frozenset[str] = frozenset(
+    {
+        "OFFICE365",
+        "WINDOWS10",
+        "WINDOWS11",
+        "WINDOWS95",
+        "WINDOWS98",
+        "MICROSOFT",
+        "AUTHENTIC",
+        "SHAREPOINT",
+        "LOCALHOST",
+        "ISO27001",
+        "SHA256SUM",
+        "SHA512SUM",
+        "UTF8BOM0",
+        "HTTPONLY",
+    }
+)
+
+_DEVICE_CODE_INSTRUCTION_RE = re.compile(
+    r"""(?:\b(?:enter|input|type|copy|paste|use|submit)\s+(?:the\s+|this\s+|your\s+|following\s+|one[-\s]?time\s+)?(?:(?:device|verification|activation|security|registration|user|auth(?:entication)?)\s+)?code\b|\b(?:verification|device|activation|one[-\s]?time|registration)\s+code\b|\bpaste\b|(?:введите|вставьте|скопируйте|используйте)\s+(?:этот\s+|ваш\s+|данный\s+|следующий\s+)?(?:код\b)?|\bкод\s+(?:подтверждения|устройства|активации|авторизации|проверки|доступа)\b)""",
+    re.IGNORECASE,
+)
+
+_DEVICE_CLIPBOARD_COPY_RE = re.compile(
+    r"""(?:\bclipboard\.writeText\s*\(|\bexecCommand\s*\(\s*['"]copy['"]\s*\))""",
+    re.IGNORECASE,
+)
+
+_DEVICE_API_POLL_RE = re.compile(
+    r"""(?:oauth2/(?:v2\.0/)?devicecode|/device/code\b|/login/device/code\b|['"]user_code['"]|\.user_code\b|['"]device_code['"]|\.device_code\b)""",
+    re.IGNORECASE,
+)
+
+_DEVICE_ACTION_BUTTON_RE = re.compile(
+    r"""\b(?:devicelogin|device|microsoft|google|github|continue|proceed|verify|authenticate|sign\s*in|log\s*in|copy|paste|code|next|далее|продолжить|войти|код|скопировать|ввести|подтвердить)\b""",
+    re.IGNORECASE,
+)
+
+_DEVICE_ARTICLE_MARKERS_RE = re.compile(
+    r"""(?:\bRFC\s*8628\b|\bDevice\s+Authorization\s+Grant\b|\bStorm-2372\b|\bSquarePhish\b|\bdevice\s+code\s+phishing\b|фишинг[а-я]*\s+(?:через\s+)?код[а-я]*\s+устройств)""",
+    re.IGNORECASE,
+)
+
+_READONLY_INPUT_TAG_RE = re.compile(
+    r"""<input\b(?![^>]*\btype\s*=\s*['"]?password)[^>]*\breadonly\b[^>]*>""",
+    re.IGNORECASE,
+)
+
+_RAW_VALUE_ATTR_RE = re.compile(r"""\bvalue\s*=\s*(?:"([^"]+)"|'([^']+)'|([^\s>]+))""", re.IGNORECASE)
+
+_OFFICIAL_DEVICE_PROVIDER_DOMAINS: frozenset[str] = frozenset(
+    {
+        "microsoft.com",
+        "microsoftonline.com",
+        "live.com",
+        "office.com",
+        "google.com",
+        "github.com",
+        "apple.com",
+        "yandex.ru",
+        "yandex.com",
+        "vk.com",
+        "slack.com",
+        "discord.com",
+        "auth0.com",
+        "okta.com",
+        "awsapps.com",
+    }
+)
+
+_AWS_SSO_DEVICE_HOST_RE = re.compile(r"^device\.sso\.[a-z0-9-]+\.amazonaws\.com$", re.IGNORECASE)
 
 _JS_NETWORK_EXFIL_RE = re.compile(
     r"""(?:\bfetch\s*\(\s*['"`](https?://[^'"`\s]+|/[^'"`\s]*)|new\s+XMLHttpRequest|navigator\.sendBeacon\s*\(|axios\.(?:post|put|request)\s*\(|new\s+WebSocket\s*\(\s*['"`]wss?://)""",
@@ -1049,6 +1134,159 @@ def _detect_quishing_and_image_lures(
         )
 
 
+def _is_official_device_login_provider(page_host: str, page_reg_domain: str) -> bool:
+    host = (page_host or "").strip().lower().rstrip(".")
+    if not host or is_ugc_or_ddns_host(host):
+        return False
+    if _AWS_SSO_DEVICE_HOST_RE.match(host):
+        return True
+    return bool(page_reg_domain and page_reg_domain in _OFFICIAL_DEVICE_PROVIDER_DOMAINS)
+
+
+def _find_uppercase_device_code_near_instruction(visible_text: str, combined_html: str) -> str:
+    if not visible_text:
+        return ""
+    instr_spans = [m.span() for m in _DEVICE_CODE_INSTRUCTION_RE.finditer(visible_text)]
+    if instr_spans:
+        for cm in _DEVICE_USER_CODE_UPPER_RE.finditer(visible_text):
+            token = cm.group(0)
+            if token in _DEVICE_CODE_STOPWORDS or token.replace("-", "") in _DEVICE_CODE_STOPWORDS:
+                continue
+            c_start, c_end = cm.span()
+            for i_start, i_end in instr_spans:
+                dist = max(0, c_start - i_end, i_start - c_end)
+                if dist <= 250:
+                    return token
+
+        for tag_m in _READONLY_INPUT_TAG_RE.finditer(combined_html):
+            val_m = _RAW_VALUE_ATTR_RE.search(tag_m.group(0))
+            if not val_m:
+                continue
+            raw_val = (val_m.group(1) or val_m.group(2) or val_m.group(3) or "").strip()
+            cm = _DEVICE_USER_CODE_UPPER_RE.fullmatch(raw_val)
+            if cm:
+                token = cm.group(0)
+                if token not in _DEVICE_CODE_STOPWORDS and token.replace("-", "") not in _DEVICE_CODE_STOPWORDS:
+                    return token
+    return ""
+
+
+def _has_interactive_device_login_transition(ctx: _DomScanContext, executable_js: str) -> bool:
+    for a_node in ctx.doc.find_all("a"):
+        if _DEVICE_LOGIN_ENDPOINT_RE.search(a_node.get("href")):
+            return True
+    for f_node in ctx.doc.find_all("form"):
+        if _DEVICE_LOGIN_ENDPOINT_RE.search(f_node.get("action")):
+            return True
+    for m_node in ctx.doc.find_all("meta"):
+        if m_node.get("http-equiv").strip().lower() == "refresh" and _DEVICE_LOGIN_ENDPOINT_RE.search(
+            m_node.get("content")
+        ):
+            return True
+    if _DEVICE_LOGIN_ENDPOINT_RE.search(executable_js):
+        return True
+    for btn in ctx.doc.find_all(["button", "input"]):
+        if btn.tag == "input" and btn.get("type").strip().lower() not in {"button", "submit"}:
+            continue
+        btn_blob = " ".join(
+            [
+                btn.get_text(" ", strip=True),
+                btn.get("id"),
+                btn.get("name"),
+                btn.get("class"),
+                btn.get("aria-label"),
+                btn.get("onclick"),
+            ]
+        )
+        if _DEVICE_ACTION_BUTTON_RE.search(btn_blob):
+            return True
+    return False
+
+
+def _detect_device_code_phishing_lure(ctx: _DomScanContext, res: DomAnalysisResult) -> None:
+    is_ugc = is_ugc_or_ddns_host(ctx.page_host)
+    if not is_ugc and (
+        ctx.is_trusted_domain or _is_official_device_login_provider(ctx.page_host, ctx.page_reg_domain)
+    ):
+        return
+
+    endpoint_match = (
+        _DEVICE_LOGIN_ENDPOINT_RE.search(ctx.visible_text)
+        or _DEVICE_LOGIN_ENDPOINT_RE.search(ctx.combined_html)
+        or _DEVICE_LOGIN_ENDPOINT_RE.search(ctx.normalized_full_source)
+    )
+    if not endpoint_match:
+        return
+
+    inline_handlers_parts: list[str] = []
+    for sc_node in ctx.doc.find_all("script"):
+        sc_txt = sc_node.get_text(" ", strip=True)
+        if sc_txt:
+            inline_handlers_parts.append(sc_txt)
+    for node in ctx.doc.find_all(["a", "button", "div", "form", "input", "span", "body"]):
+        for attr_k, attr_v in node.attrs.items():
+            if attr_k.startswith("on") and attr_v:
+                inline_handlers_parts.append(attr_v)
+            elif attr_k in {"href", "action"} and attr_v.strip().lower().startswith("javascript:"):
+                inline_handlers_parts.append(attr_v)
+    norm_inline_js = normalize_and_fold_js("\n".join(inline_handlers_parts))[0] if inline_handlers_parts else ""
+    executable_js = (
+        ctx.normalized_scripts_blob + "\n" + norm_inline_js
+        if norm_inline_js
+        else ctx.normalized_scripts_blob
+    )
+
+    clipboard_match = _DEVICE_CLIPBOARD_COPY_RE.search(executable_js)
+    api_match = _DEVICE_API_POLL_RE.search(executable_js)
+    matched_code = _find_uppercase_device_code_near_instruction(ctx.visible_text, ctx.combined_html)
+
+    if not matched_code and not clipboard_match and not api_match:
+        return
+
+    has_interactive_transition = _has_interactive_device_login_transition(ctx, executable_js)
+
+    # Защита от FP на статических образовательных статьях БЕЗ уязвимости к Text Stuffing:
+    # никогда не подавляем при наличии автокопирования, API devicecode или интерактивного перехода!
+    if not clipboard_match and not api_match and not has_interactive_transition:
+        is_raw_ip = False
+        if ctx.page_host:
+            try:
+                ipaddress.ip_address(ctx.page_host.strip("[]"))
+                is_raw_ip = True
+            except ValueError:
+                pass
+        if (
+            not is_raw_ip
+            and len(ctx.visible_text.strip()) > 2500
+            and _DEVICE_ARTICLE_MARKERS_RE.search(ctx.visible_text)
+        ):
+            return
+
+    signals: list[str] = [f"endpoint={endpoint_match.group(0)}"]
+    if matched_code:
+        signals.append(f"user_code={matched_code}")
+    if clipboard_match:
+        signals.append("clipboard_copy=true")
+    if api_match:
+        signals.append(f"api={api_match.group(0)[:40]}")
+
+    res.findings.append(
+        Finding(
+            id="DOM_DEVICE_CODE_PHISHING_LURE",
+            category="phishing",
+            severity="critical",
+            score_impact=80,
+            title="Атака Device Code Phishing (приманка с кодом активации устройства)",
+            description=(
+                f"Страница на стороннем домене '{ctx.page_host or ctx.final_url}' выдаёт одноразовый код "
+                f"авторизации устройства и перенаправляет на официальный портал ({endpoint_match.group(0)}) "
+                "для захвата OAuth-сессии жертвы (техника Storm-2372 / SquarePhish)."
+            ),
+            evidence=" | ".join(signals)[:240],
+        )
+    )
+
+
 def _detect_svg_scripts_and_anti_inspection(ctx: _DomScanContext, res: DomAnalysisResult) -> None:
     for svg in ctx.doc.find_all("svg"):
         svg_script = svg.find(["script", "foreignobject"])
@@ -1162,6 +1400,7 @@ def analyze_dom(
     _detect_meta_refresh_redirects(ctx, res)
     _detect_title_brand_impersonation(ctx, res, has_credential_context=(has_any_login_form or has_bitb))
     _detect_clickfix_text_lure(ctx, res)
+    _detect_device_code_phishing_lure(ctx, res)
     _detect_quishing_and_image_lures(ctx, res, has_any_login_form)
     _detect_svg_scripts_and_anti_inspection(ctx, res)
 
