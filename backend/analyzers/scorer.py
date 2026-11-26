@@ -51,6 +51,8 @@ _MATURE_SOFT_CAP_BLOCKERS = frozenset(
         "DOM_TITLE_BRAND_MISMATCH",
         "DOM_FAVICON_BRAND_SPOOF_LOGIN",
         "DOM_FAVICON_BRAND_MISMATCH",
+        "DOM_QUISHING_MALICIOUS_QR_URL",
+        "DOM_QUISHING_SUSPICIOUS_QR_URL",
     }
 )
 
@@ -74,6 +76,7 @@ HIGH_CONFIDENCE_FINDING_IDS = frozenset(
         "DOM_BITB_FAKE_WINDOW",
         "DOM_AITM_BRAND_CANONICAL_MISMATCH",
         "DOM_FAVICON_BRAND_SPOOF_LOGIN",
+        "DOM_QUISHING_MALICIOUS_QR_URL",
         "DOM_HOMOGLYPH_BRAND_SPOOF",
         "DOM_CLICKFIX_TEXT_LURE",
         "JS_CLICKFIX_PASTEJACKING",
@@ -304,10 +307,19 @@ def _apply_contextual_adjustments(
                     )
                     downgraded_combosquat = True
 
+    # Дедупликация и подавление косвенного DOM_QUISHING_OR_IMAGE_LURE при декодированном QR-коде
+    has_decoded_quishing_verdict = any(
+        f.id in {"DOM_QUISHING_MALICIOUS_QR_URL", "DOM_QUISHING_SUSPICIOUS_QR_URL"} for f in all_findings
+    )
+    if has_decoded_quishing_verdict or dom_res.suppress_generic_quishing_lure:
+        all_findings[:] = [f for f in all_findings if f.id != "DOM_QUISHING_OR_IMAGE_LURE"]
+
     # Контекстный Quishing на молодом (<= 90 дн.) или подозрительном домене
     if (
         dom_res.has_qr_code_mention
         and not url_res.is_trusted_domain
+        and not dom_res.suppress_generic_quishing_lure
+        and not has_decoded_quishing_verdict
         and not any(f.id == "DOM_QUISHING_OR_IMAGE_LURE" for f in all_findings)
         and ((domain_age_days is not None and domain_age_days <= 90) or url_res.has_suspicious_tld_or_host)
     ):

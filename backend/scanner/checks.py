@@ -129,8 +129,14 @@ def _build_content_checks(
 
     items: list[CheckItem] = []
 
-    dom_findings_resolved = [final_by_id.get(f.id, f) for f in dom_res.findings]
+    dom_findings_resolved = [
+        final_by_id.get(f.id, f)
+        for f in dom_res.findings
+        if not (f.id == "DOM_QUISHING_OR_IMAGE_LURE" and final_by_id and "DOM_QUISHING_OR_IMAGE_LURE" not in final_by_id)
+    ]
     for extra_dom_id in (
+        "DOM_QUISHING_MALICIOUS_QR_URL",
+        "DOM_QUISHING_SUSPICIOUS_QR_URL",
         "DOM_QUISHING_OR_IMAGE_LURE",
         "DOM_FAVICON_BRAND_SPOOF_LOGIN",
         "DOM_FAVICON_BRAND_MISMATCH",

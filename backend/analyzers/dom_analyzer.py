@@ -293,10 +293,13 @@ class DomAnalysisResult:
     findings: list[Finding] = field(default_factory=list)
     stats: DomStats = field(default_factory=DomStats)
     claimed_brand_in_title: str = ""
+    prominent_brand_mention: str = ""
     has_suspicious_password_mechanic: bool = False
     has_first_step_login_form: bool = False
     has_aitm_indicator: bool = False
     has_qr_code_mention: bool = False
+    has_quishing_lure_context: bool = False
+    suppress_generic_quishing_lure: bool = False
     qr_code_evidence: str = ""
 
 
@@ -922,6 +925,8 @@ def _detect_title_brand_impersonation(
     matched_brand, is_homoglyph_brand, matched_word = _find_brand_with_homoglyphs(
         prominent_text, ctx.page_reg_domain
     )
+    if matched_brand:
+        res.prominent_brand_mention = matched_brand
 
     if is_homoglyph_brand and matched_brand:
         res.claimed_brand_in_title = matched_brand
@@ -1009,16 +1014,15 @@ def _detect_quishing_and_image_lures(
         res.has_qr_code_mention = True
         res.qr_code_evidence = qr_match.group(0)[:140]
 
-    has_quishing_context = bool(
-        qr_match
-        and (
-            visible_text_len < 220
-            or has_any_login_form
-            or _QR_LOGIN_STRICT_RE.search(ctx.visible_text)
-            or _QR_LOGIN_STRICT_RE.search(img_attrs_text)
-            or _QUISHING_LURE_CONTEXT_RE.search(ctx.visible_text)
-        )
+    lure_text_or_form = bool(
+        has_any_login_form
+        or _QR_LOGIN_STRICT_RE.search(ctx.visible_text)
+        or _QR_LOGIN_STRICT_RE.search(img_attrs_text)
+        or _QUISHING_LURE_CONTEXT_RE.search(ctx.visible_text)
     )
+    res.has_quishing_lure_context = lure_text_or_form
+
+    has_quishing_context = bool(qr_match and (visible_text_len < 220 or lure_text_or_form))
 
     if has_quishing_context or is_zero_text_image_page:
         res.findings.append(

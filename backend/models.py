@@ -29,6 +29,7 @@ class ScanRequest:
     enable_headless: bool = False
     skip_network_fetch: bool = False
     simulated_domain_age_days: Optional[int] = None
+    _qr_scan_depth: int = 0
 
 
 @dataclass

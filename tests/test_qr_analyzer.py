@@ -593,5 +593,306 @@ class TestQrAnalyzerCore(unittest.TestCase):
         self.assertEqual(decode_qr_image_bytes(fetched), url)
 
 
+class TestQrEngineAndScoringIntegration(unittest.TestCase):
+    def test_extension_canvas_snapshot_decodes_offline_and_deduplicates_generic_lure(self) -> None:
+        import asyncio
+        import tempfile
+        from pathlib import Path
+
+        from backend.fetcher import FetchResult
+        from backend.models import ScanRequest
+        from backend.scanner.engine import execute_scan
+        from backend.storage import ScanStorage
+
+        qr_target = "https://microsoft-sso-verify.xyz/auth"
+        png_b64 = base64.b64encode(
+            render_matrix_to_png_bytes(build_reference_qr_matrix(qr_target, ec_level="M"), scale=5)
+        ).decode("ascii")
+        snapshot_html = f"""
+        <html><head><title>Microsoft 365 Verification</title></head>
+        <body>
+          <h1>Scan QR code to verify your account</h1>
+          <canvas width="200" height="200" data-uc-qr-png="data:image/png;base64,{png_b64}"></canvas>
+        </body></html>
+        """
+
+        fetch_calls: list[tuple[str, bool]] = []
+        headless_called = False
+
+        async def mock_page_fetcher(*, target_url: str, rendered_html=None, skip_network_fetch: bool = False, **_kw):
+            fetch_calls.append((target_url, skip_network_fetch))
+            if rendered_html:
+                return FetchResult(final_url=target_url, status_code=200, html_text=rendered_html, ssl_valid=True)
+            return FetchResult(
+                final_url=target_url,
+                status_code=200,
+                html_text="<html><body><form><input type='password'></form></body></html>",
+                ssl_valid=True,
+            )
+
+        async def mock_headless(_url: str):
+            nonlocal headless_called
+            headless_called = True
+            raise AssertionError("Playwright must not run when rendered_html is supplied")
+
+        with tempfile.TemporaryDirectory() as tmpdir:
+            with ScanStorage(db_path=Path(tmpdir) / "ext_canvas.db") as store:
+                report = asyncio.run(
+                    execute_scan(
+                        ScanRequest(
+                            url="https://corp-notice-board.org/update",
+                            rendered_html=snapshot_html,
+                            scan_external_scripts=False,
+                        ),
+                        storage=store,
+                        page_fetcher=mock_page_fetcher,
+                        headless_inspector=mock_headless,
+                    )
+                )
+
+        self.assertFalse(headless_called)
+        finding_ids = {f.id for f in report.findings}
+        self.assertIn("DOM_QUISHING_MALICIOUS_QR_URL", finding_ids)
+        self.assertNotIn("DOM_QUISHING_OR_IMAGE_LURE", finding_ids)
+        self.assertIn(report.verdict, {"DANGEROUS", "CRITICAL"})
+        self.assertEqual(report.recommended_action, "hard_block")
+
+    def test_stage1_qr_mention_with_empty_canvas_auto_escalates_to_playwright(self) -> None:
+        import asyncio
+        import tempfile
+        from pathlib import Path
+
+        from backend.fetcher import FetchResult
+        from backend.headless import HeadlessInspectResult
+        from backend.models import ScanRequest
+        from backend.scanner.engine import execute_scan
+        from backend.storage import ScanStorage
+
+        qr_target = "https://evil-mfa-capture.top/login"
+        png_b64 = base64.b64encode(
+            render_matrix_to_png_bytes(build_reference_qr_matrix(qr_target, ec_level="M"), scale=5)
+        ).decode("ascii")
+        stage1_html = """
+        <html><head><title>Corporate Security Check</title></head>
+        <body>
+          <p>Please scan the QR code below using your corporate mobile authenticator app to verify your account session.</p>
+          <canvas id="qr-box" width="220" height="220"></canvas>
+          <script>window.renderCustomCanvasQr && window.renderCustomCanvasQr();</script>
+        </body></html>
+        """
+
+        headless_runs: list[str] = []
+
+        async def mock_page_fetcher(*, target_url: str, skip_network_fetch: bool = False, **_kw):
+            if target_url == "https://portal-doc-viewer.org/check":
+                return FetchResult(final_url=target_url, status_code=200, html_text=stage1_html, ssl_valid=True)
+            return FetchResult(
+                final_url=target_url,
+                status_code=200,
+                html_text="<html><title>Sign in</title><body><form><input type='password'></form></body></html>",
+                ssl_valid=True,
+            )
+
+        async def mock_headless(url: str) -> HeadlessInspectResult:
+            headless_runs.append(url)
+            return HeadlessInspectResult(
+                executed=True,
+                rendered_html=stage1_html,
+                canvas_data_urls=[f"data:image/png;base64,{png_b64}"],
+            )
+
+        with tempfile.TemporaryDirectory() as tmpdir:
+            with ScanStorage(db_path=Path(tmpdir) / "escalate.db") as store:
+                report = asyncio.run(
+                    execute_scan(
+                        ScanRequest(url="https://portal-doc-viewer.org/check"),
+                        storage=store,
+                        page_fetcher=mock_page_fetcher,
+                        headless_inspector=mock_headless,
+                    )
+                )
+
+        # Stage 2 auto-escalated despite >= 40 chars of visible text and zero JS obfuscation!
+        self.assertEqual(headless_runs, ["https://portal-doc-viewer.org/check"])
+        finding_ids = {f.id for f in report.findings}
+        self.assertIn("DOM_QUISHING_MALICIOUS_QR_URL", finding_ids)
+        self.assertNotIn("DOM_QUISHING_OR_IMAGE_LURE", finding_ids)
+        self.assertEqual(report.recommended_action, "hard_block")
+
+    def test_depth_1_ceiling_db_metrics_isolation_and_token_redaction(self) -> None:
+        import asyncio
+        import tempfile
+        from pathlib import Path
+
+        from backend.fetcher import FetchResult
+        from backend.metrics import metrics_registry
+        from backend.models import ScanRequest
+        from backend.scanner.engine import execute_scan
+        from backend.storage import ScanStorage
+
+        # Дочерний URL содержит секретный токен (?token=secret123), а также вложенный QR глубины 2
+        depth1_sensitive_url = "https://auth-stealer.xyz/session?token=secret123&lang=en"
+        depth1_normal_url = "https://nested-quish-parent.xyz/landing"
+        depth2_forbidden_url = "https://depth2-must-never-be-scanned.top/pwn"
+
+        svg_sensitive = render_matrix_to_svg_path(
+            build_reference_qr_matrix(depth1_sensitive_url, ec_level="L"),
+            segno_stroke=True,
+        )
+        svg_depth2 = render_matrix_to_svg_path(
+            build_reference_qr_matrix(depth2_forbidden_url, ec_level="L"),
+            segno_stroke=True,
+        )
+        parent_html = f"""
+        <html><body>
+          <h2>Verify your account via QR code</h2>
+          {svg_sensitive}
+          <img src="https://api.qrserver.com/v1/create-qr-code/?data={depth1_normal_url}" />
+          <img src="https://api.qrserver.com/v1/create-qr-code/?data=otpauth%3A%2F%2Ftotp%2FAcme%3Fsecret%3DTOPSECRETOTP" />
+        </body></html>
+        """
+
+        observed_fetches: dict[str, bool] = {}
+
+        async def mock_page_fetcher(*, target_url: str, skip_network_fetch: bool = False, **_kw):
+            observed_fetches[target_url] = skip_network_fetch
+            if target_url == "https://parent-lure.org/login":
+                return FetchResult(final_url=target_url, status_code=200, html_text=parent_html, ssl_valid=True)
+            if target_url == depth1_normal_url:
+                # Эта страница сама содержит QR-код глубины 2 — рекурсия должна остановиться на depth=1!
+                return FetchResult(
+                    final_url=target_url,
+                    status_code=200,
+                    html_text=f"<html><body>Scan QR {svg_depth2}</body></html>",
+                    ssl_valid=True,
+                )
+            return FetchResult(final_url=target_url, status_code=200, html_text="", ssl_valid=True)
+
+        before_total = metrics_registry.snapshot()["total_scans"]
+        with tempfile.TemporaryDirectory() as tmpdir:
+            with ScanStorage(db_path=Path(tmpdir) / "isolation.db") as store:
+                report = asyncio.run(
+                    execute_scan(
+                        ScanRequest(url="https://parent-lure.org/login"),
+                        storage=store,
+                        page_fetcher=mock_page_fetcher,
+                    )
+                )
+                history = store.list_history(limit=20)
+                raw_json_dump = report.model_dump_json()
+
+        after_total = metrics_registry.snapshot()["total_scans"]
+
+        # 1) В истории БД ровно 1 запись (родительский скан), метрики увеличились ровно на 1!
+        self.assertEqual(len(history), 1)
+        self.assertEqual(history[0].target_url, "https://parent-lure.org/login")
+        self.assertEqual(after_total - before_total, 1)
+
+        # 2) Одноразовый ?token=secret123 проверен с skip_network_fetch=True; otpauth:// и depth=2 не запрашивались!
+        self.assertIs(observed_fetches.get(depth1_sensitive_url), True)
+        self.assertIs(observed_fetches.get(depth1_normal_url), False)
+        self.assertNotIn(depth2_forbidden_url, observed_fetches)
+        self.assertFalse(any(u.startswith("otpauth:") for u in observed_fetches))
+
+        # 3) Токен замаскирован как ?token=[REDACTED] и нигде не утёк в отчёт/БД
+        qr_findings = [f for f in report.findings if f.id == "DOM_QUISHING_MALICIOUS_QR_URL"]
+        self.assertEqual(len(qr_findings), 1)
+        self.assertIn("?token=[REDACTED]&lang=en", qr_findings[0].evidence)
+        self.assertNotIn("secret123", raw_json_dump)
+        self.assertNotIn("TOPSECRETOTP", raw_json_dump)
+
+    def test_suspicious_shortener_qr_and_zero_fp_on_appstore_and_same_safe_domain(self) -> None:
+        import asyncio
+        import tempfile
+        from pathlib import Path
+
+        from backend.fetcher import FetchResult
+        from backend.models import ScanRequest
+        from backend.scanner.engine import execute_scan
+        from backend.storage import ScanStorage
+
+        # 1) Нераскрытый сокращатель в контексте входа -> DOM_QUISHING_SUSPICIOUS_QR_URL (+45), без двойного штрафа
+        shortener_html = """
+        <html><body>
+          <h2>Verify your account: scan QR code</h2>
+          <img src="https://quickchart.io/qr?text=https%3A%2F%2Fbit.ly%2F3unexpanded%3Fqr%3D998877" />
+        </body></html>
+        """
+        # 2) Официальный App Store (apps.apple.com) -> 0 FP (SAFE, подавление DOM_QUISHING_OR_IMAGE_LURE)
+        appstore_html = """
+        <html><body>
+          <h2>Сканируйте QR-код для входа в мобильное приложение</h2>
+          <img src="https://api.qrserver.com/v1/create-qr-code/?data=https%3A%2F%2Fapps.apple.com%2Fru%2Fapp%2Fid123456789" />
+        </body></html>
+        """
+        # 3) Тот же регистрационный домен (m.acme-safe.org на acme-safe.org, даже при возрасте 45 дн.) -> SAFE (0 FP)
+        same_dom_svg = render_matrix_to_svg_path(
+            build_reference_qr_matrix("https://m.acme-safe.org/welcome", ec_level="L"),
+            segno_stroke=True,
+        )
+        same_dom_html = f"""
+        <html><body>
+          <p>Отсканируйте QR-код для перехода на мобильную версию</p>
+          {same_dom_svg}
+        </body></html>
+        """
+
+        async def mock_page_fetcher(*, target_url: str, skip_network_fetch: bool = False, **_kw):
+            if target_url == "https://notice-portal.org/verify":
+                return FetchResult(final_url=target_url, status_code=200, html_text=shortener_html, ssl_valid=True)
+            if target_url == "https://my-fintech-app.ru/download":
+                return FetchResult(final_url=target_url, status_code=200, html_text=appstore_html, ssl_valid=True)
+            if target_url == "https://acme-safe.org/mobile":
+                return FetchResult(final_url=target_url, status_code=200, html_text=same_dom_html, ssl_valid=True)
+            if target_url == "https://m.acme-safe.org/welcome":
+                return FetchResult(
+                    final_url=target_url,
+                    status_code=200,
+                    html_text="<html><body><h1>Welcome to Acme Mobile</h1></body></html>",
+                    ssl_valid=True,
+                )
+            return FetchResult(final_url=target_url, status_code=200, html_text="", ssl_valid=True)
+
+        with tempfile.TemporaryDirectory() as tmpdir:
+            with ScanStorage(db_path=Path(tmpdir) / "fp_dedup.db") as store:
+                rep_short = asyncio.run(
+                    execute_scan(
+                        ScanRequest(url="https://notice-portal.org/verify"),
+                        storage=store,
+                        page_fetcher=mock_page_fetcher,
+                    )
+                )
+                rep_store = asyncio.run(
+                    execute_scan(
+                        ScanRequest(url="https://my-fintech-app.ru/download"),
+                        storage=store,
+                        page_fetcher=mock_page_fetcher,
+                    )
+                )
+                rep_same = asyncio.run(
+                    execute_scan(
+                        ScanRequest(url="https://acme-safe.org/mobile", simulated_domain_age_days=45),
+                        storage=store,
+                        page_fetcher=mock_page_fetcher,
+                    )
+                )
+
+        short_ids = {f.id for f in rep_short.findings}
+        self.assertIn("DOM_QUISHING_SUSPICIOUS_QR_URL", short_ids)
+        self.assertNotIn("DOM_QUISHING_OR_IMAGE_LURE", short_ids)
+        self.assertEqual(rep_short.risk_score, 45)
+        self.assertIn("?qr=[REDACTED]", rep_short.findings[0].evidence)
+
+        self.assertEqual(rep_store.verdict, "SAFE")
+        self.assertEqual(rep_store.risk_score, 0)
+        self.assertEqual(rep_store.findings, [])
+        dom_check_store = next(c for c in rep_store.checks if c.id == "dom_phishing")
+        self.assertEqual(dom_check_store.status, "pass")
+
+        self.assertEqual(rep_same.verdict, "SAFE")
+        self.assertEqual(rep_same.risk_score, 0)
+        self.assertEqual(rep_same.findings, [])
+
+
 if __name__ == "__main__":
     unittest.main()

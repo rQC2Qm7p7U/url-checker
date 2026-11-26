@@ -189,6 +189,9 @@ def _is_ugc_or_ddns_host(hostname: str) -> bool:
     )
 
 
+is_ugc_or_ddns_host = _is_ugc_or_ddns_host
+
+
 def _cert_san_proves_brand_ownership(
     page_reg_domain: str,
     official_set: set[str],
