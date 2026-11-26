@@ -165,6 +165,7 @@ class HeadlessInspectResult:
     external_post_requests: list[str] = field(default_factory=list)
     runtime_exfil_urls: list[str] = field(default_factory=list)
     blocked_ssrf_subrequests: list[str] = field(default_factory=list)
+    canvas_data_urls: list[str] = field(default_factory=list)
     findings: list[Finding] = field(default_factory=list)
     error: Optional[str] = None
 
@@ -636,12 +637,35 @@ async def _run_isolated_context_inspection(
                   if (wts && wts !== 'none') disguisedCount += 1;
                 } catch (_e) {}
               }
+              const canvasDataUrls = [];
+              for (const cv of document.querySelectorAll('canvas')) {
+                if (canvasDataUrls.length >= 3) break;
+                try {
+                  if (cv.hasAttribute('hidden') || cv.getAttribute('aria-hidden') === 'true') continue;
+                  const cs = window.getComputedStyle(cv);
+                  if (cs.display === 'none' || cs.visibility === 'hidden' || Number(cs.opacity) === 0) continue;
+                  const rect = cv.getBoundingClientRect();
+                  const w = Number(rect.width || 0);
+                  const h = Number(rect.height || 0);
+                  if (!(w >= 64 && w <= 600 && h >= 64 && h <= 600)) continue;
+                  const ratio = w / h;
+                  if (ratio < 0.8 || ratio > 1.25) continue;
+                  const bufW = Number(cv.width || w);
+                  const bufH = Number(cv.height || h);
+                  if (!(bufW >= 21 && bufW <= 600 && bufH >= 21 && bufH <= 600)) continue;
+                  const dataUrl = cv.toDataURL('image/png');
+                  if (typeof dataUrl === 'string' && dataUrl.startsWith('data:image/png;base64,') && dataUrl.length <= 350000) {
+                    canvasDataUrls.push(dataUrl);
+                  }
+                } catch (_e) {}
+              }
               return {
                 clipboard: Array.isArray(tel.clipboard) ? tel.clipboard : [],
                 web3: Array.isArray(tel.web3) ? tel.web3 : [],
                 scripts,
                 pwdCount,
                 disguisedCount,
+                canvasDataUrls,
               };
             }""",
             telemetry_key,
@@ -655,6 +679,11 @@ async def _run_isolated_context_inspection(
             res.dynamic_scripts = [str(s) for s in snapshot.get("scripts", []) if s]
             res.dynamic_password_inputs = int(snapshot.get("pwdCount", 0))
             res.disguised_password_inputs = int(snapshot.get("disguisedCount", 0))
+            res.canvas_data_urls = [
+                str(u)
+                for u in snapshot.get("canvasDataUrls", [])
+                if isinstance(u, str) and u.startswith("data:image/png;base64,") and len(u) <= 350_000
+            ][:3]
 
         evaluate_headless_telemetry(res, target_url)
     finally:

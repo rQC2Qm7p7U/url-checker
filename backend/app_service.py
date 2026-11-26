@@ -8,6 +8,7 @@ from typing import Any, Callable, Optional
 
 from backend import reputation as _reputation
 from backend.accelerators import accelerator_installer, get_accelerators_status
+from backend.analyzers.qr_analyzer import is_zxing_available
 from backend.analyzers.url_analyzer import analyze_url, get_registrable_domain
 from backend.demos import get_demo_scenarios_list
 from backend.fetcher import (
@@ -68,6 +69,7 @@ class ScannerService:
                 "python_version": platform.python_version(),
                 "aiodns": is_aiodns_available(),
                 "playwright": is_playwright_available(),
+                "qr_zxing": is_zxing_available(),
                 "feeds": intel_feeds.status(),
                 "accelerators": get_accelerators_status(),
             },

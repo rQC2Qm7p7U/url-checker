@@ -339,10 +339,87 @@
   }
 
   const MAX_SNAPSHOT_CHARS = 1500000;
+  const MAX_QR_CANVAS_CAPTURES = 3;
+  const MAX_QR_CANVAS_DATA_URL_LEN = 350000;
+
+  function captureVisibleQrCanvases(origRoot, cloneRoot) {
+    const origCanvases = origRoot.querySelectorAll("canvas");
+    const cloneCanvases = cloneRoot.querySelectorAll("canvas");
+    const pairCount = Math.min(origCanvases.length, cloneCanvases.length);
+    let captured = 0;
+
+    for (let i = 0; i < pairCount && captured < MAX_QR_CANVAS_CAPTURES; i += 1) {
+      const origCanvas = origCanvases[i];
+      const cloneCanvas = cloneCanvases[i];
+      if (!origCanvas || !cloneCanvas) continue;
+      if (
+        (typeof origCanvas.hasAttribute === "function" && origCanvas.hasAttribute("hidden")) ||
+        (typeof origCanvas.getAttribute === "function" && origCanvas.getAttribute("aria-hidden") === "true")
+      ) {
+        continue;
+      }
+
+      try {
+        if (typeof window.getComputedStyle === "function") {
+          const cs = window.getComputedStyle(origCanvas);
+          if (
+            cs &&
+            (cs.display === "none" ||
+              cs.visibility === "hidden" ||
+              (cs.opacity !== "" && cs.opacity !== undefined && Number(cs.opacity) === 0))
+          ) {
+            continue;
+          }
+        }
+      } catch (_styleErr) {
+        // Ignore computed style errors
+      }
+
+      let w = 0;
+      let h = 0;
+      if (typeof origCanvas.getBoundingClientRect === "function") {
+        const rect = origCanvas.getBoundingClientRect();
+        w = Number(rect?.width || 0);
+        h = Number(rect?.height || 0);
+      } else {
+        w = Number(origCanvas.width || (origCanvas.getAttribute && origCanvas.getAttribute("width")) || 0);
+        h = Number(origCanvas.height || (origCanvas.getAttribute && origCanvas.getAttribute("height")) || 0);
+      }
+      if (!(w >= 64 && w <= 600 && h >= 64 && h <= 600)) continue;
+      const ratio = w / h;
+      if (ratio < 0.8 || ratio > 1.25) continue;
+
+      const bufW = Number(origCanvas.width || w);
+      const bufH = Number(origCanvas.height || h);
+      if (!(bufW >= 21 && bufW <= 600 && bufH >= 21 && bufH <= 600)) continue;
+
+      try {
+        if (typeof origCanvas.toDataURL === "function") {
+          const dataUrl = origCanvas.toDataURL("image/png");
+          if (
+            typeof dataUrl === "string" &&
+            dataUrl.startsWith("data:image/png;base64,") &&
+            dataUrl.length <= MAX_QR_CANVAS_DATA_URL_LEN
+          ) {
+            cloneCanvas.setAttribute("data-uc-qr-png", dataUrl);
+            captured += 1;
+          }
+        }
+      } catch (_taintedErr) {
+        // Ignore SecurityError on cross-origin tainted canvases
+      }
+    }
+  }
 
   function captureSanitizedDomSnapshot() {
     if (!document.documentElement) return "";
     const clone = document.documentElement.cloneNode(true);
+    // Очищаем любые поддельные атрибуты data-uc-qr-png со страницы до снятия реальных <canvas>
+    const preExistingQrAttrs = clone.querySelectorAll("[data-uc-qr-png]");
+    for (const el of preExistingQrAttrs) {
+      el.removeAttribute("data-uc-qr-png");
+    }
+    captureVisibleQrCanvases(document.documentElement, clone);
     // Удаляем собственные виджеты сканера и hover-тултипа из слепка
     const ownWidgets = clone.querySelectorAll("[data-url-checker-widget], [data-url-checker-hover]");
     for (const widget of ownWidgets) {

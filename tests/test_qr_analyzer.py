@@ -142,11 +142,21 @@ class _BitBuffer:
 def build_reference_qr_matrix(
     payload_or_buf: str | _BitBuffer,
     *,
-    version: int = 2,
+    version: int | None = None,
     ec_level: str = "M",
     mask_id: int = 2,
 ) -> list[list[bool]]:
     """Эталонный генератор матрицы ISO/IEC 18004 (GF(256) RS + чередование блоков + маскирование)."""
+    if version is None:
+        raw_len = len(payload_or_buf.encode("utf-8")) if isinstance(payload_or_buf, str) else ((len(payload_or_buf.bits) + 7) // 8)
+        for cand_v in range(1, 11):
+            ng1, dg1, ng2, dg2 = _QR_BLOCK_TABLE[(cand_v, ec_level)]
+            if (ng1 * dg1 + ng2 * dg2) >= raw_len + 3:
+                version = cand_v
+                break
+        if version is None:
+            version = 10
+
     num_g1, data_g1, num_g2, data_g2 = _QR_BLOCK_TABLE[(version, ec_level)]
     ecc_len = _ECC_CW_PER_BLOCK[(version, ec_level)]
     total_data_cw = num_g1 * data_g1 + num_g2 * data_g2
@@ -546,6 +556,41 @@ class TestQrAnalyzerCore(unittest.TestCase):
         self.assertEqual(redacted, "https://canvas-quish.xyz/auth?token=[REDACTED]&lang=ru")
         self.assertNotIn("super_secret_999", redacted)
         self.assertNotIn("pass123", redacted)
+
+    def test_health_capabilities_qr_zxing_and_safe_qr_image_fetcher(self) -> None:
+        import asyncio
+        import gzip
+        import tempfile
+        from pathlib import Path
+        from unittest.mock import patch
+
+        from backend.app_service import ScannerService
+        from backend.fetcher import fetch_qr_image_bytes
+        from backend.storage import ScanStorage
+
+        with tempfile.TemporaryDirectory() as tmpdir:
+            with ScanStorage(db_path=Path(tmpdir) / "qr_health.db") as store:
+                svc = ScannerService(storage=store)
+                health = svc.get_health()
+                caps = health.get("capabilities", {})
+                self.assertIn("qr_zxing", caps)
+                self.assertIsInstance(caps["qr_zxing"], bool)
+
+        url = "https://remote-qr-test.xyz/auth"
+        png_bytes = render_matrix_to_png_bytes(build_reference_qr_matrix(url, ec_level="M"), scale=5)
+        gz_png = gzip.compress(png_bytes)
+
+        def fake_hop(_u: str, _max_b: int, _t: float):
+            return 200, {"content-type": "image/png", "content-encoding": "gzip"}, gz_png
+
+        async def _run_fetch() -> bytes | None:
+            with patch("backend.fetcher.async_validate_and_resolve_url", return_value=(None, "93.184.216.34")):
+                return await fetch_qr_image_bytes("https://cdn.example.org/qr.png", hop_fn=fake_hop)
+
+        fetched = asyncio.run(_run_fetch())
+        self.assertIsNotNone(fetched)
+        assert fetched is not None
+        self.assertEqual(decode_qr_image_bytes(fetched), url)
 
 
 if __name__ == "__main__":

@@ -57,6 +57,7 @@ def is_aiodns_available() -> bool:
 MAX_HTML_BYTES = 4 * 1024 * 1024     # 4 MB
 MAX_SCRIPT_BYTES = 1 * 1024 * 1024   # 1 MB per external script
 MAX_FAVICON_BYTES = 131_072          # 128 KB hard cap for favicons
+MAX_QR_IMAGE_BYTES = 262_144         # 256 KB hard cap for external QR images
 MAX_REDIRECTS = 7
 MAX_SCRIPT_REDIRECTS = 3
 MAX_FAVICON_REDIRECTS = 3
@@ -720,6 +721,25 @@ async def fetch_favicon_bytes(
         return None
     except Exception:
         return None
+
+
+async def fetch_qr_image_bytes(
+    image_url: str,
+    *,
+    timeout: float = 3.5,
+    max_bytes: int = MAX_QR_IMAGE_BYTES,
+    hop_fn=None,
+) -> Optional[bytes]:
+    """
+    SSRF-безопасная загрузка внешней QR-картинки (<= 256 КБ) с IP-pinning на каждом хопе,
+    блокировкой не-графических медиапотоков/исполняемых файлов и защитой от gzip/deflate-бомб.
+    """
+    return await fetch_favicon_bytes(
+        image_url,
+        timeout=timeout,
+        max_bytes=max_bytes,
+        hop_fn=hop_fn,
+    )
 
 
 async def _fetch_single_script(script_url: str, sem: asyncio.Semaphore, hop_fn=None) -> str:
