@@ -6,7 +6,7 @@ from typing import Optional
 
 from backend.analyzers.dom_analyzer import DomAnalysisResult
 from backend.analyzers.js_analyzer import JsAnalysisResult
-from backend.analyzers.url_analyzer import UrlAnalysisResult
+from backend.analyzers.url_analyzer import HIGH_RISK_TLDS, UrlAnalysisResult, get_registrable_domain
 from backend.analyzers.web3_analyzer import Web3AnalysisResult
 from backend.models import Finding, RecommendedAction, VerdictLevel
 from backend.unpacker import UnpackResult
@@ -57,6 +57,7 @@ _MATURE_SOFT_CAP_BLOCKERS = frozenset(
         "DOM_FAVICON_BRAND_MISMATCH",
         "DOM_QUISHING_MALICIOUS_QR_URL",
         "DOM_QUISHING_SUSPICIOUS_QR_URL",
+        "NET_SUSPICIOUS_MULTI_SAN_CERT",
     }
 )
 
@@ -113,12 +114,51 @@ _VERDICT_PREFIXES: dict[VerdictLevel, str] = {
 }
 
 
+_PHISHING_SAN_AFFIX_RE = re.compile(
+    r"(?:^(?:login|signin|verify|auth|account|update|confirm|recover|unlock|webscr)-"
+    r"|-(?:login|signin|verify|auth|secure|confirm|account|recovery|wallet)$)",
+    re.IGNORECASE,
+)
+
+
+def _find_suspicious_san_neighbors(
+    ssl_san_domains: Optional[list[str]],
+    page_reg_domain: str,
+) -> list[str]:
+    """
+    Находит сторонние соседние домены в SAN сертификата (san_reg != page_reg_domain),
+    относящиеся к HIGH_RISK_TLDS или содержащие фишинговые аффиксы (login-, verify-, -auth, -secure).
+    Дедуплицирует по eTLD+1, чтобы поддомены одного сайта не раздували счётчик.
+    """
+    if not ssl_san_domains:
+        return []
+    clean_page_reg = (page_reg_domain or "").strip().lower().rstrip(".")
+    suspicious: list[str] = []
+    seen_regs: set[str] = set()
+    for raw_san in ssl_san_domains:
+        dom = (raw_san or "").strip().lower().lstrip("*.").rstrip(".")
+        if not dom or "." not in dom:
+            continue
+        san_reg = get_registrable_domain(dom)
+        if not san_reg or san_reg == clean_page_reg or san_reg in seen_regs:
+            continue
+        has_high_risk_tld = any(dom.endswith(tld) for tld in HIGH_RISK_TLDS)
+        non_tld_labels = dom.split(".")[:-1]
+        has_phish_affix = any(_PHISHING_SAN_AFFIX_RE.search(lbl) for lbl in non_tld_labels if lbl)
+        if has_high_risk_tld or has_phish_affix:
+            seen_regs.add(san_reg)
+            suspicious.append(dom)
+    return suspicious
+
+
 @dataclass(frozen=True)
 class _RiskContext:
     has_password_or_seed: bool
     has_first_step_login: bool
     is_young_domain: bool
     is_fresh_tls_cert: bool
+    is_fresh_dv_rdap_blind: bool
+    has_suspicious_san_cluster: bool
     has_hard_attack_signal: bool
     is_reputable_mature_base: bool
     downgraded_combosquat: bool
@@ -265,10 +305,15 @@ def _apply_contextual_adjustments(
     direct_malware_download: Optional[str],
     domain_age_days: Optional[int],
     ssl_cert_age_hours: Optional[int],
+    ssl_issuer: Optional[str] = None,
+    ssl_is_dv: Optional[bool] = None,
+    ssl_san_domains: Optional[list[str]] = None,
+    page_reg_domain: str = "",
 ) -> _RiskContext:
     has_password_or_seed = dom_res.stats.password_inputs > 0 or dom_res.stats.seed_phrase_inputs > 0
     has_first_step_login = dom_res.has_first_step_login_form
     is_young_domain = domain_age_days is not None and domain_age_days <= 30
+    is_mature_180d = domain_age_days is not None and domain_age_days >= 180
     is_fresh_tls_cert = ssl_cert_age_hours is not None and ssl_cert_age_hours <= 48
 
     has_favicon_brand_signal = any(
@@ -353,33 +398,99 @@ def _apply_contextual_adjustments(
     )
     is_established_domain = is_reputable_mature_base and not has_brand_spoof and not dom_res.has_aitm_indicator
 
-    # Свежий TLS-сертификат (<= 48 ч) — вспомогательный сигнал риска на недоверенном незрелом сайте
+    # Правило 1: Свежий DV-сертификат при слепой зоне RDAP (domain_age_days is None, <= 72ч) -> medium (+18).
+    # Автопродление Let's Encrypt/GTS на зрелых (>= 180 дн.), Tranco, OV/EV (ssl_is_dv is False) или
+    # информационных сайтах без форм входа и имитации бренда даёт 0 баллов.
+    has_phishing_page_lure = bool(has_password_or_seed or has_first_step_login or has_brand_spoof)
+    is_fresh_dv_rdap_blind = False
     if (
-        is_fresh_tls_cert
+        ssl_cert_age_hours is not None
+        and ssl_is_dv is not False
         and not url_res.is_trusted_domain
+        and not url_res.is_soft_reputable_domain
         and not is_established_domain
-        and (has_password_or_seed or has_brand_spoof or url_res.has_suspicious_tld_or_host or is_young_domain)
+        and not is_mature_180d
+        and has_phishing_page_lure
     ):
-        all_findings.append(
-            Finding(
-                id="NET_FRESH_TLS_CERT",
-                category="network",
-                severity="low",
-                score_impact=10,
-                title=f"Свежевыпущенный TLS-сертификат (выдан {ssl_cert_age_hours} ч назад)",
-                description=(
-                    "TLS-сертификат сайта был выпущен менее 48 часов назад. В сочетании с формой ввода пароля "
-                    "или молодым доменом это характерный признак только что развернутого фишинга."
-                ),
-                evidence=f"TLS notBefore age: {ssl_cert_age_hours}h",
+        dv_age_threshold = 72 if ssl_is_dv is True else 48
+        if domain_age_days is None and ssl_cert_age_hours <= dv_age_threshold:
+            is_fresh_dv_rdap_blind = True
+            issuer_note = f", Issuer: {ssl_issuer}" if ssl_issuer else ""
+            all_findings.append(
+                Finding(
+                    id="NET_FRESH_TLS_CERT",
+                    category="network",
+                    severity="medium",
+                    score_impact=18,
+                    title=f"Свежевыпущенный DV TLS-сертификат при скрытом возрасте домена ({ssl_cert_age_hours} ч)",
+                    description=(
+                        f"Домен использует только что выпущенный DV-сертификат ({ssl_cert_age_hours} ч назад) "
+                        "в зоне без открытых данных RDAP на странице сбора учётных данных или имитации бренда."
+                    ),
+                    evidence=f"TLS DV age: {ssl_cert_age_hours}h, RDAP: None{issuer_note}",
+                )
             )
-        )
+        elif domain_age_days is not None and is_fresh_tls_cert:
+            all_findings.append(
+                Finding(
+                    id="NET_FRESH_TLS_CERT",
+                    category="network",
+                    severity="low",
+                    score_impact=10,
+                    title=f"Свежевыпущенный TLS-сертификат (выдан {ssl_cert_age_hours} ч назад)",
+                    description=(
+                        "TLS-сертификат сайта был выпущен менее 48 часов назад. В сочетании с формой ввода пароля "
+                        "или молодым доменом это характерный признак только что развернутого фишинга."
+                    ),
+                    evidence=f"TLS notBefore age: {ssl_cert_age_hours}h",
+                )
+            )
+
+    # Правило 2: Фишинговый SAN-кластер соседей в DV-сертификате (NET_SUSPICIOUS_MULTI_SAN_CERT, medium +20)
+    # Не срабатывает на конструкторах сайтов (Wix/Tilda/Bitrix24) с обычными .com/.ru соседями.
+    has_credential_collection = bool(
+        has_password_or_seed
+        or has_first_step_login
+        or dom_res.has_suspicious_password_mechanic
+        or dom_res.has_aitm_indicator
+        or web3_res.touches_wallet_provider
+    )
+    has_suspicious_san_cluster = False
+    if (
+        ssl_valid is True
+        and ssl_is_dv is True
+        and not url_res.is_trusted_domain
+        and not url_res.is_soft_reputable_domain
+        and not is_established_domain
+        and has_credential_collection
+    ):
+        suspicious_neighbors = _find_suspicious_san_neighbors(ssl_san_domains, page_reg_domain)
+        if len(suspicious_neighbors) >= 3:
+            has_suspicious_san_cluster = True
+            sample_str = ", ".join(suspicious_neighbors[:4])
+            all_findings.append(
+                Finding(
+                    id="NET_SUSPICIOUS_MULTI_SAN_CERT",
+                    category="network",
+                    severity="medium",
+                    score_impact=20,
+                    title=f"Фишинговый кластер доменов в SAN TLS-сертификата ({len(suspicious_neighbors)} подозрительных)",
+                    description=(
+                        "DV-сертификат страницы разделяется сразу с несколькими сторонними доменами в зонах "
+                        "повышенного риска (.xyz, .top, .icu и др.) или с фишинговыми префиксами/суффиксами — "
+                        "характерный признак массовой фишинговой панели (cPanel / reverse-proxy кластера)."
+                    ),
+                    evidence=f"Suspicious SAN neighbors ({len(suspicious_neighbors)}): {sample_str}",
+                )
+            )
 
     return _RiskContext(
         has_password_or_seed=has_password_or_seed,
         has_first_step_login=has_first_step_login,
         is_young_domain=is_young_domain,
         is_fresh_tls_cert=is_fresh_tls_cert,
+        is_fresh_dv_rdap_blind=is_fresh_dv_rdap_blind,
+        has_suspicious_san_cluster=has_suspicious_san_cluster,
         has_hard_attack_signal=has_hard_attack_signal,
         is_reputable_mature_base=is_reputable_mature_base,
         downgraded_combosquat=downgraded_combosquat,
@@ -400,7 +511,7 @@ def _apply_compound_synergies(
     ssl_valid: Optional[bool],
     domain_age_days: Optional[int],
 ) -> None:
-    # Комбинация 1: Форма ввода учетных данных (или 1-й шаг логина с признаком подделки/AiTM)
+    # Комбинация 1: Форма ввода учетных данных (или 1-й шаг логина с признаком подделки/AiTM/свежим DV при RDAP=None)
     is_password_phish = ctx.has_password_or_seed and (
         ctx.has_brand_spoof
         or dom_res.has_suspicious_password_mechanic
@@ -408,11 +519,16 @@ def _apply_compound_synergies(
         or url_res.has_suspicious_tld_or_host
         or ssl_valid is False
         or ctx.is_young_domain
-        or (ctx.is_fresh_tls_cert and domain_age_days is None)
+        or ctx.is_fresh_dv_rdap_blind
+        or ctx.has_suspicious_san_cluster
         or (bool(unpack_res.unpacked_fragments) and not ctx.is_established_domain)
     )
     is_first_step_phish = ctx.has_first_step_login and (
-        ctx.has_brand_spoof or dom_res.has_aitm_indicator or dom_res.has_suspicious_password_mechanic
+        ctx.has_brand_spoof
+        or dom_res.has_aitm_indicator
+        or dom_res.has_suspicious_password_mechanic
+        or ctx.is_fresh_dv_rdap_blind
+        or ctx.has_suspicious_san_cluster
     )
     if not url_res.is_trusted_domain and (is_password_phish or is_first_step_phish):
         favicon_brand = ""
@@ -575,6 +691,10 @@ def compute_contextual_risk(
     domain_age_days: Optional[int] = None,
     ssl_cert_age_hours: Optional[int] = None,
     is_user_allowlisted: bool = False,
+    ssl_issuer: Optional[str] = None,
+    ssl_is_dv: Optional[bool] = None,
+    ssl_san_domains: Optional[list[str]] = None,
+    page_reg_domain: str = "",
 ) -> tuple[int, VerdictLevel, str, list[Finding]]:
     """
     Контекстный движок оценки риска v3.1:
@@ -604,6 +724,10 @@ def compute_contextual_risk(
         direct_malware_download=direct_malware_download,
         domain_age_days=domain_age_days,
         ssl_cert_age_hours=ssl_cert_age_hours,
+        ssl_issuer=ssl_issuer,
+        ssl_is_dv=ssl_is_dv,
+        ssl_san_domains=ssl_san_domains,
+        page_reg_domain=page_reg_domain,
     )
 
     _apply_compound_synergies(

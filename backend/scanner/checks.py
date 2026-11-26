@@ -19,9 +19,19 @@ def status_from_findings(items: list[Finding]) -> tuple[CheckStatus, str]:
 def _build_ssl_check(req: ScanRequest, fetch_res) -> CheckItem:
     final_scheme = urllib.parse.urlsplit(fetch_res.final_url or req.url).scheme.lower()
     if fetch_res.ssl_valid is True:
+        meta_parts: list[str] = []
+        issuer = getattr(fetch_res, "ssl_issuer", None)
+        if issuer:
+            meta_parts.append(str(issuer))
+        age_hours = getattr(fetch_res, "ssl_cert_age_hours", None)
+        if age_hours is not None:
+            meta_parts.append(f"возраст: {age_hours} ч.")
+        san_domains = getattr(fetch_res, "ssl_cert_san_domains", None) or []
+        if san_domains:
+            meta_parts.append(f"SAN: {len(san_domains)}")
         ssl_detail = (
-            f"Действительный HTTPS-сертификат (возраст: {fetch_res.ssl_cert_age_hours} ч.)"
-            if fetch_res.ssl_cert_age_hours is not None
+            f"Действительный HTTPS ({' • '.join(meta_parts)})"
+            if meta_parts
             else "Действительный HTTPS-сертификат"
         )
         return CheckItem(id="ssl_tls", label="SSL / HTTPS", status="pass", group="network", detail=ssl_detail)

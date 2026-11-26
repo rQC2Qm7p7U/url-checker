@@ -57,6 +57,8 @@ class NetworkInfo:
     ssl_valid: Optional[bool] = None
     ssl_error: Optional[str] = None
     ssl_cert_age_hours: Optional[int] = None
+    ssl_issuer: Optional[str] = None
+    ssl_san_count: int = 0
     domain_age_days: Optional[int] = None
     fetch_error: Optional[str] = None
 
@@ -116,6 +118,8 @@ class ScanReport:
             ssl_valid=net_raw.get("ssl_valid"),
             ssl_error=net_raw.get("ssl_error"),
             ssl_cert_age_hours=net_raw.get("ssl_cert_age_hours"),
+            ssl_issuer=net_raw.get("ssl_issuer"),
+            ssl_san_count=int(net_raw.get("ssl_san_count", 0) or 0),
             domain_age_days=net_raw.get("domain_age_days"),
             fetch_error=net_raw.get("fetch_error"),
         )

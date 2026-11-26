@@ -215,6 +215,16 @@ def _build_user_blocklist_report(
             ssl_valid=fetch_res.ssl_valid if fetch_res is not None else None,
             ssl_error=fetch_res.ssl_error if fetch_res is not None else None,
             ssl_cert_age_hours=fetch_res.ssl_cert_age_hours if fetch_res is not None else None,
+            ssl_issuer=(
+                fetch_res.ssl_issuer
+                if (fetch_res is not None and fetch_res.ssl_valid is True)
+                else None
+            ),
+            ssl_san_count=(
+                len(fetch_res.ssl_cert_san_domains)
+                if (fetch_res is not None and fetch_res.ssl_valid is True)
+                else 0
+            ),
             domain_age_days=None,
             fetch_error=fetch_res.error if fetch_res is not None else None,
         ),
@@ -900,6 +910,10 @@ async def execute_scan(
         domain_age_days=rep_res.domain_age_days,
         ssl_cert_age_hours=fetch_res.ssl_cert_age_hours,
         is_user_allowlisted=is_user_allowlisted,
+        ssl_issuer=fetch_res.ssl_issuer if fetch_res.ssl_valid is True else None,
+        ssl_is_dv=fetch_res.ssl_is_dv if fetch_res.ssl_valid is True else None,
+        ssl_san_domains=tls_san_domains,
+        page_reg_domain=page_reg_domain,
     )
 
     recommended_action = compute_recommended_action(verdict, risk_score, sorted_findings)
@@ -943,6 +957,8 @@ async def execute_scan(
             ssl_valid=fetch_res.ssl_valid,
             ssl_error=fetch_res.ssl_error,
             ssl_cert_age_hours=fetch_res.ssl_cert_age_hours,
+            ssl_issuer=fetch_res.ssl_issuer if fetch_res.ssl_valid is True else None,
+            ssl_san_count=len(fetch_res.ssl_cert_san_domains) if fetch_res.ssl_valid is True else 0,
             domain_age_days=rep_res.domain_age_days,
             fetch_error=fetch_res.error,
         ),

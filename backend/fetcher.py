@@ -136,6 +136,8 @@ class FetchResult:
     ssl_error: Optional[str] = None
     ssl_cert_age_hours: Optional[int] = None
     ssl_cert_san_domains: list[str] = field(default_factory=list)
+    ssl_issuer: Optional[str] = None
+    ssl_is_dv: Optional[bool] = None
     ssrf_redirect_blocked: Optional[str] = None
     direct_malware_download: Optional[str] = None
     html_text: str = ""
@@ -508,15 +510,37 @@ async def async_validate_and_resolve_url(
     return parsed, verified_ip
 
 
-def _extract_cert_metadata(ssl_sock: ssl.SSLSocket) -> tuple[Optional[int], list[str]]:
+def _parse_rdn_fields(rdn_seq: object) -> dict[str, str]:
+    fields: dict[str, str] = {}
+    if not isinstance(rdn_seq, (tuple, list)):
+        return fields
+    for rdn in rdn_seq:
+        if not isinstance(rdn, (tuple, list)):
+            continue
+        for pair in rdn:
+            if isinstance(pair, (tuple, list)) and len(pair) >= 2:
+                key = str(pair[0]).strip()
+                val = str(pair[1]).strip()
+                if key and val and key not in fields:
+                    fields[key] = val
+    return fields
+
+
+def _extract_cert_metadata(
+    ssl_sock: ssl.SSLSocket,
+) -> tuple[Optional[int], list[str], Optional[str], Optional[bool]]:
     """
-    Извлекает возраст TLS-сертификата (в часах) из notBefore и список DNS-доменов из subjectAltName (SAN)
-    без дополнительных сетевых запросов. Вызывается только после строгой CA-валидации сертификата.
+    Извлекает метаданные TLS-сертификата на этапе хендшейка (0 лишних сетевых запросов):
+    - возраст сертификата (в часах) из notBefore;
+    - список DNS-доменов из subjectAltName (SAN);
+    - имя центра сертификации (Issuer O= / CN=, до 100 символов);
+    - флаг DV-сертификата (True, если в Subject отсутствует organizationName).
+    Вызывается только после строгой CA-валидации сертификата.
     """
     try:
         cert = ssl_sock.getpeercert()
         if not cert:
-            return None, []
+            return None, [], None, None
         age_hours: Optional[int] = None
         not_before = cert.get("notBefore")
         if not_before and isinstance(not_before, str):
@@ -542,14 +566,22 @@ def _extract_cert_metadata(ssl_sock: ssl.SSLSocket) -> tuple[Optional[int], list
                 san_domains.append(dom)
                 if len(san_domains) >= 200:
                     break
-        return age_hours, san_domains
+
+        issuer_fields = _parse_rdn_fields(cert.get("issuer"))
+        raw_issuer = issuer_fields.get("organizationName") or issuer_fields.get("commonName") or ""
+        ssl_issuer: Optional[str] = raw_issuer[:100] if raw_issuer else None
+
+        subject_fields = _parse_rdn_fields(cert.get("subject"))
+        ssl_is_dv: Optional[bool] = not bool(subject_fields.get("organizationName"))
+
+        return age_hours, san_domains, ssl_issuer, ssl_is_dv
     except Exception:
-        return None, []
+        return None, [], None, None
 
 
 def _extract_cert_age_hours(ssl_sock: ssl.SSLSocket) -> Optional[int]:
     """Извлекает возраст TLS-сертификата (в часах) из поля notBefore без дополнительных запросов."""
-    age_hours, _ = _extract_cert_metadata(ssl_sock)
+    age_hours, *_ = _extract_cert_metadata(ssl_sock)
     return age_hours
 
 
@@ -558,15 +590,23 @@ def _open_https_connection(
     hostname: str,
     port: int,
     timeout: float,
-) -> tuple[http.client.HTTPConnection, bool, Optional[str], Optional[int], list[str]]:
+) -> tuple[
+    http.client.HTTPConnection,
+    bool,
+    Optional[str],
+    Optional[int],
+    list[str],
+    Optional[str],
+    Optional[bool],
+]:
     strict_ctx = ssl.create_default_context()
     raw_sock = socket.create_connection((verified_ip, port), timeout=timeout)
     try:
         ssl_sock = strict_ctx.wrap_socket(raw_sock, server_hostname=hostname)
-        cert_age_hours, cert_san_domains = _extract_cert_metadata(ssl_sock)
+        cert_age_hours, cert_san_domains, cert_issuer, cert_is_dv = _extract_cert_metadata(ssl_sock)
         conn = http.client.HTTPConnection(hostname, port, timeout=timeout)
         conn.sock = ssl_sock
-        return conn, True, None, cert_age_hours, cert_san_domains
+        return conn, True, None, cert_age_hours, cert_san_domains, cert_issuer, cert_is_dv
     except ssl.SSLError as ssl_exc:
         try:
             raw_sock.close()
@@ -586,7 +626,7 @@ def _open_https_connection(
             raise
         conn = http.client.HTTPConnection(hostname, port, timeout=timeout)
         conn.sock = ssl_sock2
-        return conn, False, str(ssl_exc)[:180], None, []
+        return conn, False, str(ssl_exc)[:180], None, [], None, None
     except Exception:
         try:
             raw_sock.close()
@@ -601,10 +641,22 @@ def _sync_http_get_hop(
     timeout: float = 5.0,
     pre_resolved: Optional[tuple[urllib.parse.SplitResult, str]] = None,
     allow_image_bytes: bool = False,
-) -> tuple[int, dict[str, str], bytes, str, Optional[bool], Optional[str], Optional[int], list[str]]:
+) -> tuple[
+    int,
+    dict[str, str],
+    bytes,
+    str,
+    Optional[bool],
+    Optional[str],
+    Optional[int],
+    list[str],
+    Optional[str],
+    Optional[bool],
+]:
     """
     Выполняет один HTTP/HTTPS запрос, используя уже проверенный pre_resolved=(parsed, verified_ip)
     без повторного DNS-запроса, и проверяет Content-Type/Content-Disposition до чтения бинарного тела.
+    Поля ssl_issuer [8] и ssl_is_dv [9] добавлены строго в конец кортежа для обратной совместимости.
     """
     if pre_resolved is not None:
         parsed, verified_ip = pre_resolved
@@ -631,11 +683,19 @@ def _sync_http_get_hop(
     ssl_error: Optional[str] = None
     ssl_cert_age_hours: Optional[int] = None
     ssl_cert_san_domains: list[str] = []
+    ssl_issuer: Optional[str] = None
+    ssl_is_dv: Optional[bool] = None
 
     if scheme == "https":
-        conn, ssl_valid, ssl_error, ssl_cert_age_hours, ssl_cert_san_domains = _open_https_connection(
-            verified_ip, hostname, port, timeout
-        )
+        (
+            conn,
+            ssl_valid,
+            ssl_error,
+            ssl_cert_age_hours,
+            ssl_cert_san_domains,
+            ssl_issuer,
+            ssl_is_dv,
+        ) = _open_https_connection(verified_ip, hostname, port, timeout)
     else:
         conn = http.client.HTTPConnection(verified_ip, port, timeout=timeout)
 
@@ -652,11 +712,33 @@ def _sync_http_get_hop(
         blocked_prefixes = NON_FAVICON_MEDIA_PREFIXES if allow_image_bytes else NON_HTML_MEDIA_PREFIXES
         # Не выкачиваем бинарные исполняемые файлы и тяжелые медиапотоки
         if detect_direct_binary_malware(url, ct, cd) or mime_base.startswith(blocked_prefixes):
-            return status, resp_headers, b"", verified_ip, ssl_valid, ssl_error, ssl_cert_age_hours, ssl_cert_san_domains
+            return (
+                status,
+                resp_headers,
+                b"",
+                verified_ip,
+                ssl_valid,
+                ssl_error,
+                ssl_cert_age_hours,
+                ssl_cert_san_domains,
+                ssl_issuer,
+                ssl_is_dv,
+            )
 
         read_limit = (max_bytes + 1) if allow_image_bytes else max_bytes
         body = resp.read(read_limit)
-        return status, resp_headers, body, verified_ip, ssl_valid, ssl_error, ssl_cert_age_hours, ssl_cert_san_domains
+        return (
+            status,
+            resp_headers,
+            body,
+            verified_ip,
+            ssl_valid,
+            ssl_error,
+            ssl_cert_age_hours,
+            ssl_cert_san_domains,
+            ssl_issuer,
+            ssl_is_dv,
+        )
     finally:
         conn.close()
 
@@ -850,23 +932,14 @@ async def safe_fetch_page(
                 status, resp_headers, raw_body, verified_ip, ssl_valid, ssl_error = hop_out[:6]
                 ssl_cert_age_hours = hop_out[6] if len(hop_out) > 6 else None
                 ssl_cert_san_domains = list(hop_out[7]) if len(hop_out) > 7 and hop_out[7] else []
+                ssl_issuer = hop_out[8] if len(hop_out) > 8 else None
+                ssl_is_dv = hop_out[9] if len(hop_out) > 9 else None
             elif _is_safe_demo_loopback(p_cur) and p_cur.path.rstrip("/") == "/demo/ssrf-redirect":
                 qs = urllib.parse.parse_qs(p_cur.query)
                 target_loc = qs.get(
                     "target",
                     ["http://169.254.169.254/latest/meta-data/iam/security-credentials/"],
                 )[0]
-                status, resp_headers, raw_body, verified_ip, ssl_valid, ssl_error, ssl_cert_age_hours, ssl_cert_san_domains = (
-                    302,
-                    {"location": target_loc},
-                    b"",
-                    "127.0.0.1",
-                    None,
-                    None,
-                    None,
-                    [],
-                )
-            else:
                 (
                     status,
                     resp_headers,
@@ -876,9 +949,29 @@ async def safe_fetch_page(
                     ssl_error,
                     ssl_cert_age_hours,
                     ssl_cert_san_domains,
-                ) = await asyncio.to_thread(
+                    ssl_issuer,
+                    ssl_is_dv,
+                ) = (
+                    302,
+                    {"location": target_loc},
+                    b"",
+                    "127.0.0.1",
+                    None,
+                    None,
+                    None,
+                    [],
+                    None,
+                    None,
+                )
+            else:
+                hop_out = await asyncio.to_thread(
                     _sync_http_get_hop, current_url, MAX_HTML_BYTES, 5.0, resolved_hop
                 )
+                status, resp_headers, raw_body, verified_ip, ssl_valid, ssl_error = hop_out[:6]
+                ssl_cert_age_hours = hop_out[6] if len(hop_out) > 6 else None
+                ssl_cert_san_domains = list(hop_out[7]) if len(hop_out) > 7 and hop_out[7] else []
+                ssl_issuer = hop_out[8] if len(hop_out) > 8 else None
+                ssl_is_dv = hop_out[9] if len(hop_out) > 9 else None
 
             result.status_code = status
             result.content_type = resp_headers.get("content-type", "")
@@ -888,7 +981,14 @@ async def safe_fetch_page(
                 result.ssl_error = ssl_error
             if ssl_cert_age_hours is not None:
                 result.ssl_cert_age_hours = ssl_cert_age_hours
-            result.ssl_cert_san_domains = ssl_cert_san_domains if ssl_valid is True else []
+            if ssl_valid is True:
+                result.ssl_cert_san_domains = ssl_cert_san_domains
+                result.ssl_issuer = str(ssl_issuer)[:100] if ssl_issuer else None
+                result.ssl_is_dv = bool(ssl_is_dv) if ssl_is_dv is not None else None
+            else:
+                result.ssl_cert_san_domains = []
+                result.ssl_issuer = None
+                result.ssl_is_dv = None
 
             if status in {301, 302, 303, 307, 308}:
                 location = resp_headers.get("location")
@@ -1125,7 +1225,7 @@ def _sync_unshorten_hop(
     }
 
     if scheme == "https":
-        conn, _, _, _, _ = _open_https_connection(verified_ip, hostname, port, timeout)
+        conn, *_ = _open_https_connection(verified_ip, hostname, port, timeout)
     else:
         conn = http.client.HTTPConnection(verified_ip, port, timeout=timeout)
 
