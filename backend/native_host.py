@@ -85,7 +85,7 @@ async def handle_native_request(msg: dict[str, Any]) -> dict[str, Any]:
             return {
                 "id": req_id,
                 "ok": True,
-                "data": default_scanner_service.get_dnr_blocklist(payload.get("max_domains", 2000)),
+                "data": default_scanner_service.get_dnr_blocklist(payload.get("max_domains", 3000)),
             }
 
         if action == "refresh_feeds":

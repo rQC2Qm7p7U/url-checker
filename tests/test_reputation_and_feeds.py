@@ -701,11 +701,26 @@ class TestReputationAndFeeds(unittest.TestCase):
         with patch.object(
             intel_feeds,
             "get_loaded_counts",
-            return_value={"tranco": 1000, "openphish": 250, "urlhaus": 500, "metamask": 1200},
+            return_value={
+                "tranco": 1000,
+                "openphish": 250,
+                "urlhaus": 500,
+                "threatfox": 320,
+                "scamsniffer": 1500,
+                "metamask": 1200,
+            },
         ), patch.object(
             intel_feeds,
             "check_threat_feeds_all",
             return_value={"openphish": None, "urlhaus": None},
+        ), patch.object(
+            intel_feeds,
+            "check_threatfox_ioc",
+            return_value=None,
+        ), patch.object(
+            intel_feeds,
+            "check_scamsniffer_domain",
+            return_value=None,
         ), patch.object(
             intel_feeds,
             "check_web3_phishing_domain",
@@ -749,7 +764,9 @@ class TestReputationAndFeeds(unittest.TestCase):
             "virustotal",
             "urlscan",
             "urlhaus",
+            "threatfox",
             "openphish",
+            "scamsniffer",
             "metamask",
             "ssl_tls",
             "domain_age",
@@ -816,6 +833,215 @@ class TestReputationAndFeeds(unittest.TestCase):
         self.assertEqual(bad_map["openphish"].status, "pass")
         self.assertEqual(bad_map["google_safe_browsing"].status, "skipped")
         self.assertIn("API-ключ", bad_map["google_safe_browsing"].detail)
+
+    # =========================================================================
+    # 26. Тесты ScamSniffer, ThreatFox API v1, анти-отравления, поддоменов 4-го уровня,
+    #     проверки всей redirect_chain и Round-Robin балансировки DNR (3000)
+    # =========================================================================
+    def test_scamsniffer_threatfox_subdomains_redirect_chain_and_dnr_round_robin(self) -> None:
+        import io
+        import json
+        import subprocess
+        import sys
+        import zipfile
+        from backend.intel_feeds import (
+            IntelFeedsManager,
+            intel_feeds,
+            parse_scamsniffer_domains_json,
+            parse_threatfox_iocs_payload,
+        )
+        from backend.secrets_store import api_secrets
+
+        # 1) Отсутствие циклических импортов при прямом импорте backend.intel_feeds с нуля
+        proc = subprocess.run(
+            [sys.executable, "-B", "-c", "import backend.intel_feeds as m; assert 'google.com' in m._EXACT_TRUSTED_HOSTS"],
+            capture_output=True,
+            text=True,
+            timeout=10,
+            check=False,
+        )
+        self.assertEqual(proc.returncode, 0, msg=proc.stderr)
+
+        # 2) Парсинг ScamSniffer с защитой холодного старта (brands.json + UGC + Tranco)
+        raw_ss = json.dumps([
+            "inferno-drainer-claim.xyz",
+            "pink-ton-airdrop.top:8443",
+            "uniswap.org",          # официальный бренд из brands.json -> отфильтрован
+            "docs.google.com",      # UGC -> отфильтрован
+            "nytimes.com",          # Tranco -> отфильтрован
+        ])
+        parsed_ss = parse_scamsniffer_domains_json(raw_ss, tranco_domains=frozenset({"nytimes.com"}))
+        self.assertEqual(parsed_ss, ["inferno-drainer-claim.xyz", "pink-ton-airdrop.top"])
+
+        # 3) Парсинг ThreatFox API v1 (confidence >= 75, очистка :port, прозрачный ZIP fallback)
+        tf_json_obj = {
+            "query_status": "ok",
+            "data": [
+                {"ioc": "https://stealer-gate.monster/panel/gate.php", "ioc_type": "url", "confidence_level": 90},
+                {"ioc": "c2.lumma-node.icu:8080", "ioc_type": "domain", "confidence_level": 75},
+                {"ioc": "low-conf-noise.xyz", "ioc_type": "domain", "confidence_level": 50},
+                {"ioc": "raw.githubusercontent.com", "ioc_type": "domain", "confidence_level": 100},
+                {"ioc": "google.com", "ioc_type": "domain", "confidence_level": 100},
+                {"ioc": "198.51.100.77:4444", "ioc_type": "ip:port", "confidence_level": 100},
+            ],
+        }
+        tf_urls, tf_doms = parse_threatfox_iocs_payload(json.dumps(tf_json_obj).encode("utf-8"))
+        self.assertEqual(tf_urls, ["https://stealer-gate.monster/panel/gate.php"])
+        self.assertEqual(tf_doms, ["c2.lumma-node.icu"])
+
+        # Прозрачная распаковка ZIP при PK\x03\x04
+        zbuf = io.BytesIO()
+        with zipfile.ZipFile(zbuf, "w", compression=zipfile.ZIP_DEFLATED) as zf:
+            zf.writestr("threatfox_recent.json", json.dumps(tf_json_obj))
+        zip_urls, zip_doms = parse_threatfox_iocs_payload(zbuf.getvalue())
+        self.assertEqual(zip_urls, ["https://stealer-gate.monster/panel/gate.php"])
+        self.assertEqual(zip_doms, ["c2.lumma-node.icu"])
+
+        # 4) Без urlhaus_auth_key threatfox НЕ попадает в stale_feeds; с ключом — соблюдает cooldown и маскирует секрет
+        with tempfile.TemporaryDirectory() as tmpdir:
+            mgr = IntelFeedsManager(data_dir=Path(tmpdir))
+            with patch.object(api_secrets, "get_key", return_value=""):
+                st_no_key = mgr.status()
+                self.assertNotIn("threatfox", st_no_key["stale_feeds"])
+                self.assertNotIn("urlhaus", st_no_key["stale_feeds"])
+                self.assertIn("scamsniffer", st_no_key["stale_feeds"])
+
+            secret_val = "abusech_secret_token_777"
+            with patch.object(api_secrets, "get_key", side_effect=lambda k: secret_val if k == "urlhaus_auth_key" else ""):
+                st_with_key = mgr.status()
+                self.assertIn("threatfox", st_with_key["stale_feeds"])
+
+                # Проверяем порядок плана ("tranco" первым), маскирование ключа и Fair Use cooldown 5 минут
+                called_order: list[str] = []
+
+                def fake_download(url: str, max_bytes: int, **kwargs):
+                    called_order.append(url)
+                    if "tranco" in url:
+                        zb = io.BytesIO()
+                        with zipfile.ZipFile(zb, "w") as z:
+                            rows = "\n".join(f"{i},trusted-{i}.org" for i in range(1, 520))
+                            z.writestr("top-1m.csv", rows)
+                        return zb.getvalue()
+                    if "scamsniffer" in url:
+                        # Включаем trusted-1.org, чтобы убедиться, что уже обновлённый на шаге 1 Tranco его отсечёт!
+                        items = ["trusted-1.org", *(f"drainer-{i}.xyz" for i in range(120))]
+                        return json.dumps(items).encode("utf-8")
+                    if "threatfox" in url:
+                        raise RuntimeError(f"Upstream error with key={secret_val}")
+                    if "openphish" in url:
+                        return ("\n".join(f"https://phish-{i}.top/login" for i in range(10))).encode("utf-8")
+                    if "urlhaus" in url:
+                        return ("\n".join(f'"1","2026-11-20","https://uh-{i}.icu/a.exe","online"' for i in range(10))).encode("utf-8")
+                    if "MetaMask" in url:
+                        return json.dumps({"blacklist": [f"mm-{i}.cfd" for i in range(120)]}).encode("utf-8")
+                    return b""
+
+                with patch("backend.intel_feeds._download_feed_bytes", side_effect=fake_download):
+                    mgr.refresh_stale_feeds_sync(force=True)
+                    self.assertTrue(called_order[0].startswith("https://tranco-list.eu/"))
+                    self.assertIsNone(mgr.check_scamsniffer_domain("trusted-1.org", "trusted-1.org"))
+                    self.assertEqual(mgr.check_scamsniffer_domain("drainer-5.xyz", "drainer-5.xyz"), "drainer-5.xyz")
+                    err_tf = mgr.status()["last_errors"].get("threatfox", "")
+                    self.assertIn("***", err_tf)
+                    self.assertNotIn(secret_val, err_tf)
+
+                    # Повторный force=True сразу же НЕ дёргает ThreatFox повторно (Fair Use 5 мин)
+                    called_order.clear()
+                    mgr.refresh_stale_feeds_sync(force=True)
+                    self.assertFalse(any("threatfox" in u for u in called_order))
+
+            # 5) Динамическое анти-отравление при чтении + поиск поддоменов 4-го уровня (a.b.evil.com -> b.evil.com)
+            mgr.set_in_memory_feeds(
+                tranco_domains=set(),
+                scamsniffer_domains={"b.evil-drainer.com", "later-tranco.org"},
+                threatfox_domains={"sub.c2- redirector.net".replace(" ", "")},
+                metamask_domains={"deep.wallet-steal.org"},
+            )
+            self.assertEqual(
+                mgr.check_scamsniffer_domain("a.b.evil-drainer.com", "evil-drainer.com"),
+                "b.evil-drainer.com",
+            )
+            self.assertEqual(
+                mgr.check_web3_phishing_domain("x.y.deep.wallet-steal.org", "wallet-steal.org"),
+                "deep.wallet-steal.org",
+            )
+            # Как только later-tranco.org попадает в Tranco — он мгновенно исключается при чтении
+            mgr._tranco_domains = frozenset({"later-tranco.org"})
+            self.assertIsNone(mgr.check_scamsniffer_domain("later-tranco.org", "later-tranco.org"))
+
+            # 6) Round-Robin балансировка DNR (3000): переполненный OpenPhish не вытесняет Web3/ThreatFox фиды
+            mgr.set_in_memory_feeds(
+                tranco_domains={"google.com"},
+                openphish_urls={f"https://op-flood-{i}.xyz/login" for i in range(4000)},
+                urlhaus_urls={"http://198.51.100.99/bin.exe", "https://uh-host-1.icu/bin.exe"},
+                threatfox_domains={"tf-c2-host.monster"},
+                scamsniffer_domains={"ss-web3-drain.top"},
+                metamask_domains={"mm-seed-steal.cfd"},
+            )
+            dnr_list = mgr.export_dnr_blocklist()
+            self.assertEqual(len(dnr_list), 3000)
+            self.assertIn("uh-host-1.icu", dnr_list)
+            self.assertIn("tf-c2-host.monster", dnr_list)
+            self.assertIn("ss-web3-drain.top", dnr_list)
+            self.assertIn("mm-seed-steal.cfd", dnr_list)
+            self.assertNotIn("198.51.100.99", dnr_list)
+
+        # 7) Сквозная проверка промежуточного хопа в redirect_chain (ThreatFox) и ScamSniffer -> CRITICAL + hard_block
+        orig_state = (
+            intel_feeds._scamsniffer_domains,
+            intel_feeds._threatfox_urls,
+            intel_feeds._threatfox_domains,
+        )
+        try:
+            intel_feeds.set_in_memory_feeds(
+                scamsniffer_domains={"sub.angel-drainer.xyz"},
+                threatfox_domains={"tds-hop.malware-gate.icu"},
+            )
+            # 7a. Промежуточный TDS-редирект ведёт на безобидный конечный сайт, но перехватывается по redirect_chain
+            tds_fetch = FetchResult(
+                final_url="https://benign-landing.example/welcome",
+                redirect_chain=[
+                    "https://promo-link.example/start",
+                    "https://node1.tds-hop.malware-gate.icu/jump",
+                    "https://benign-landing.example/welcome",
+                ],
+                status_code=200,
+                content_type="text/html; charset=utf-8",
+                ip_address="93.184.216.34",
+                ssl_valid=True,
+                html_text="<html><body><h1>Welcome</h1></body></html>",
+            )
+            with patch("backend.main.safe_fetch_page", return_value=tds_fetch):
+                rep_tf = asyncio.run(
+                    execute_scan(ScanRequest(url="https://promo-link.example/start", force_rescan=True))
+                )
+                self.assertEqual(rep_tf.verdict, "CRITICAL")
+                self.assertEqual(rep_tf.recommended_action, "hard_block")
+                self.assertIn("REP_THREATFOX_IOC", {f.id for f in rep_tf.findings})
+
+            # 7b. Поддомен 4-го уровня dapp.v2.sub.angel-drainer.xyz ловится ScamSniffer -> CRITICAL + hard_block
+            ss_fetch = FetchResult(
+                final_url="https://dapp.v2.sub.angel-drainer.xyz/claim",
+                redirect_chain=["https://dapp.v2.sub.angel-drainer.xyz/claim"],
+                status_code=200,
+                content_type="text/html; charset=utf-8",
+                ip_address="93.184.216.34",
+                ssl_valid=True,
+                html_text="<html><body><p>Claim</p></body></html>",
+            )
+            with patch("backend.main.safe_fetch_page", return_value=ss_fetch):
+                rep_ss = asyncio.run(
+                    execute_scan(ScanRequest(url="https://dapp.v2.sub.angel-drainer.xyz/claim", force_rescan=True))
+                )
+                self.assertEqual(rep_ss.verdict, "CRITICAL")
+                self.assertEqual(rep_ss.recommended_action, "hard_block")
+                self.assertIn("REP_SCAMSNIFFER_WEB3", {f.id for f in rep_ss.findings})
+        finally:
+            (
+                intel_feeds._scamsniffer_domains,
+                intel_feeds._threatfox_urls,
+                intel_feeds._threatfox_domains,
+            ) = orig_state
 
 
 if __name__ == "__main__":

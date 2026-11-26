@@ -53,13 +53,13 @@ def _evaluate_local_url_feeds(
             group="reputation",
             detail="Ссылка найдена в базе активного фишинга OpenPhish",
         )
-    elif feed_counts["openphish"] > 0:
+    elif feed_counts.get("openphish", 0) > 0:
         openphish_check = CheckItem(
             id="openphish",
             label="OpenPhish",
             status="pass",
             group="reputation",
-            detail=f"Угроз нет (локальная база: {feed_counts['openphish']} URL)",
+            detail=f"Угроз нет (локальная база: {feed_counts.get('openphish', 0)} URL)",
         )
     else:
         openphish_check = CheckItem(
@@ -89,13 +89,13 @@ def _evaluate_local_url_feeds(
             group="reputation",
             detail="Ссылка найдена в базе вредоносных URL URLhaus (abuse.ch)",
         )
-    elif feed_counts["urlhaus"] > 0:
+    elif feed_counts.get("urlhaus", 0) > 0:
         urlhaus_check = CheckItem(
             id="urlhaus",
             label="URLhaus",
             status="pass",
             group="reputation",
-            detail=f"Угроз нет (локальная база: {feed_counts['urlhaus']} URL)",
+            detail=f"Угроз нет (локальная база: {feed_counts.get('urlhaus', 0)} URL)",
         )
     else:
         has_uh_key = bool(api_secrets.get_key("urlhaus_auth_key"))
@@ -114,13 +114,118 @@ def _evaluate_local_url_feeds(
     return openphish_check, urlhaus_check
 
 
-def _evaluate_metamask_feed(
-    hostname: str,
-    reg_domain: str,
+def _evaluate_threatfox_feed(
+    urls_to_check: list[str],
+    chain_hosts: list[str],
     feed_counts: dict[str, int],
     findings: list[Finding],
 ) -> CheckItem:
-    mm_hit = intel_feeds.check_web3_phishing_domain(hostname, reg_domain)
+    tf_hit = intel_feeds.check_threatfox_ioc(urls_to_check, extra_hosts=chain_hosts)
+    tf_count = feed_counts.get("threatfox", 0)
+    if tf_hit:
+        findings.append(
+            Finding(
+                id="REP_THREATFOX_IOC",
+                category="exploit_js",
+                severity="critical",
+                score_impact=90,
+                title="Подтверждённый индикатор компрометации в базе ThreatFox (abuse.ch)",
+                description=(
+                    "Адрес или домен найден среди высокодостоверных индикаторов малвари, стиллеров "
+                    "и C2-серверов abuse.ch ThreatFox (confidence >= 75)."
+                ),
+                evidence=f"ThreatFox IOC match: {tf_hit[:200]}",
+            )
+        )
+        return CheckItem(
+            id="threatfox",
+            label="ThreatFox",
+            status="fail",
+            group="reputation",
+            detail="Совпадение с базой индикаторов малвари/C2 ThreatFox (abuse.ch)",
+        )
+    if tf_count > 0:
+        return CheckItem(
+            id="threatfox",
+            label="ThreatFox",
+            status="pass",
+            group="reputation",
+            detail=f"Угроз нет (локальная база: {tf_count} IOC)",
+        )
+    has_uh_key = bool(api_secrets.get_key("urlhaus_auth_key"))
+    return CheckItem(
+        id="threatfox",
+        label="ThreatFox",
+        status="skipped",
+        group="reputation",
+        detail=(
+            "Локальная база ThreatFox ещё не загружена"
+            if has_uh_key
+            else "База ThreatFox не загружена (нужен бесплатный abuse.ch Auth-Key)"
+        ),
+    )
+
+
+def _evaluate_scamsniffer_feed(
+    hostname: str,
+    reg_domain: str,
+    chain_hosts: list[str],
+    feed_counts: dict[str, int],
+    findings: list[Finding],
+) -> CheckItem:
+    ss_hit = intel_feeds.check_scamsniffer_domain(hostname, reg_domain, extra_hosts=chain_hosts)
+    ss_count = feed_counts.get("scamsniffer", 0)
+    if ss_hit:
+        findings.append(
+            Finding(
+                id="REP_SCAMSNIFFER_WEB3",
+                category="web3_drainer",
+                severity="critical",
+                score_impact=90,
+                title="Домен в чёрном списке Web3-дрейнеров ScamSniffer",
+                description=(
+                    f"Домен '{ss_hit}' числится в открытой базе ScamSniffer как подтверждённый "
+                    "крипто-фишинг или Web3-дрейнер (EVM / Solana / TON)."
+                ),
+                evidence=f"ScamSniffer blacklist match: {ss_hit}",
+            )
+        )
+        return CheckItem(
+            id="scamsniffer",
+            label="ScamSniffer Web3",
+            status="fail",
+            group="reputation",
+            detail=f"Домен {ss_hit} в базе Web3-дрейнеров ScamSniffer",
+        )
+    if ss_count > 0:
+        return CheckItem(
+            id="scamsniffer",
+            label="ScamSniffer Web3",
+            status="pass",
+            group="reputation",
+            detail=f"Чисто (база ScamSniffer: {ss_count} доменов)",
+        )
+    return CheckItem(
+        id="scamsniffer",
+        label="ScamSniffer Web3",
+        status="skipped",
+        group="reputation",
+        detail="Локальная база ScamSniffer ещё не загружена",
+    )
+
+
+def _evaluate_metamask_feed(
+    hostname: str,
+    reg_domain: str,
+    chain_hosts: list[str],
+    feed_counts: dict[str, int],
+    findings: list[Finding],
+) -> CheckItem:
+    if chain_hosts:
+        mm_hit = intel_feeds.check_web3_phishing_domain(hostname, reg_domain, extra_hosts=chain_hosts)
+    else:
+        mm_hit = intel_feeds.check_web3_phishing_domain(hostname, reg_domain)
+    mm_count = feed_counts.get("metamask", 0)
     if mm_hit:
         findings.append(
             Finding(
@@ -143,13 +248,13 @@ def _evaluate_metamask_feed(
             group="reputation",
             detail=f"Домен {mm_hit} в чёрном списке крипто-фишинга MetaMask",
         )
-    if feed_counts["metamask"] > 0:
+    if mm_count > 0:
         return CheckItem(
             id="metamask",
             label="MetaMask Web3",
             status="pass",
             group="reputation",
-            detail=f"Чисто (база MetaMask: {feed_counts['metamask']} доменов)",
+            detail=f"Чисто (база MetaMask: {mm_count} доменов)",
         )
     return CheckItem(
         id="metamask",
@@ -401,32 +506,88 @@ async def check_domain_reputation(
     enable_network_reputation: bool = False,
     simulated_domain_age_days: Optional[int] = None,
     target_url: Optional[str] = None,
+    redirect_chain: Optional[list[str]] = None,
 ) -> ReputationResult:
     res = ReputationResult()
     intel_feeds.maybe_schedule_background_refresh()
 
-    # Уровень 0 (0 мс, 100% локально): OpenPhish, URLhaus, MetaMask
+    # Уровень 0 (0 мс, 100% локально): OpenPhish, URLhaus, ThreatFox, ScamSniffer, MetaMask по всей redirect_chain
     feed_counts = intel_feeds.get_loaded_counts()
-    urls_to_check = [u for u in (target_url, final_url) if u]
+    urls_to_check: list[str] = []
+    seen_urls: set[str] = set()
+    for raw_u in (target_url, *(redirect_chain or []), final_url):
+        if raw_u and not raw_u.startswith("[BLOCKED SSRF]") and raw_u not in seen_urls:
+            seen_urls.add(raw_u)
+            urls_to_check.append(raw_u)
+
+    chain_hosts: list[str] = []
+    seen_hosts: set[str] = set()
+    for u in urls_to_check:
+        h_cand = (urllib.parse.urlsplit(u).hostname or "").strip().lower().rstrip(".")
+        if h_cand and h_cand not in seen_hosts:
+            seen_hosts.add(h_cand)
+            chain_hosts.append(h_cand)
+
     openphish_check, urlhaus_check = _evaluate_local_url_feeds(urls_to_check, feed_counts, res.findings)
 
-    hostname = (urllib.parse.urlsplit(final_url).hostname or "").lower()
+    hostname = (urllib.parse.urlsplit(final_url).hostname or "").strip().lower().rstrip(".")
     if not hostname:
         gsb_c, vt_c, us_c = _skipped_online_checks("Нет хоста для онлайн-проверки")
+        if chain_hosts:
+            threatfox_check = _evaluate_threatfox_feed(urls_to_check, chain_hosts, feed_counts, res.findings)
+            scamsniffer_check = _evaluate_scamsniffer_feed("", "", chain_hosts, feed_counts, res.findings)
+            metamask_check = _evaluate_metamask_feed("", "", chain_hosts, feed_counts, res.findings)
+        else:
+            threatfox_check = CheckItem(
+                id="threatfox",
+                label="ThreatFox",
+                status="skipped",
+                group="reputation",
+                detail="Нет хоста для проверки",
+            )
+            scamsniffer_check = CheckItem(
+                id="scamsniffer",
+                label="ScamSniffer Web3",
+                status="skipped",
+                group="reputation",
+                detail="Нет хоста для проверки",
+            )
+            metamask_check = CheckItem(
+                id="metamask",
+                label="MetaMask Web3",
+                status="skipped",
+                group="reputation",
+                detail="Нет хоста для проверки",
+            )
         res.checks.extend([
-            gsb_c, vt_c, us_c, urlhaus_check, openphish_check,
-            CheckItem(id="metamask", label="MetaMask Web3", status="skipped", group="reputation", detail="Нет хоста для проверки"),
+            gsb_c,
+            vt_c,
+            urlhaus_check,
+            threatfox_check,
+            openphish_check,
+            scamsniffer_check,
+            metamask_check,
+            us_c,
             CheckItem(id="domain_age", label="Возраст домена", status="skipped", group="network", detail="Нет домена для проверки RDAP"),
         ])
         return res
 
     reg_domain = get_registrable_domain(hostname)
-    metamask_check = _evaluate_metamask_feed(hostname, reg_domain, feed_counts, res.findings)
+    threatfox_check = _evaluate_threatfox_feed(urls_to_check, chain_hosts, feed_counts, res.findings)
+    scamsniffer_check = _evaluate_scamsniffer_feed(hostname, reg_domain, chain_hosts, feed_counts, res.findings)
+    metamask_check = _evaluate_metamask_feed(hostname, reg_domain, chain_hosts, feed_counts, res.findings)
 
     if is_trusted_hostname(hostname):
         gsb_c, vt_c, us_c = _skipped_online_checks("Пропущено для известного официального сайта")
         res.checks.extend([
-            gsb_c, vt_c, us_c, urlhaus_check, openphish_check, metamask_check,
+            gsb_c,
+            vt_c,
+            us_c,
+            urlhaus_check,
+            threatfox_check,
+            openphish_check,
+            scamsniffer_check,
+            metamask_check,
             CheckItem(id="domain_age", label="Возраст домена", status="skipped", group="network", detail="Пропущено для известного официального сайта"),
         ])
         return res
@@ -434,7 +595,14 @@ async def check_domain_reputation(
     if hostname in {"127.0.0.1", "localhost"} and simulated_domain_age_days is None:
         gsb_c, vt_c, us_c = _skipped_online_checks("Локальный адрес — внешние API не вызываются")
         res.checks.extend([
-            gsb_c, vt_c, us_c, urlhaus_check, openphish_check, metamask_check,
+            gsb_c,
+            vt_c,
+            us_c,
+            urlhaus_check,
+            threatfox_check,
+            openphish_check,
+            scamsniffer_check,
+            metamask_check,
             CheckItem(id="domain_age", label="Возраст домена", status="skipped", group="network", detail="Локальный адрес — RDAP не запрашивается"),
         ])
         return res
@@ -502,7 +670,9 @@ async def check_domain_reputation(
         vt_check,
         urlscan_check,
         urlhaus_check,
+        threatfox_check,
         openphish_check,
+        scamsniffer_check,
         metamask_check,
         domain_age_check,
     ])

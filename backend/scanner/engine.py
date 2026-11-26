@@ -700,6 +700,7 @@ async def execute_scan(
         enable_network_reputation=req.enable_reputation,
         simulated_domain_age_days=req.simulated_domain_age_days,
         target_url=normalized_target,
+        redirect_chain=fetch_res.redirect_chain,
     )
     extra_findings.extend(rep_res.findings)
 

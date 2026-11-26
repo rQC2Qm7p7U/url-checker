@@ -91,11 +91,11 @@ class ScannerService:
         cancelled, acc_status = accelerator_installer.cancel_install()
         return {"cancelled": cancelled, "accelerators": acc_status}
 
-    def get_dnr_blocklist(self, max_domains: Any = 2000) -> dict[str, Any]:
+    def get_dnr_blocklist(self, max_domains: Any = 3000) -> dict[str, Any]:
         try:
             bounded = max(1, min(5000, int(max_domains)))
         except (TypeError, ValueError):
-            bounded = 2000
+            bounded = 3000
         return {"domains": intel_feeds.export_dnr_blocklist(max_domains=bounded)}
 
     def refresh_feeds(self, force: bool = True) -> dict[str, Any]:
@@ -286,10 +286,15 @@ class ScannerService:
             and user_rules.is_allowlisted(final_host)
         )
 
-        # 5. Local threat feeds (OpenPhish / URLhaus / MetaMask) + URL heuristics
+        # 5. Local threat feeds (OpenPhish / URLhaus / ThreatFox / ScamSniffer / MetaMask) + URL heuristics
         if not is_allowlisted and not blocked_hop_host:
             clean_chain = [
                 u for u in (*unshorten_res.redirect_chain, final_url) if not u.startswith("[BLOCKED SSRF]")
+            ]
+            chain_hosts = [
+                h
+                for u in clean_chain
+                if (h := (urllib.parse.urlsplit(u).hostname or "").strip().lower().rstrip("."))
             ]
             feed_hits = intel_feeds.check_threat_feeds_all(clean_chain)
             if feed_hits.get("openphish"):
@@ -316,7 +321,33 @@ class ScannerService:
                         evidence=str(feed_hits["urlhaus"])[:200],
                     )
                 )
-            mm_hit = intel_feeds.check_web3_phishing_domain(final_host, final_reg)
+            tf_hit = intel_feeds.check_threatfox_ioc(clean_chain, extra_hosts=chain_hosts)
+            if tf_hit:
+                findings.append(
+                    Finding(
+                        id="REP_THREATFOX_IOC",
+                        category="exploit_js",
+                        severity="critical",
+                        score_impact=95,
+                        title="Индикатор малвари/C2 в базе ThreatFox (abuse.ch)",
+                        description="Раскрытый адрес или хост в цепочке переходов числится в базе abuse.ch ThreatFox.",
+                        evidence=str(tf_hit)[:200],
+                    )
+                )
+            ss_hit = intel_feeds.check_scamsniffer_domain(final_host, final_reg, extra_hosts=chain_hosts)
+            if ss_hit:
+                findings.append(
+                    Finding(
+                        id="REP_SCAMSNIFFER_WEB3",
+                        category="web3_drainer",
+                        severity="critical",
+                        score_impact=90,
+                        title="Крипто-фишинг и Web3-дрейнер в базе ScamSniffer",
+                        description=f"Домен '{ss_hit}' числится в открытой базе Web3-дрейнеров ScamSniffer.",
+                        evidence=ss_hit,
+                    )
+                )
+            mm_hit = intel_feeds.check_web3_phishing_domain(final_host, final_reg, extra_hosts=chain_hosts)
             if mm_hit:
                 findings.append(
                     Finding(
