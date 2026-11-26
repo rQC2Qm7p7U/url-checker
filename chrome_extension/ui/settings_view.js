@@ -24,8 +24,8 @@
     },
     {
       id: "urlhaus_auth_key",
-      title: "URLhaus Auth-Key (abuse.ch)",
-      desc: "Бесплатный личный Auth-Key с auth.abuse.ch — загружает официальный дамп recent.csv (лимит платформы: не чаще 1 раза в 5 мин).",
+      title: "abuse.ch Auth-Key (URLhaus + ThreatFox)",
+      desc: "Единый бесплатный Auth-Key с auth.abuse.ch — загружает официальные базы URLhaus (recent.csv) и ThreatFox IOC v1 (лимит платформы: не чаще 1 раза в 5 мин).",
       placeholder: "Вставьте abuse.ch Auth-Key...",
     },
   ];
@@ -207,8 +207,10 @@
       const loadedNames = [];
       if ((feeds.tranco_count || 0) > 0) loadedNames.push("Tranco");
       if ((feeds.openphish_count || 0) > 0) loadedNames.push("OpenPhish");
+      if ((feeds.scamsniffer_count || 0) > 0) loadedNames.push("ScamSniffer");
       if ((feeds.metamask_count || 0) > 0) loadedNames.push("MetaMask");
       if ((feeds.urlhaus_count || 0) > 0) loadedNames.push("URLhaus");
+      if ((feeds.threatfox_count || 0) > 0) loadedNames.push("ThreatFox");
       if (loadedNames.length > 0) {
         stepFeeds = {
           id: "feeds",

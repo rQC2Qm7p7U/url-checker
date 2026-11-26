@@ -495,7 +495,11 @@
       const caps = h.capabilities || {};
       const feeds = caps.feeds || {};
       const threatsTotal =
-        (feeds.openphish_count || 0) + (feeds.urlhaus_count || 0) + (feeds.metamask_count || 0);
+        (feeds.openphish_count || 0) +
+        (feeds.urlhaus_count || 0) +
+        (feeds.threatfox_count || 0) +
+        (feeds.scamsniffer_count || 0) +
+        (feeds.metamask_count || 0);
       const staleList = Array.isArray(feeds.stale_feeds) ? feeds.stale_feeds : [];
       const inProgress = Boolean(feeds.refresh_in_progress);
       const prog = feeds.progress || {};
@@ -659,7 +663,7 @@
         `Проверок за сессию: ${m.total_scans} (из кэша: ${m.cached_hits})`,
         `Среднее время ответа: ${m.avg_duration_ms} мс`,
         `База известных сайтов (Tranco): ${feeds.tranco_count || 0}`,
-        `Базы угроз (OpenPhish: ${feeds.openphish_count || 0} • URLhaus: ${feeds.urlhaus_count || 0} • MetaMask: ${feeds.metamask_count || 0})`,
+        `Базы угроз (OpenPhish: ${feeds.openphish_count || 0} • URLhaus: ${feeds.urlhaus_count || 0} • ThreatFox: ${feeds.threatfox_count || 0} • ScamSniffer: ${feeds.scamsniffer_count || 0} • MetaMask: ${feeds.metamask_count || 0})`,
         ...(onlineNames.length
           ? [
               appSettings.enableReputation

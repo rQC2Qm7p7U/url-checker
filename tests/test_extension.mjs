@@ -336,14 +336,20 @@ test("isValidScanId and sanitizeHttpNavUrl reject XSS/injection payloads", () =>
 // 2. Behavioral tests executing real background.js inside mocked Chrome MV3
 // ---------------------------------------------------------------------------
 
-test("background.js: preemptive DNR sync installs blocklist rules >= 500000 and respects user allowlist", async () => {
+test("background.js: preemptive DNR sync installs up to 3000 rules, cleans entire 500000..599999 segment, and respects user allowlist", async () => {
   const h = createBackgroundHarness({
     initialLocal: {
       autoGuardEnabled: true,
       userAllowlistDomains: ["corp-allowlisted.example"]
     },
+    initialDynamicRules: [
+      { id: 2500, priority: 1, action: { type: "block" }, condition: { requestDomains: ["per-url-keep.xyz"] } },
+      { id: 502500, priority: 1, action: { type: "block" }, condition: { requestDomains: ["stale-mid-segment.xyz"] } },
+      { id: 599999, priority: 1, action: { type: "block" }, condition: { requestDomains: ["stale-high-segment.xyz"] } }
+    ],
     nativeHandler: (msg) => {
       if (msg.action === "dnr_blocklist") {
+        assert.equal(msg.payload.max_domains, 3000);
         return {
           id: msg.id,
           ok: true,
@@ -355,13 +361,17 @@ test("background.js: preemptive DNR sync installs blocklist rules >= 500000 and 
   });
 
   await h.listeners.onInstalled[0]();
-  const rules = Array.from(h.dynamicRules.values());
-  assert.equal(rules.length, 2);
+  assert.equal(h.dynamicRules.has(2500), true, "Per-URL rule < 500000 must remain untouched");
+  assert.equal(h.dynamicRules.has(502500), false, "Orphan rule at 502500 must be cleaned");
+  assert.equal(h.dynamicRules.has(599999), false, "Orphan rule at 599999 must be cleaned");
+
+  const preemptiveRules = Array.from(h.dynamicRules.values()).filter((r) => r.id >= 500000 && r.id < 600000);
+  assert.equal(preemptiveRules.length, 2);
   assert.deepEqual(
-    rules.map((r) => r.condition.requestDomains[0]).sort(),
+    preemptiveRules.map((r) => r.condition.requestDomains[0]).sort(),
     ["known-drainer.xyz", "openphish-hit.top"]
   );
-  assert.ok(rules.every((r) => r.id >= 500000 && r.action.type === "block"));
+  assert.ok(preemptiveRules.every((r) => r.id >= 500000 && r.id < 600000 && r.action.type === "block"));
 });
 
 test("background.js: falls back to Lite Engine with Circuit Breaker cooldown when Native Host is unavailable, and sets '!' only on business error", async () => {
@@ -612,7 +622,7 @@ test("background.js: tiered reactions (soft_warn without DNR, runtime_guard with
   assert.equal(forbiddenTrust.error, "Forbidden sender");
 });
 
-test("buildFeedCards dynamically includes configured online threat DBs (URLScan, VT, GSB) and respects enableReputation", () => {
+test("buildFeedCards dynamically includes ScamSniffer, ThreatFox, and configured online threat DBs (URLScan, VT, GSB)", () => {
   const sampleFeeds = {
     tranco_count: 10000,
     tranco_updated_at: 1700000000,
@@ -620,13 +630,17 @@ test("buildFeedCards dynamically includes configured online threat DBs (URLScan,
     openphish_updated_at: 1700000000,
     urlhaus_count: 23301,
     urlhaus_updated_at: 1700000000,
+    threatfox_count: 0,
+    threatfox_updated_at: 0,
+    scamsniffer_count: 95400,
+    scamsniffer_updated_at: 1700000000,
     metamask_count: 121552,
     metamask_updated_at: 1700000000,
     last_errors: {}
   };
   const fmt = () => "только что";
 
-  // 1) Без онлайн-ключей — только 4 локальные базы
+  // 1) Без онлайн-ключей — 6 локальных баз; ThreatFox без ключа показывает "требует Auth-Key"
   const baseCards = utils.buildFeedCards({
     feeds: sampleFeeds,
     apiKeysStatus: {},
@@ -635,9 +649,20 @@ test("buildFeedCards dynamically includes configured online threat DBs (URLScan,
   });
   assert.deepEqual(
     baseCards.map((c) => c.key),
-    ["tranco", "openphish", "urlhaus", "metamask"]
+    ["tranco", "openphish", "urlhaus", "threatfox", "scamsniffer", "metamask"]
   );
   assert.ok(baseCards.every((c) => c.kind === "local"));
+  assert.match(baseCards.find((c) => c.key === "threatfox").subText, /требует Auth-Key/);
+  assert.equal(baseCards.find((c) => c.key === "scamsniffer").title, "Web3-дрейнеры (ScamSniffer)");
+
+  // С заданным единым ключом urlhaus_auth_key при threatfox_updated_at=0 -> "ожидает обновления"
+  const withAbuseChKey = utils.buildFeedCards({
+    feeds: sampleFeeds,
+    apiKeysStatus: { urlhaus_auth_key: { configured: true } },
+    enableReputation: true,
+    formatRelativeTime: fmt
+  });
+  assert.match(withAbuseChKey.find((c) => c.key === "threatfox").subText, /ожидает обновления/);
 
   // 2) С подключённым ключом URLScan.io (с квотой) — динамически добавляется карточка URLScan.io
   const withUrlscan = utils.buildFeedCards({
@@ -653,7 +678,7 @@ test("buildFeedCards dynamically includes configured online threat DBs (URLScan,
   });
   assert.deepEqual(
     withUrlscan.map((c) => c.key),
-    ["tranco", "openphish", "urlhaus", "metamask", "urlscan"]
+    ["tranco", "openphish", "urlhaus", "threatfox", "scamsniffer", "metamask", "urlscan"]
   );
   const urlscanCard = withUrlscan.find((c) => c.key === "urlscan");
   assert.equal(urlscanCard.title, "Онлайн-база (URLScan.io)");
@@ -683,7 +708,7 @@ test("buildFeedCards dynamically includes configured online threat DBs (URLScan,
   });
   assert.deepEqual(
     activeAll.map((c) => c.key),
-    ["tranco", "openphish", "urlhaus", "metamask", "urlscan", "virustotal", "gsb"]
+    ["tranco", "openphish", "urlhaus", "threatfox", "scamsniffer", "metamask", "urlscan", "virustotal", "gsb"]
   );
   assert.ok(activeAll.find((c) => c.key === "urlscan").subText.includes("пауза 30с"));
   assert.equal(
@@ -1246,7 +1271,11 @@ test("settings_view.js: formatNativeHostCommands formats POSIX and Windows comma
 });
 
 test("settings_view.js: buildEngineDiagnosticSteps reflects Lite vs Deep health states", () => {
-  const { buildEngineDiagnosticSteps } = loadSettingsViewModule();
+  const { buildEngineDiagnosticSteps, API_KEY_CATALOG } = loadSettingsViewModule();
+
+  const abuseKeyEntry = API_KEY_CATALOG.find((k) => k.id === "urlhaus_auth_key");
+  assert.ok(abuseKeyEntry);
+  assert.equal(abuseKeyEntry.title, "abuse.ch Auth-Key (URLhaus + ThreatFox)");
 
   const liteSteps = buildEngineDiagnosticSteps({
     engine_mode: "lite",
@@ -1263,7 +1292,13 @@ test("settings_view.js: buildEngineDiagnosticSteps reflects Lite vs Deep health 
       python_version: "3.12.7",
       aiodns: true,
       playwright: true,
-      feeds: { tranco_count: 100000, openphish_count: 500, metamask_count: 200 },
+      feeds: {
+        tranco_count: 100000,
+        openphish_count: 500,
+        scamsniffer_count: 90000,
+        threatfox_count: 450,
+        metamask_count: 200,
+      },
     },
   });
   assert.equal(deepSteps.length, 5);
@@ -1274,6 +1309,8 @@ test("settings_view.js: buildEngineDiagnosticSteps reflects Lite vs Deep health 
   assert.equal(deepSteps[4].state, "ready");
   assert.match(deepSteps[4].value, /Tranco/);
   assert.match(deepSteps[4].value, /OpenPhish/);
+  assert.match(deepSteps[4].value, /ScamSniffer/);
+  assert.match(deepSteps[4].value, /ThreatFox/);
   assert.match(deepSteps[4].value, /MetaMask/);
 });
 

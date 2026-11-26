@@ -70,7 +70,8 @@
         const lineB = document.createElement("div");
         lineB.textContent =
           `Базы: Tranco ${feeds.tranco_count || 0} • OpenPhish ${feeds.openphish_count || 0} • ` +
-          `URLhaus ${feeds.urlhaus_count || 0} • MetaMask ${feeds.metamask_count || 0}`;
+          `URLhaus ${feeds.urlhaus_count || 0} • ThreatFox ${feeds.threatfox_count || 0} • ` +
+          `ScamSniffer ${feeds.scamsniffer_count || 0} • MetaMask ${feeds.metamask_count || 0}`;
         healthSummary.append(lineA, lineB);
       }
     } catch (_e) {
@@ -249,11 +250,14 @@
 
     const statusStr = report.network.status_code ? `HTTP ${report.network.status_code}` : "No-Net";
     const ipStr = report.network.ip_address || "—";
+    const sslIssuerPart = report.network.ssl_issuer
+      ? ` (${report.network.ssl_issuer}${report.network.ssl_san_count ? `, SAN: ${report.network.ssl_san_count}` : ""})`
+      : "";
     const sslTag =
       report.network.ssl_valid === false
         ? " • SSL ERR"
         : report.network.ssl_valid === true
-          ? " • SSL OK"
+          ? ` • SSL OK${sslIssuerPart}`
           : "";
     const ageTag =
       report.network.domain_age_days != null

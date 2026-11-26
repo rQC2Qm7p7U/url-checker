@@ -505,6 +505,30 @@
         error: lastErrors.urlhaus || null
       },
       {
+        key: "threatfox",
+        title: "Малварь и C2 (ThreatFox)",
+        valueText: Number(f.threatfox_count || 0).toLocaleString("ru-RU"),
+        subText: `Обновлено: ${
+          f.threatfox_updated_at
+            ? formatRelativeTime(f.threatfox_updated_at)
+            : hasUrlhausKey
+              ? "ожидает обновления"
+              : "требует Auth-Key"
+        }`,
+        kind: "local",
+        state: "local",
+        error: lastErrors.threatfox || null
+      },
+      {
+        key: "scamsniffer",
+        title: "Web3-дрейнеры (ScamSniffer)",
+        valueText: Number(f.scamsniffer_count || 0).toLocaleString("ru-RU"),
+        subText: `Обновлено: ${formatRelativeTime(f.scamsniffer_updated_at || 0)}`,
+        kind: "local",
+        state: "local",
+        error: lastErrors.scamsniffer || null
+      },
+      {
         key: "metamask",
         title: "Web3-дрейнеры (MetaMask)",
         valueText: Number(f.metamask_count || 0).toLocaleString("ru-RU"),

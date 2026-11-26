@@ -4,7 +4,7 @@
  */
 (function initDnrManager(root) {
   const PREEMPTIVE_DNR_BASE_ID = 500000;
-  const PREEMPTIVE_DNR_MAX_RULES = 2000;
+  const PREEMPTIVE_DNR_MAX_RULES = 3000;
   const USER_BLOCKLIST_DNR_BASE_ID = 600000;
   const USER_BLOCKLIST_DNR_MAX_RULES = 500;
   const PER_URL_DNR_MIN_ID = 1000;
@@ -90,10 +90,10 @@
         const existing = await chrome.declarativeNetRequest.getDynamicRules();
         const oldPreemptiveIds = existing
           .map((r) => r.id)
-          .filter((id) => id >= PREEMPTIVE_DNR_BASE_ID && id < PREEMPTIVE_DNR_BASE_ID + PREEMPTIVE_DNR_MAX_RULES + 100);
+          .filter((id) => id >= PREEMPTIVE_DNR_BASE_ID && id < USER_BLOCKLIST_DNR_BASE_ID);
 
         if (!autoGuardEnabled) {
-          // Полная очистка всех трёх диапазонов: per-URL (1000..499999), фиды (500000..502099), user blocklist (600000..600499)
+          // Полная очистка всех трёх диапазонов: per-URL (1000..499999), фиды (500000..599999), user blocklist (600000..600499)
           const allManagedIds = existing
             .map((r) => r.id)
             .filter(
@@ -189,6 +189,8 @@
 
     return {
       DNR_SYNC_ALARM_NAME,
+      PREEMPTIVE_DNR_BASE_ID,
+      PREEMPTIVE_DNR_MAX_RULES,
       USER_BLOCKLIST_DNR_BASE_ID,
       USER_BLOCKLIST_DNR_MAX_RULES,
       syncUserBlocklistDnrRules,

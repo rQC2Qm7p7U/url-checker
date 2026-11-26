@@ -53,6 +53,8 @@
     tranco: "Tranco Top-100k",
     openphish: "OpenPhish",
     urlhaus: "URLhaus",
+    threatfox: "ThreatFox",
+    scamsniffer: "ScamSniffer Web3",
     metamask: "MetaMask Web3",
   };
 
@@ -99,7 +101,12 @@
     };
 
     if (report?.network?.ssl_valid === true) {
-      items.push({ id: "ssl_tls", label: "SSL / HTTPS", status: "pass", group: "network", detail: "Действительный HTTPS-сертификат" });
+      const meta = [];
+      if (report.network.ssl_issuer) meta.push(String(report.network.ssl_issuer));
+      if (report.network.ssl_cert_age_hours != null) meta.push(`возраст: ${report.network.ssl_cert_age_hours} ч.`);
+      if (report.network.ssl_san_count > 0) meta.push(`SAN: ${report.network.ssl_san_count}`);
+      const detail = meta.length ? `Действительный HTTPS (${meta.join(" • ")})` : "Действительный HTTPS-сертификат";
+      items.push({ id: "ssl_tls", label: "SSL / HTTPS", status: "pass", group: "network", detail });
     } else if (report?.network?.ssl_valid === false) {
       items.push({ id: "ssl_tls", label: "SSL / HTTPS", status: "fail", group: "network", detail: report.network.ssl_error || "Ошибка SSL" });
     }

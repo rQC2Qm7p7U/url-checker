@@ -224,11 +224,14 @@
       els.reportFinalUrl.textContent = report.final_url || report.target_url;
       const statusStr = report.network.status_code ? `HTTP ${report.network.status_code}` : "Без сети";
       const ipStr = report.network.ip_address || "—";
+      const sslIssuerPart = report.network.ssl_issuer
+        ? ` (${report.network.ssl_issuer}${report.network.ssl_san_count ? `, SAN: ${report.network.ssl_san_count}` : ""})`
+        : "";
       const sslTag =
         report.network.ssl_valid === false
           ? " • SSL ERR"
           : report.network.ssl_valid === true
-            ? " • SSL OK"
+            ? ` • SSL OK${sslIssuerPart}`
             : "";
       els.metricHttpIp.textContent = `${statusStr} (${ipStr})${sslTag}`;
       els.metricPasswords.textContent = `${report.dom_stats.forms_count || 0} форм • ${report.dom_stats.password_inputs} пар. • ${report.dom_stats.seed_phrase_inputs} seed`;
