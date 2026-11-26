@@ -12,6 +12,7 @@ import time
 import urllib.parse
 import urllib.request
 import zipfile
+import zlib
 from pathlib import Path
 from typing import Iterator, Optional
 
@@ -51,11 +52,11 @@ MIN_THREATFOX_IOCS = 1
 MIN_SCAMSNIFFER_DOMAINS = 100
 MIN_METAMASK_DOMAINS = 100
 MAX_TRANCO_ZIP_BYTES = 20 * 1024 * 1024       # 20 MB
-MAX_TEXT_FEED_BYTES = 5 * 1024 * 1024         # 5 MB
-MAX_THREATFOX_BYTES = 10 * 1024 * 1024        # 10 MB
-MAX_THREATFOX_UNZIP_BYTES = 25 * 1024 * 1024  # 25 MB (защита от ZIP-бомб)
-MAX_SCAMSNIFFER_JSON_BYTES = 12 * 1024 * 1024  # 12 MB
-MAX_METAMASK_JSON_BYTES = 10 * 1024 * 1024    # 10 MB
+MAX_TEXT_FEED_BYTES = 10 * 1024 * 1024        # 10 MB
+MAX_THREATFOX_BYTES = 32 * 1024 * 1024        # 32 MB по сети (с Accept-Encoding: gzip обычно ~2–4 МБ)
+MAX_THREATFOX_UNZIP_BYTES = 80 * 1024 * 1024  # 80 MB в распакованном виде (7 дней JSON ~15–30 МБ)
+MAX_SCAMSNIFFER_JSON_BYTES = 20 * 1024 * 1024  # 20 MB
+MAX_METAMASK_JSON_BYTES = 15 * 1024 * 1024    # 15 MB
 
 THREATFOX_MIN_CONFIDENCE = 75
 
@@ -450,6 +451,26 @@ def parse_scamsniffer_domains_json(
     return domains
 
 
+def _decompress_gzip_bounded(
+    raw_bytes: bytes,
+    max_uncompressed: int,
+    *,
+    allow_truncate: bool = False,
+) -> bytes:
+    decomp = zlib.decompressobj(16 + zlib.MAX_WBITS)
+    out = decomp.decompress(raw_bytes, max_uncompressed + 1)
+    if len(out) > max_uncompressed or decomp.unconsumed_tail:
+        if allow_truncate:
+            return out[:max_uncompressed]
+        raise ValueError("Распакованный GZIP-ответ фида превысил допустимый лимит размера.")
+    out += decomp.flush(max_uncompressed + 1 - len(out))
+    if len(out) > max_uncompressed:
+        if allow_truncate:
+            return out[:max_uncompressed]
+        raise ValueError("Распакованный GZIP-ответ фида превысил допустимый лимит размера.")
+    return out
+
+
 def _unpack_threatfox_bytes(raw_data: bytes | str) -> str:
     if isinstance(raw_data, str):
         return raw_data
@@ -465,7 +486,36 @@ def _unpack_threatfox_bytes(raw_data: bytes | str) -> str:
                 if len(unpacked) > MAX_THREATFOX_UNZIP_BYTES:
                     raise ValueError("Распакованный архив ThreatFox превысил допустимый лимит размера.")
                 return unpacked.decode("utf-8", errors="ignore")
+    if raw_data[:2] == b"\x1f\x8b":
+        unpacked_gz = _decompress_gzip_bounded(
+            raw_data,
+            MAX_THREATFOX_UNZIP_BYTES,
+            allow_truncate=True,
+        )
+        return unpacked_gz.decode("utf-8", errors="ignore")
     return raw_data.decode("utf-8", errors="ignore")
+
+
+def _salvage_truncated_threatfox_json(text: str) -> Optional[object]:
+    """
+    Восстанавливает валидный JSON-массив при обрезании сверхбольшого ответа ThreatFox по лимиту байт:
+    откатывается к последнему полностью закрытому объекту '},' в массиве 'data' (записи идут от новых к старым).
+    """
+    stripped = text.lstrip()
+    if not stripped.startswith(("{", "[")):
+        return None
+    closing_suffix = "]}" if stripped.startswith("{") else "]"
+    search_end = len(text)
+    for _ in range(24):
+        pos = text.rfind("},", 0, search_end)
+        if pos == -1:
+            break
+        candidate = text[: pos + 1] + closing_suffix
+        try:
+            return json.loads(candidate)
+        except json.JSONDecodeError:
+            search_end = pos
+    return None
 
 
 def parse_threatfox_iocs_payload(
@@ -475,7 +525,7 @@ def parse_threatfox_iocs_payload(
     tranco_domains: frozenset[str] = frozenset(),
 ) -> tuple[list[str], list[str]]:
     """
-    Парсит ответ abuse.ch ThreatFox API v1 (JSON или прозрачный ZIP):
+    Парсит ответ abuse.ch ThreatFox API v1 (JSON, GZIP или прозрачный ZIP):
     - отбирает только индикаторы с confidence_level >= 75;
     - ioc_type == 'url' -> канонизированные URL;
     - ioc_type == 'domain' -> домены с очисткой ':port' и защитой от UGC/отравления.
@@ -483,7 +533,13 @@ def parse_threatfox_iocs_payload(
     text = _unpack_threatfox_bytes(raw_data).strip()
     if not text:
         return [], []
-    payload = json.loads(text)
+    try:
+        payload = json.loads(text)
+    except json.JSONDecodeError:
+        salvaged = _salvage_truncated_threatfox_json(text)
+        if salvaged is None:
+            raise
+        payload = salvaged
 
     entries: Iterator[object]
     if isinstance(payload, dict):
@@ -553,6 +609,8 @@ def _download_feed_bytes(
     allow_urlhaus_api: bool = False,
     method: str = "GET",
     post_body: Optional[bytes] = None,
+    max_uncompressed_bytes: Optional[int] = None,
+    allow_partial_gzip: bool = False,
 ) -> bytes:
     parsed, _ip = validate_and_resolve_url(url)
     host_low = (parsed.hostname or "").lower()
@@ -564,6 +622,7 @@ def _download_feed_bytes(
     headers = {
         "User-Agent": f"URLChecker-IntelFeeds/{APP_VERSION}",
         "Accept": "*/*",
+        "Accept-Encoding": "gzip",
     }
     if extra_headers:
         headers.update(extra_headers)
@@ -585,7 +644,16 @@ def _download_feed_bytes(
             downloaded += len(chunk)
             if progress_cb:
                 progress_cb(downloaded, total_bytes)
-        return b"".join(chunks)
+        raw_wire = b"".join(chunks)
+        content_enc = (resp.headers.get("Content-Encoding") or "").strip().lower()
+        if "gzip" in content_enc and raw_wire[:2] == b"\x1f\x8b":
+            uncompressed_cap = max_uncompressed_bytes or max(max_bytes * 6, 64 * 1024 * 1024)
+            return _decompress_gzip_bounded(
+                raw_wire,
+                uncompressed_cap,
+                allow_truncate=allow_partial_gzip,
+            )
+        return raw_wire
 
 
 class IntelFeedsManager:
@@ -1081,7 +1149,7 @@ class IntelFeedsManager:
                     raw_bytes = _download_feed_bytes(
                         THREATFOX_API_URL,
                         MAX_THREATFOX_BYTES,
-                        timeout=12.0,
+                        timeout=20.0,
                         progress_cb=_cb,
                         extra_headers={
                             "Auth-Key": tf_key,
@@ -1089,6 +1157,8 @@ class IntelFeedsManager:
                         },
                         method="POST",
                         post_body=post_body,
+                        max_uncompressed_bytes=MAX_THREATFOX_UNZIP_BYTES,
+                        allow_partial_gzip=True,
                     )
                     tf_urls, tf_domains = parse_threatfox_iocs_payload(
                         raw_bytes,

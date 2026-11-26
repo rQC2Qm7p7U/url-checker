@@ -890,12 +890,59 @@ class TestReputationAndFeeds(unittest.TestCase):
         self.assertEqual(tf_doms, ["c2.lumma-node.icu"])
 
         # Прозрачная распаковка ZIP при PK\x03\x04
+        # Прозрачная распаковка ZIP при PK\x03\x04 и GZIP (\x1f\x8b) + восстановление обрезанного JSON (>10 MB)
+        import gzip
+        from backend.intel_feeds import OPENPHISH_URL, _FEED_OPENER, _download_feed_bytes
+
         zbuf = io.BytesIO()
         with zipfile.ZipFile(zbuf, "w", compression=zipfile.ZIP_DEFLATED) as zf:
             zf.writestr("threatfox_recent.json", json.dumps(tf_json_obj))
         zip_urls, zip_doms = parse_threatfox_iocs_payload(zbuf.getvalue())
         self.assertEqual(zip_urls, ["https://stealer-gate.monster/panel/gate.php"])
         self.assertEqual(zip_doms, ["c2.lumma-node.icu"])
+
+        gz_bytes = gzip.compress(json.dumps(tf_json_obj, indent=2).encode("utf-8"))
+        gz_urls, gz_doms = parse_threatfox_iocs_payload(gz_bytes)
+        self.assertEqual(gz_urls, ["https://stealer-gate.monster/panel/gate.php"])
+        self.assertEqual(gz_doms, ["c2.lumma-node.icu"])
+
+        # Имитация обрезания pretty-printed JSON прямо на двоеточии внутри объекта ("Expecting value: line ... column ...")
+        pretty_tf = json.dumps(tf_json_obj, indent=4)
+        cut_idx = pretty_tf.index('"low-conf-noise.xyz"') - 2
+        truncated_tf = pretty_tf[:cut_idx]
+        salv_urls, salv_doms = parse_threatfox_iocs_payload(truncated_tf.encode("utf-8"))
+        self.assertEqual(salv_urls, ["https://stealer-gate.monster/panel/gate.php"])
+        self.assertEqual(salv_doms, ["c2.lumma-node.icu"])
+
+        # Проверка _download_feed_bytes с Accept-Encoding: gzip и распаковкой Content-Encoding: gzip
+        captured_headers: dict[str, str] = {}
+
+        class _FakeGzipFeedResp:
+            status = 200
+            headers = {"Content-Encoding": "gzip", "Content-Length": str(len(gz_bytes))}
+
+            def __init__(self, body: bytes) -> None:
+                self._fp = io.BytesIO(body)
+
+            def read(self, amt: int = -1) -> bytes:
+                return self._fp.read(amt)
+
+            def __enter__(self):
+                return self
+
+            def __exit__(self, *args):
+                return False
+
+        def _fake_opener_open(req, timeout=8.0):
+            captured_headers.update({k.lower(): v for k, v in req.header_items()})
+            return _FakeGzipFeedResp(gz_bytes)
+
+        with patch("backend.intel_feeds.validate_and_resolve_url", return_value=(unittest.mock.MagicMock(scheme="https", hostname="openphish.com", path="/feed.txt"), "93.184.216.34")), patch.object(
+            _FEED_OPENER, "open", side_effect=_fake_opener_open
+        ):
+            dl_unpacked = _download_feed_bytes(OPENPHISH_URL, 1024 * 1024)
+            self.assertEqual(captured_headers.get("accept-encoding"), "gzip")
+            self.assertEqual(json.loads(dl_unpacked.decode("utf-8"))["query_status"], "ok")
 
         # 4) Без urlhaus_auth_key threatfox НЕ попадает в stale_feeds; с ключом — соблюдает cooldown и маскирует секрет
         with tempfile.TemporaryDirectory() as tmpdir:
