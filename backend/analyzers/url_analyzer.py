@@ -8,6 +8,7 @@ import urllib.parse
 from dataclasses import dataclass, field
 from pathlib import Path
 
+from backend.analyzers.oauth_analyzer import analyze_oauth_urls, is_official_oauth_host
 from backend.common.domain_utils import (
     DDNS_AND_CLOUD_BUCKET_HOSTS,
     MULTI_PART_PUBLIC_SUFFIXES,
@@ -174,6 +175,7 @@ class UrlAnalysisResult:
     findings: list[Finding] = field(default_factory=list)
     is_trusted_domain: bool = False
     is_soft_reputable_domain: bool = False
+    is_intrinsic_idp_host: bool = False
     impersonated_brand: str = ""
     has_suspicious_tld_or_host: bool = False
     has_cross_domain_redirect: bool = False
@@ -763,7 +765,20 @@ def analyze_url(
     except ValueError:
         pass
 
-    open_redirect_finding = _detect_open_redirect(checked_urls, hostname)
+    oauth_res = analyze_oauth_urls(
+        raw_stripped,
+        final_url,
+        redirect_chain,
+        exact_trusted_hosts=EXACT_TRUSTED_HOSTS,
+        effective_brands=get_effective_brands_map(),
+        revoked_domains=REVOKED_INSTITUTION_DOMAINS,
+        high_risk_tlds=HIGH_RISK_TLDS,
+        detect_idn_fn=_detect_suspicious_idn_reason,
+        is_soft_reputable_fn=is_soft_reputable_hostname,
+    )
+    open_redirect_finding = (
+        None if oauth_res.is_oauth_flow else _detect_open_redirect(checked_urls, hostname)
+    )
 
     revoked_info = get_revoked_institution_info(hostname)
     if revoked_info is not None:
@@ -785,10 +800,25 @@ def analyze_url(
             )
         )
 
-    res.is_trusted_domain = is_trusted_hostname(hostname) and (open_redirect_finding is None)
+    is_official_idp = (
+        oauth_res.is_oauth_flow
+        and is_official_oauth_host(hostname)
+        and revoked_info is None
+        and not _is_ugc_or_ddns_host(hostname)
+    )
+    res.is_intrinsic_idp_host = is_official_idp
+    host_trusted_base = is_trusted_hostname(hostname) or is_official_idp
+    has_oauth_threat = oauth_res.finding is not None
+
+    res.is_trusted_domain = (
+        host_trusted_base
+        and (open_redirect_finding is None)
+        and not has_oauth_threat
+    )
     res.is_soft_reputable_domain = (
         (res.is_trusted_domain or is_soft_reputable_hostname(hostname))
         and (open_redirect_finding is None)
+        and not has_oauth_threat
         and not is_ip_host
     )
 
@@ -809,10 +839,13 @@ def analyze_url(
     decoded_hostname = _check_idn_and_punycode(hostname, res)
     _check_ephemeral_and_ddns_hosts(hostname, res)
 
-    if not res.is_trusted_domain and not is_ip_host:
+    if not res.is_trusted_domain and not host_trusted_base and not is_ip_host:
         _check_brand_impersonation(decoded_hostname, tls_san_domains, res)
 
     _check_high_risk_tld_and_redirects(hostname, parsed_target, redirect_chain, res)
+
+    if oauth_res.finding is not None:
+        res.findings.append(oauth_res.finding)
 
     if open_redirect_finding is not None:
         res.findings.append(open_redirect_finding)

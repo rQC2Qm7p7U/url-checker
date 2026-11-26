@@ -116,6 +116,7 @@ def merge_headless_result(fetch_res, hl_res: HeadlessInspectResult, extra_findin
 
 def run_content_analyzers(normalized_target: str, fetch_res, url_res):
     all_scripts = [*fetch_res.inline_scripts, *fetch_res.external_scripts_content]
+    content_trusted = bool(url_res.is_trusted_domain or url_res.is_intrinsic_idp_host)
 
     unpack_res = unpack_content(
         raw_url=normalized_target,
@@ -128,7 +129,7 @@ def run_content_analyzers(normalized_target: str, fetch_res, url_res):
         html_text=fetch_res.html_text,
         unpacked_fragments=unpack_res.unpacked_fragments,
         all_scripts_text=all_scripts,
-        is_trusted_domain=url_res.is_trusted_domain,
+        is_trusted_domain=content_trusted,
         normalized_scripts=unpack_res.normalized_scripts,
         normalized_html=unpack_res.normalized_html,
     )
@@ -139,7 +140,7 @@ def run_content_analyzers(normalized_target: str, fetch_res, url_res):
         html_text=fetch_res.html_text,
         scripts_list=all_scripts,
         unpacked_fragments=unpack_res.unpacked_fragments,
-        is_trusted_domain=url_res.is_trusted_domain,
+        is_trusted_domain=content_trusted,
         normalized_scripts=unpack_res.normalized_scripts,
         norm_techniques=unpack_res.techniques_detected,
     )
@@ -148,7 +149,7 @@ def run_content_analyzers(normalized_target: str, fetch_res, url_res):
         html_text=fetch_res.html_text,
         scripts_list=all_scripts,
         unpacked_fragments=unpack_res.unpacked_fragments,
-        is_trusted_domain=url_res.is_trusted_domain,
+        is_trusted_domain=content_trusted,
         final_host=urllib.parse.urlsplit(fetch_res.final_url).hostname or "",
         normalized_scripts=unpack_res.normalized_scripts,
     )
@@ -709,7 +710,7 @@ async def execute_scan(
         redirect_chain=fetch_res.redirect_chain,
         tls_san_domains=tls_san_domains,
     )
-    if is_user_allowlisted:
+    if is_user_allowlisted and not any(f.id == "URL_OAUTH_ILLICIT_CONSENT" for f in url_res.findings):
         url_res.is_trusted_domain = True
 
     all_scripts, unpack_res, dom_res, js_res, web3_res = run_content_analyzers(

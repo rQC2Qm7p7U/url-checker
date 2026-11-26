@@ -41,6 +41,10 @@ _MATURE_SOFT_CAP_BLOCKERS = frozenset(
         "URL_PUNYCODE_HOMOGRAPH",
         "URL_BRAND_TYPOSQUATTING",
         "URL_OPEN_REDIRECT",
+        "URL_OAUTH_ILLICIT_CONSENT",
+        "URL_OAUTH_HIGH_PRIVILEGE_UNVERIFIED",
+        "URL_OAUTH_UNTRUSTED_REDIRECT_URI",
+        "DOM_DEVICE_CODE_PHISHING_LURE",
         "DOM_SVG_EMBEDDED_SCRIPT",
         "DOM_DISGUISED_PASSWORD_INPUT",
         "JS_DYNAMIC_PASSWORD_INPUT",
@@ -77,6 +81,7 @@ HIGH_CONFIDENCE_FINDING_IDS = frozenset(
         "DOM_AITM_BRAND_CANONICAL_MISMATCH",
         "DOM_FAVICON_BRAND_SPOOF_LOGIN",
         "DOM_QUISHING_MALICIOUS_QR_URL",
+        "DOM_DEVICE_CODE_PHISHING_LURE",
         "DOM_HOMOGLYPH_BRAND_SPOOF",
         "DOM_CLICKFIX_TEXT_LURE",
         "JS_CLICKFIX_PASTEJACKING",
@@ -89,6 +94,7 @@ HIGH_CONFIDENCE_FINDING_IDS = frozenset(
         "HEADLESS_WEB3_DRAINER_CALL",
         "COMPOUND_CREDENTIAL_PHISHING",
         "COMPOUND_WEB3_DRAINER",
+        "URL_OAUTH_ILLICIT_CONSENT",
         "URL_DANGEROUS_SCHEME",
         "URL_USERINFO_SPOOF",
         "USER_BLOCKLIST_MATCH",
@@ -616,7 +622,7 @@ def compute_contextual_risk(
     # но НИКОГДА не отменяет защиту от SSRF и опасных схем (javascript:, data:).
     if is_user_allowlisted:
         has_invariant_blocker = bool(ssrf_redirect_blocked) or any(
-            f.id in {"NET_SSRF_REDIRECT_BLOCKED", "URL_DANGEROUS_SCHEME", "USER_BLOCKLIST_MATCH"}
+            f.id in {"NET_SSRF_REDIRECT_BLOCKED", "URL_DANGEROUS_SCHEME", "USER_BLOCKLIST_MATCH", "URL_OAUTH_ILLICIT_CONSENT"}
             for f in sorted_findings
         )
         if not has_invariant_blocker:

@@ -235,7 +235,8 @@ def build_scan_checks(
 
     # 0. Пользовательский список доверия (если активен и не заблокирован SSRF / опасной схемой)
     if is_user_allowlisted and not any(
-        fid in final_by_id for fid in ("NET_SSRF_REDIRECT_BLOCKED", "URL_DANGEROUS_SCHEME", "USER_BLOCKLIST_MATCH")
+        fid in final_by_id
+        for fid in ("NET_SSRF_REDIRECT_BLOCKED", "URL_DANGEROUS_SCHEME", "USER_BLOCKLIST_MATCH", "URL_OAUTH_ILLICIT_CONSENT")
     ):
         checks.append(
             CheckItem(
